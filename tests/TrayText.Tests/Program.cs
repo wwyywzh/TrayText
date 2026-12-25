@@ -473,13 +473,15 @@ internal static class Program
             // A. ApiSetupWindow OpenAI-compatible initialization
             var settings = new AppSettings
             {
-                BaseUrl = string.Empty,
+                BaseUrl = AppSettings.DefaultOpenAiBaseUrl,
                 ApiKey = "sk-test-openai-key",
                 Model = "gpt-4o",
                 UiLanguage = "en-US"
             };
+            var emptyUrlSettings = settings.Clone();
+            emptyUrlSettings.BaseUrl = string.Empty;
             using var ai = new OpenAiCompatibleClient();
-            var setup = new ApiSetupWindow(settings, ai);
+            var setup = new ApiSetupWindow(emptyUrlSettings, ai);
 
             var baseUrlBox = (TextBox)setup.FindName("BaseUrlTextBox");
             AssertEqual(AppSettings.DefaultOpenAiBaseUrl, baseUrlBox.Text);
