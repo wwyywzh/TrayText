@@ -165,6 +165,8 @@ internal static class Program
                     BaseUrl = "http://127.0.0.1:11434/v1",
                     ApiKey = "sk-my-api-key",
                     Model = "qwen2.5:14b",
+                    DisableThinking = true,
+                    CachedModels = [" gpt-4o ", "qwen3-32b", "GPT-4O", "", "deepseek-chat"],
                     ProxyMode = ProxyMode.Custom,
                     ProxyProtocol = ProxyProtocol.Socks5,
                     ProxyHost = "127.0.0.1",
@@ -183,6 +185,11 @@ internal static class Program
                 var loaded = svc.LoadSettings();
                 AssertEqual("sk-my-api-key", loaded.ApiKey);
                 AssertEqual("proxy-secret-password", loaded.ProxyPassword);
+                AssertEqual(true, loaded.DisableThinking);
+                AssertEqual(3, loaded.CachedModels.Count, "CachedModels must trim empties and deduplicate");
+                AssertEqual("gpt-4o", loaded.CachedModels[0]);
+                AssertEqual("qwen3-32b", loaded.CachedModels[1]);
+                AssertEqual("deepseek-chat", loaded.CachedModels[2]);
                 AssertEqual(ProxyMode.Custom, loaded.ProxyMode);
                 AssertEqual(ProxyProtocol.Socks5, loaded.ProxyProtocol);
                 AssertEqual(false, loaded.MinimizeToTray);
@@ -470,12 +477,14 @@ internal static class Program
             });
             L.SetLanguage("en-US");
 
-            // A. ApiSetupWindow OpenAI-compatible initialization
+            // A. ApiSetupWindow OpenAI-compatible initialization & cached model restoration
             var settings = new AppSettings
             {
                 BaseUrl = AppSettings.DefaultOpenAiBaseUrl,
                 ApiKey = "sk-test-openai-key",
                 Model = "gpt-4o",
+                DisableThinking = true,
+                CachedModels = ["gpt-4o", "gpt-4o-mini", "o3-mini"],
                 UiLanguage = "en-US"
             };
             var emptyUrlSettings = settings.Clone();
@@ -484,10 +493,12 @@ internal static class Program
             var setup = new ApiSetupWindow(emptyUrlSettings, ai);
 
             var baseUrlBox = (TextBox)setup.FindName("BaseUrlTextBox");
+            var setupModelBox = (ComboBox)setup.FindName("ModelComboBox");
             AssertEqual(AppSettings.DefaultOpenAiBaseUrl, baseUrlBox.Text);
             AssertTrue(!baseUrlBox.IsReadOnly, "BaseUrlTextBox must be editable for any OpenAI-compatible provider");
             AssertEqual("sk-test-openai-key", ((PasswordBox)setup.FindName("ApiKeyPasswordBox")).Password);
-            AssertEqual("gpt-4o", ((ComboBox)setup.FindName("ModelComboBox")).Text);
+            AssertEqual("gpt-4o", setupModelBox.Text);
+            AssertEqual(3, setupModelBox.Items.Count, "ApiSetupWindow must restore cached model list");
             setup.Close();
 
             // B. Fluent Light / Dark Theme Switching, System Watcher & Dark Markdown
@@ -551,6 +562,11 @@ internal static class Program
                 ThemeService.ApplyFontSize(AppFontSizePreset.Normal);
 
                 var sw = new SettingsWindow(settings, actions, ai, updSvc, histSvc, "1.0.4", initialSectionIndex: 2);
+                var swModelBox = (ComboBox)sw.FindName("ModelComboBox");
+                var swDisableThinking = (CheckBox)sw.FindName("DisableThinkingCheckBox");
+                AssertEqual(3, swModelBox.Items.Count, "SettingsWindow must restore cached model list without re-fetching");
+                AssertEqual("gpt-4o", swModelBox.Text, "SettingsWindow must keep selected model");
+                AssertEqual(true, swDisableThinking.IsChecked, "SettingsWindow must restore DisableThinking checkbox");
                 var settingsRoot = (FrameworkElement)sw.Content;
                 settingsRoot.Measure(new Size(684, 500));
                 settingsRoot.Arrange(new Rect(0, 0, 684, 500));
@@ -1694,6 +1710,111 @@ internal static class Program
                 try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
             }
         }));
+
+        // 17. DisableThinking payload mapping & automatic fallback retry when upstream rejects parameter
+        await RunTest("DisableThinking Payload Mapping & Fallback Retry", async () =>
+        {
+            var action = TextAction.CreateDefaults("en-US")[0];
+
+            var offPayload = OpenAiCompatibleClient.BuildChatCompletionsPayload(
+                new AppSettings { BaseUrl = "https://api.openai.com/v1", Model = "gpt-5", DisableThinking = false },
+                action, "hello");
+            AssertTrue(!offPayload.ContainsKey("reasoning_effort"), "Off mode must not add reasoning_effort");
+            AssertTrue(!offPayload.ContainsKey("enable_thinking"), "Off mode must not add enable_thinking");
+            AssertTrue(!offPayload.ContainsKey("thinking"), "Off mode must not add thinking");
+            AssertTrue(!offPayload.ContainsKey("think"), "Off mode must not add think");
+
+            var openaiPayload = OpenAiCompatibleClient.BuildChatCompletionsPayload(
+                new AppSettings { BaseUrl = "https://api.openai.com/v1", Model = "gpt-5", DisableThinking = true },
+                action, "hello");
+            AssertEqual("none", openaiPayload["reasoning_effort"]?.ToString());
+
+            var qwenPayload = OpenAiCompatibleClient.BuildChatCompletionsPayload(
+                new AppSettings { BaseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1", Model = "qwen3-32b", DisableThinking = true },
+                action, "hello");
+            AssertEqual(false, qwenPayload["enable_thinking"]);
+
+            var deepseekPayload = OpenAiCompatibleClient.BuildChatCompletionsPayload(
+                new AppSettings { BaseUrl = "https://api.deepseek.com/v1", Model = "deepseek-chat", DisableThinking = true },
+                action, "hello");
+            var thinkingObj = (Dictionary<string, object>)deepseekPayload["thinking"];
+            AssertEqual("disabled", thinkingObj["type"]?.ToString());
+
+            var ollamaPayload = OpenAiCompatibleClient.BuildChatCompletionsPayload(
+                new AppSettings { BaseUrl = "http://127.0.0.1:11434/v1", Model = "llama3.3", DisableThinking = true },
+                action, "hello");
+            AssertEqual(false, ollamaPayload["think"]);
+
+            // End-to-end fallback: first request has reasoning_effort and gets 400; client retries once without it
+            var port = GetFreePort();
+            using var server = new HttpListener();
+            server.Prefixes.Add($"http://127.0.0.1:{port}/");
+            server.Start();
+
+            var seenBodies = new List<string>();
+            using var serverCts = new CancellationTokenSource();
+            var serverTask = Task.Run(async () =>
+            {
+                while (!serverCts.IsCancellationRequested)
+                {
+                    HttpListenerContext ctx;
+                    try { ctx = await server.GetContextAsync(); }
+                    catch { break; }
+
+                    using var bodyReader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                    var body = await bodyReader.ReadToEndAsync();
+                    seenBodies.Add(body);
+
+                    if (body.Contains("reasoning_effort", StringComparison.Ordinal))
+                    {
+                        ctx.Response.StatusCode = 400;
+                        ctx.Response.ContentType = "application/json";
+                        var err = Encoding.UTF8.GetBytes("{\"error\":{\"message\":\"Unrecognized request argument supplied: reasoning_effort\"}}");
+                        await ctx.Response.OutputStream.WriteAsync(err);
+                        ctx.Response.Close();
+                    }
+                    else
+                    {
+                        ctx.Response.StatusCode = 200;
+                        ctx.Response.ContentType = "text/event-stream; charset=utf-8";
+                        var sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Fast fallback OK\"}}]}\n\ndata: [DONE]\n\n";
+                        var bytes = Encoding.UTF8.GetBytes(sse);
+                        await ctx.Response.OutputStream.WriteAsync(bytes);
+                        ctx.Response.Close();
+                    }
+                }
+            });
+
+            try
+            {
+                using var client = new OpenAiCompatibleClient();
+                var answer = new StringBuilder();
+                var s = new AppSettings
+                {
+                    BaseUrl = $"http://127.0.0.1:{port}/v1",
+                    Model = "gpt-4o-mini",
+                    DisableThinking = true,
+                    ProxyMode = ProxyMode.Direct,
+                    UiLanguage = "en-US"
+                };
+
+                await client.StreamActionAsync(s, action, "test input", chunk =>
+                {
+                    if (!string.IsNullOrEmpty(chunk.AnswerDelta)) answer.Append(chunk.AnswerDelta);
+                }, CancellationToken.None);
+
+                AssertEqual(2, seenBodies.Count, "Client must retry once without disable-thinking param after 400");
+                AssertTrue(seenBodies[0].Contains("reasoning_effort"), "First attempt must send reasoning_effort");
+                AssertTrue(!seenBodies[1].Contains("reasoning_effort"), "Retry attempt must omit reasoning_effort");
+                AssertEqual("Fast fallback OK", answer.ToString());
+            }
+            finally
+            {
+                serverCts.Cancel();
+                server.Stop();
+                try { await serverTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+            }
+        });
 
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
         return failed == 0 ? 0 : 1;

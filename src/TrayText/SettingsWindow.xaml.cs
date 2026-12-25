@@ -27,6 +27,7 @@ public partial class SettingsWindow : Window
     private bool _suppressThemeEvent;
     private bool _suppressFontSizeEvent;
     private bool _suppressHistoryCountEvent;
+    private List<string> _cachedModels = [];
 
     public AppSettings UpdatedSettings { get; private set; }
     public List<TextAction> UpdatedActions { get; private set; }
@@ -128,6 +129,7 @@ public partial class SettingsWindow : Window
         ApiKeyLabel.Text = L.Get("Settings.ApiKey");
         ShowApiKeyToggle.Content = ShowApiKeyToggle.IsChecked == true ? L.Get("Settings.Hide") : L.Get("Settings.Show");
         ModelLabel.Text = L.Get("Settings.Model");
+        DisableThinkingCheckBox.Content = L.Get("Settings.DisableThinking");
         TestConnectionButton.Content = L.Get("Settings.TestAndFetch");
         TimeoutLabel.Text = L.Get("Settings.Timeout");
         ApiKeyHintText.Text = L.Get("Settings.ApiKeyHint");
@@ -200,7 +202,13 @@ public partial class SettingsWindow : Window
         BaseUrlTextBox.Text = s.BaseUrl;
         ApiKeyPasswordBox.Password = s.ApiKey;
         ApiKeyVisibleTextBox.Text = s.ApiKey;
+        _cachedModels = AppSettings.NormalizeCachedModels(s.CachedModels);
+        if (_cachedModels.Count > 0)
+        {
+            ModelComboBox.ItemsSource = _cachedModels;
+        }
         ModelComboBox.Text = s.Model;
+        DisableThinkingCheckBox.IsChecked = s.DisableThinking;
         TimeoutTextBox.Text = s.TimeoutSeconds.ToString();
 
         ProxyDirectRadio.IsChecked = s.ProxyMode == ProxyMode.Direct;
@@ -258,6 +266,8 @@ public partial class SettingsWindow : Window
             ? ApiKeyVisibleTextBox.Text.Trim()
             : ApiKeyPasswordBox.Password.Trim();
         s.Model = ModelComboBox.Text.Trim();
+        s.DisableThinking = DisableThinkingCheckBox.IsChecked == true;
+        s.CachedModels = AppSettings.NormalizeCachedModels(_cachedModels);
 
         if (!int.TryParse(TimeoutTextBox.Text.Trim(), out var timeout))
         {
@@ -524,8 +534,9 @@ public partial class SettingsWindow : Window
             if (result.Models.Count > 0)
             {
                 var currentText = ModelComboBox.Text;
-                ModelComboBox.ItemsSource = result.Models;
-                ModelComboBox.Text = string.IsNullOrWhiteSpace(currentText) ? result.Models[0] : currentText;
+                _cachedModels = AppSettings.NormalizeCachedModels(result.Models);
+                ModelComboBox.ItemsSource = _cachedModels;
+                ModelComboBox.Text = string.IsNullOrWhiteSpace(currentText) ? _cachedModels[0] : currentText;
             }
         }
         finally

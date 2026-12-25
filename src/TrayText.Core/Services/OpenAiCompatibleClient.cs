@@ -197,6 +197,117 @@ public sealed class OpenAiCompatibleClient : IDisposable
         return messages;
     }
 
+    public static Dictionary<string, object> BuildChatCompletionsPayload(
+        AppSettings settings,
+        TextAction action,
+        string inputText,
+        ImageInput? image = null,
+        bool includeDisableThinking = true)
+    {
+        var modelName = (settings.Model ?? string.Empty).Trim();
+        var payload = new Dictionary<string, object>
+        {
+            ["model"] = modelName,
+            ["messages"] = BuildMultimodalMessages(action, inputText, image),
+            ["stream"] = true
+        };
+
+        if (includeDisableThinking && settings.DisableThinking)
+        {
+            ApplyDisableThinking(payload, settings.BaseUrl, modelName);
+        }
+
+        return payload;
+    }
+
+    /// <summary>
+    /// 按常见 OpenAI 兼容服务端/模型约定注入关闭思考（thinking/reasoning）参数：
+    /// - Qwen / DashScope / SiliconFlow / ModelScope: enable_thinking = false
+    /// - Volcengine Ark (Doubao) / Zhipu GLM / DeepSeek / Claude: thinking = { type: "disabled" }
+    /// - Ollama: think = false
+    /// - 其他（OpenAI / Gemini 兼容 / OpenRouter / LiteLLM 等）: reasoning_effort = "none"
+    /// </summary>
+    internal static void ApplyDisableThinking(Dictionary<string, object> payload, string? baseUrl, string? modelName)
+    {
+        var url = (baseUrl ?? string.Empty).Trim();
+        var model = (modelName ?? string.Empty).Trim();
+
+        if (url.Contains("dashscope", StringComparison.OrdinalIgnoreCase) ||
+            url.Contains("siliconflow", StringComparison.OrdinalIgnoreCase) ||
+            url.Contains("modelscope", StringComparison.OrdinalIgnoreCase) ||
+            model.Contains("qwen", StringComparison.OrdinalIgnoreCase) ||
+            model.Contains("qwq", StringComparison.OrdinalIgnoreCase))
+        {
+            payload["enable_thinking"] = false;
+            return;
+        }
+
+        if (url.Contains("volces.com", StringComparison.OrdinalIgnoreCase) ||
+            url.Contains("bigmodel.cn", StringComparison.OrdinalIgnoreCase) ||
+            url.Contains("deepseek.com", StringComparison.OrdinalIgnoreCase) ||
+            model.Contains("doubao", StringComparison.OrdinalIgnoreCase) ||
+            model.Contains("glm", StringComparison.OrdinalIgnoreCase) ||
+            model.Contains("deepseek", StringComparison.OrdinalIgnoreCase) ||
+            model.Contains("claude", StringComparison.OrdinalIgnoreCase))
+        {
+            payload["thinking"] = new Dictionary<string, object>
+            {
+                ["type"] = "disabled"
+            };
+            return;
+        }
+
+        if (url.Contains(":11434", StringComparison.OrdinalIgnoreCase) ||
+            url.Contains("ollama", StringComparison.OrdinalIgnoreCase))
+        {
+            payload["think"] = false;
+            return;
+        }
+
+        payload["reasoning_effort"] = "none";
+    }
+
+    /// <summary>
+    /// 判断 HTTP 400/422 错误是否是因为上游不支持关闭思考扩展参数，以便自动回退重试。
+    /// </summary>
+    internal static bool IsUnsupportedThinkingParamError(HttpStatusCode statusCode, string? errorBody)
+    {
+        if (statusCode != HttpStatusCode.BadRequest && statusCode != HttpStatusCode.UnprocessableEntity)
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(errorBody))
+        {
+            return false;
+        }
+
+        var lower = errorBody.ToLowerInvariant();
+        var mentionsParam =
+            lower.Contains("reasoning_effort", StringComparison.Ordinal) ||
+            lower.Contains("enable_thinking", StringComparison.Ordinal) ||
+            lower.Contains("\"thinking\"", StringComparison.Ordinal) ||
+            lower.Contains("'thinking'", StringComparison.Ordinal) ||
+            lower.Contains("thinking", StringComparison.Ordinal) ||
+            lower.Contains("\"think\"", StringComparison.Ordinal) ||
+            lower.Contains("'think'", StringComparison.Ordinal);
+
+        if (!mentionsParam)
+        {
+            return false;
+        }
+
+        return lower.Contains("unrecognized", StringComparison.Ordinal) ||
+               lower.Contains("unknown", StringComparison.Ordinal) ||
+               lower.Contains("unsupported", StringComparison.Ordinal) ||
+               lower.Contains("not supported", StringComparison.Ordinal) ||
+               lower.Contains("extra inputs", StringComparison.Ordinal) ||
+               lower.Contains("invalid", StringComparison.Ordinal) ||
+               lower.Contains("unexpected", StringComparison.Ordinal) ||
+               lower.Contains("not allowed", StringComparison.Ordinal) ||
+               lower.Contains("does not support", StringComparison.Ordinal);
+    }
+
     public Task StreamActionAsync(
         AppSettings settings,
         TextAction action,
@@ -233,48 +344,59 @@ public sealed class OpenAiCompatibleClient : IDisposable
         var client = GetOrCreateClient(settings);
         var ioTimeout = StreamReadTimeoutOverride ?? TimeSpan.FromSeconds(Math.Clamp(settings.TimeoutSeconds, 10, 600));
 
-        var payload = new Dictionary<string, object>
-        {
-            ["model"] = modelName,
-            ["messages"] = BuildMultimodalMessages(action, inputText, image),
-            ["stream"] = true
-        };
-
-        var jsonBody = JsonSerializer.Serialize(payload);
-        using var request = new HttpRequestMessage(HttpMethod.Post, url)
-        {
-            Content = new StringContent(jsonBody, Encoding.UTF8, "application/json")
-        };
-
-        ApplyHeaders(request, settings, acceptSse: true);
-
+        var includeDisableThinking = settings.DisableThinking;
         HttpResponseMessage response;
-        try
+        while (true)
         {
-            using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            headerCts.CancelAfter(ioTimeout);
-            response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headerCts.Token);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (OperationCanceledException ex)
-        {
-            throw new OpenAiClientException(FormatTimeoutError(settings, en), ex);
-        }
-        catch (HttpRequestException ex)
-        {
-            throw new OpenAiClientException(FormatNetworkError(settings, ex, en), ex);
+            var payload = BuildChatCompletionsPayload(settings, action, inputText, image, includeDisableThinking);
+            var jsonBody = JsonSerializer.Serialize(payload);
+            using var request = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent(jsonBody, Encoding.UTF8, "application/json")
+            };
+
+            ApplyHeaders(request, settings, acceptSse: true);
+
+            try
+            {
+                using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                headerCts.CancelAfter(ioTimeout);
+                response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headerCts.Token);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException ex)
+            {
+                throw new OpenAiClientException(FormatTimeoutError(settings, en), ex);
+            }
+            catch (HttpRequestException ex)
+            {
+                throw new OpenAiClientException(FormatNetworkError(settings, ex, en), ex);
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                var errorBody = await SafeReadStringAsync(response.Content, cancellationToken, ioTimeout);
+                var statusCode = response.StatusCode;
+                response.Dispose();
+
+                // 若开启了禁止思考，但上游模型/网关明确拒绝该扩展参数，自动降级为不带该参数重试一次
+                if (includeDisableThinking && IsUnsupportedThinkingParamError(statusCode, errorBody))
+                {
+                    includeDisableThinking = false;
+                    continue;
+                }
+
+                throw CreateHttpException(statusCode, errorBody, modelName, hasImage, en);
+            }
+
+            break;
         }
 
         using (response)
         {
-            if (!response.IsSuccessStatusCode)
-            {
-                var errorBody = await SafeReadStringAsync(response.Content, cancellationToken, ioTimeout);
-                throw CreateHttpException(response.StatusCode, errorBody, modelName, hasImage, en);
-            }
 
             var sawAnyOutput = false;
             string? finishReason = null;

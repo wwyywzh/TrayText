@@ -9,6 +9,7 @@ public partial class ApiSetupWindow : Window
 {
     private readonly OpenAiCompatibleClient _aiClient;
     private CancellationTokenSource? _cts;
+    private List<string> _cachedModels = [];
 
     public AppSettings UpdatedSettings { get; private set; }
     public bool OpenFullSettingsRequested { get; private set; }
@@ -18,11 +19,16 @@ public partial class ApiSetupWindow : Window
         InitializeComponent();
         _aiClient = aiClient;
         UpdatedSettings = currentSettings.Clone();
+        _cachedModels = AppSettings.NormalizeCachedModels(UpdatedSettings.CachedModels);
 
         BaseUrlTextBox.Text = string.IsNullOrWhiteSpace(UpdatedSettings.BaseUrl)
             ? AppSettings.DefaultOpenAiBaseUrl
             : UpdatedSettings.BaseUrl;
         SetApiKeyInput(UpdatedSettings.ApiKey);
+        if (_cachedModels.Count > 0)
+        {
+            ModelComboBox.ItemsSource = _cachedModels;
+        }
         ModelComboBox.Text = UpdatedSettings.Model;
 
         ThemeService.ApplyWindowChrome(this);
@@ -89,6 +95,7 @@ public partial class ApiSetupWindow : Window
             ? ApiKeyVisibleTextBox.Text.Trim()
             : ApiKeyPasswordBox.Password.Trim();
         s.Model = ModelComboBox.Text.Trim();
+        s.CachedModels = AppSettings.NormalizeCachedModels(_cachedModels);
         s.UiLanguage = L.CurrentLanguage;
         return s;
     }
@@ -117,11 +124,12 @@ public partial class ApiSetupWindow : Window
             if (res.Models.Count > 0)
             {
                 var current = ModelComboBox.Text.Trim();
-                ModelComboBox.ItemsSource = res.Models;
+                _cachedModels = AppSettings.NormalizeCachedModels(res.Models);
+                ModelComboBox.ItemsSource = _cachedModels;
                 if (string.IsNullOrWhiteSpace(current))
                 {
-                    ModelComboBox.Text = res.Models[0];
-                    ShowStatus($"{res.Message} {L.Format("Setup.AutoSelectingModel", res.Models[0])}", isError: false, isSuccess: true);
+                    ModelComboBox.Text = _cachedModels[0];
+                    ShowStatus($"{res.Message} {L.Format("Setup.AutoSelectingModel", _cachedModels[0])}", isError: false, isSuccess: true);
                 }
                 else
                 {

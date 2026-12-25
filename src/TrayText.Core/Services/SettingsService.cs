@@ -42,6 +42,7 @@ public sealed class SettingsService
             settings.TimeoutSeconds = Math.Clamp(settings.TimeoutSeconds, 10, 600);
             settings.ProxyPort = Math.Clamp(settings.ProxyPort, 1, 65535);
             settings.HistoryMaxCount = AppSettings.ClampHistoryMaxCount(settings.HistoryMaxCount);
+            settings.CachedModels = AppSettings.NormalizeCachedModels(settings.CachedModels);
             return settings;
         }
         catch
@@ -55,6 +56,7 @@ public sealed class SettingsService
         Directory.CreateDirectory(ConfigDirectory);
         var toSave = settings.Clone();
         toSave.HistoryMaxCount = AppSettings.ClampHistoryMaxCount(toSave.HistoryMaxCount);
+        toSave.CachedModels = AppSettings.NormalizeCachedModels(toSave.CachedModels);
         toSave.EncryptedApiKey = CredentialProtector.Protect(toSave.ApiKey);
         toSave.EncryptedProxyPassword = CredentialProtector.Protect(toSave.ProxyPassword);
 

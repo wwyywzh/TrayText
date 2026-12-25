@@ -51,6 +51,16 @@ public sealed class AppSettings
 
     public string Model { get; set; } = string.Empty;
 
+    /// <summary>
+    /// 禁止思考模式：向支持关闭思考/推理的模型发送关闭参数以加快响应速度。
+    /// </summary>
+    public bool DisableThinking { get; set; } = false;
+
+    /// <summary>
+    /// 缓存最近一次从上游 /models 接口拉取的完整模型列表，避免每次打开设置都重新拉取。
+    /// </summary>
+    public List<string> CachedModels { get; set; } = [];
+
     public int TimeoutSeconds { get; set; } = 90;
 
     public ProxyMode ProxyMode { get; set; } = ProxyMode.System;
@@ -131,6 +141,29 @@ public sealed class AppSettings
         return Math.Clamp(value, MinHistoryMaxCount, MaxHistoryMaxCount);
     }
 
+    public static List<string> NormalizeCachedModels(IEnumerable<string>? models)
+    {
+        if (models is null)
+        {
+            return [];
+        }
+
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var m in models)
+        {
+            var trimmed = (m ?? string.Empty).Trim();
+            if (trimmed.Length == 0 || !seen.Add(trimmed))
+            {
+                continue;
+            }
+
+            result.Add(trimmed);
+        }
+
+        return result;
+    }
+
     public bool IsEnglishUi => string.Equals(UiLanguage, "en-US", StringComparison.OrdinalIgnoreCase);
 
     public bool NeedsInitialSetup()
@@ -156,6 +189,8 @@ public sealed class AppSettings
             ApiKey = ApiKey,
             EncryptedApiKey = EncryptedApiKey,
             Model = Model,
+            DisableThinking = DisableThinking,
+            CachedModels = NormalizeCachedModels(CachedModels),
             TimeoutSeconds = TimeoutSeconds,
             ProxyMode = ProxyMode,
             ProxyProtocol = ProxyProtocol,
