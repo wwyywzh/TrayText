@@ -1,0 +1,75 @@
+# TrayText
+
+[English](README.md) | 简体中文
+
+**TrayText** 是一款轻量级 Windows 原生桌面 AI 文本处理工具（基于 **WPF + .NET 10**），支持**任意语种之间的翻译、润色改写、内容总结以及各类自定义提示词操作**（具体能力完全由提示词与所选大模型决定）。
+
+与 Electron 或 WebView2 类应用不同，TrayText 为纯原生单进程应用，**无任何 WebView2 / Chromium 子进程**、空闲 CPU 占用为 0%，隐藏到系统托盘后会自动压缩内存并将工作集降至约 **7 MB**。
+
+---
+
+## 核心特性
+
+- **不限语种，提示词驱动**：不局限于中英文，可根据需要自由翻译日、德、法、西、韩等任意语种，或执行语气改写、技术摘要、待办提炼等任务。内置 3 个常用默认操作（**英文润色**、**翻译成中文**、**内容总结**）。
+- **自定义操作与提示词管理**：在设置中自由新增、编辑、排序、启用/禁用或恢复默认操作；支持 System Prompt 模式与 `{{text}}` 模板占位符，结果区支持一键复制与「作为输入」连续处理。
+- **图片文字识别（Vision OCR）**：支持上传本地图片（`PNG / JPG / WebP / BMP / GIF`）、拖拽图片或直接粘贴剪贴板截图（**粘贴图片** / `Ctrl+V`）。可一键**识别文字**，或直接对图片运行翻译/总结等操作；若当前模型不支持视觉输入，界面会给出明确提示并支持一键切换模型。图片仅在后台线程安全处理，绝不写入历史记录文件。
+- **极致轻量化与低内存占用**：纯原生 WPF（软件渲染模式，不加载庞大的 Direct3D GPU 驱动栈），零第三方 NuGet 依赖、零 WebView2 进程。隐藏到系统托盘后自动触发托管堆压缩与 OS 工作集裁剪。
+- **兼容任意 OpenAI Compatible 服务**：
+  - 开箱支持 OpenAI、DeepSeek、OpenRouter、Ollama、LM Studio 及各类自建兼容网关，首次启动提供简洁的配置引导，支持自动拉取 `/models` 模型列表；自动分离思考模型（`reasoning_content` / `<think>`）的推理过程，复制结果时不会混入思考内容。
+- **独立应用级代理**：支持 **直连**（忽略系统代理）、**跟随系统代理**、**独立代理**（`HTTP` / `HTTPS` / `SOCKS5`，支持账号密码认证与本地地址绕过），绝不修改 Windows 系统代理。
+- **系统托盘 / 任务栏常驻与全局热键**：
+  - 可自由选择关闭/最小化时隐藏到右下角系统托盘，或常驻任务栏。
+  - 支持全局呼出热键（默认 `Ctrl+Alt+T`，可在设置中自由录制），支持呼出时自动读取剪贴板内容。
+  - 支持窗口置顶、单实例防多开、以及当前用户级开机自启（无需管理员权限）。
+- **Windows 11 Fluent 界面、深浅主题与字号预设**：原生 Fluent 风格，支持跟随系统 / 浅色 / 深色主题（同步 Windows 11 原生 DWM 标题栏配色），并提供 4 档字号预设（**小 / 正常 / 大 / 特大**）。
+- **最近操作历史（`Ctrl+H`）**：右侧可折叠历史抽屉，支持实时搜索、一键恢复与快速复制/删除；可配置保留条数（`0–20`，`0` 为关闭），支持 **DPAPI 本地加密持久化** 或 **仅本次会话内存留存**。
+- **一键原地升级并重启**：支持每日静默检查更新与手动检查；点击**一键升级并重启**将通过应用代理下载安装包、自动校验 `SHA256SUMS.txt`、原地替换当前程序并自动重启（配置、历史、快捷方式与开机自启全部无感保留）。同时支持 Lite EXE 与 Standalone ZIP，若目录受写保护或新版启动失败将自动回滚到旧版；也保留**仅下载**模式供离线保存。
+- **中英文实时切换**：顶部栏或设置内一键切换 **简体中文** / **English**，无需重启。
+- **隐私安全**：API Key、代理密码及可选的最近操作历史（`history.dat`）均采用 Windows DPAPI（CurrentUser）加密保存在 `%LOCALAPPDATA%\TrayText\`，不以明文落盘，支持随时一键清空或切换仅内存模式。
+
+---
+
+## 下载与快速开始
+
+前往 [GitHub Releases](https://github.com/wwyywzh/TrayText/releases) 下载：
+
+| 安装包 | 体积 | 适用场景 |
+|---|---:|---|
+| `TrayText-v*-win-x64-lite.exe` | ~360 KB | 本机已安装 [.NET 10 Windows Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) 时推荐 |
+| `TrayText-v*-win-x64-standalone.zip` | ~68 MB | **独立免环境版**，解压即用，无需安装 .NET 运行时 |
+
+### 首次配置
+
+1. 双击运行 `TrayText.exe`。
+2. 在首次引导窗口中填写任意 OpenAI Compatible 服务的 **API Base URL**（例如 `https://api.openai.com/v1` 或 `http://127.0.0.1:11434/v1`）与 **API Key**（本地模型或免鉴权网关可留空），点击**测试并拉取模型**（或手动输入模型名）。
+3. 点击**保存并开始使用**。之后按 `Ctrl+Enter` 执行默认操作，随时按 `Ctrl+Alt+T` 从托盘呼出窗口。
+
+---
+
+## 从源码编译与测试
+
+环境要求：Windows 10/11 x64 与 [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)。
+
+```powershell
+# 编译全部项目
+dotnet build TrayText.sln -c Release
+
+# 运行自动化单元测试与集成测试
+dotnet run --project tests/TrayText.Tests/TrayText.Tests.csproj -c Release --no-build
+```
+
+本地发布单文件版本：
+
+```powershell
+# Lite 单文件版（需本机安装 .NET 10 Desktop Runtime）
+dotnet publish src/TrayText/TrayText.csproj -c Release -r win-x64 --no-self-contained -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false -o publish/win-x64
+
+# Standalone 独立单文件版（内置运行时，开箱即用）
+dotnet publish src/TrayText/TrayText.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=None -p:DebugSymbols=false -o publish/win-x64-standalone
+```
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
