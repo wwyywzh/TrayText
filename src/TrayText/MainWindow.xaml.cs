@@ -6,6 +6,7 @@ using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -44,6 +45,7 @@ public partial class MainWindow : Window
     private readonly UpdateService _updateService;
     private readonly GlobalHotKeyManager _hotKeyManager = new();
     private readonly MemoryTrimService _memoryTrimService = new();
+    private readonly SpeechService _speechService = new();
     private readonly DispatcherTimer _renderTimer;
     private readonly StringBuilder _answerBuilder = new();
     private readonly StringBuilder _reasoningBuilder = new();
@@ -55,6 +57,9 @@ public partial class MainWindow : Window
     private UpdateCheckResult? _availableUpdate;
     private TextAction? _lastOutputAction;
     private string? _lastOutputActionNameOverride;
+    private IntPtr _previousForegroundHwnd;
+    private bool _showDiff;
+    private string? _lastDiffSourceText;
     private bool _isExiting;
     private bool _isStreaming;
     private bool _outputDirty;
@@ -87,7 +92,10 @@ public partial class MainWindow : Window
         _aiClient = aiClient;
         _updateService = updateService;
         _settings = settings;
+        _settings.EnsureProfilesInitialized();
         _actions = actions;
+
+        _speechService.SpeakingChanged += OnSpeechStateChanged;
 
         _historyService.Load(_settings.HistoryMaxCount, _settings.PersistHistory);
 
@@ -163,6 +171,8 @@ public partial class MainWindow : Window
         _updateCheckCts?.Cancel();
         _updateCheckCts?.Dispose();
         _renderTimer.Stop();
+        _speechService.SpeakingChanged -= OnSpeechStateChanged;
+        _speechService.Dispose();
         _memoryTrimService.Dispose();
         _hotKeyManager.Dispose();
     }
@@ -219,6 +229,13 @@ public partial class MainWindow : Window
 
     public void ShowAndActivate(bool readClipboard)
     {
+        var ownHwnd = new WindowInteropHelper(this).Handle;
+        var externalHwnd = ForegroundWindowInsertService.CaptureExternalForegroundWindow(ownHwnd);
+        if (externalHwnd != IntPtr.Zero)
+        {
+            _previousForegroundHwnd = externalHwnd;
+        }
+
         _memoryTrimService.CancelPendingTrim();
         ThemeService.RefreshSystemThemeIfFollowing();
         ShowInTaskbar = true;
@@ -511,7 +528,6 @@ public partial class MainWindow : Window
 
     private void ApplyLocalization()
     {
-        LangSwitchButton.Content = L.IsEnglish ? "中文" : "EN";
         PinToggleButton.ToolTip = L.Get("Main.PinTip");
         ThemeToggleButton.ToolTip = L.Get("Main.ThemeTip");
         SettingsButton.ToolTip = L.Get("Main.SettingsTip");
@@ -538,10 +554,16 @@ public partial class MainWindow : Window
         VisionWarningTitleText.Text = L.Get("Main.VisionUnsupportedTitle");
         SwitchModelButton.Content = L.Get("Main.VisionUnsupportedSwitchModel");
         DismissVisionWarningButton.ToolTip = L.Get("Main.VisionUnsupportedDismissTip");
+        DiffToggleButton.Content = L.Get("Main.DiffToggle");
+        DiffToggleButton.ToolTip = L.Get("Main.DiffTip");
         MarkdownToggleButton.Content = L.Get("Main.MarkdownToggle");
         MarkdownToggleButton.ToolTip = L.Get("Main.MarkdownTip");
+        SpeakToggleLabel.Text = _speechService.IsSpeaking ? L.Get("Main.StopSpeak") : L.Get("Main.Speak");
+        SpeakToggleButton.ToolTip = L.Get("Main.SpeakTip");
         UseAsInputLabel.Text = L.Get("Main.UseAsInput");
         UseAsInputButton.ToolTip = L.Get("Main.UseAsInputTip");
+        InsertBackLabel.Text = L.Get("Main.InsertBack");
+        InsertBackButton.ToolTip = L.Get("Main.InsertBackTip");
         CopyResultLabel.Text = L.Get("Main.CopyResult");
         ReasoningExpander.Header = L.Get("Main.ReasoningHeader");
         OutputPlaceholderText.Text = L.Get("Main.OutputPlaceholder");
@@ -583,11 +605,13 @@ public partial class MainWindow : Window
         Topmost = _settings.AlwaysOnTop;
         PinToggleButton.IsChecked = _settings.AlwaysOnTop;
         MarkdownToggleButton.IsChecked = _settings.RenderMarkdown;
+        DiffToggleButton.IsChecked = _showDiff;
         UpdateOutputViewerMode();
     }
 
     private void UpdateConfigBadge()
     {
+        var activeProfile = _settings.GetActiveProfile();
         var model = string.IsNullOrWhiteSpace(_settings.Model)
             ? L.Get("Main.UnconfiguredModel")
             : _settings.Model.Trim();
@@ -602,7 +626,10 @@ public partial class MainWindow : Window
             _ => L.Get("Main.ProxySystem")
         };
 
-        ConfigBadgeText.Text = $"{model} · {proxyLabel}";
+        var profilePrefix = _settings.Profiles.Count > 1 && !string.IsNullOrWhiteSpace(activeProfile.Name)
+            ? $"{activeProfile.Name} · "
+            : string.Empty;
+        ConfigBadgeText.Text = $"{profilePrefix}{model} · {proxyLabel} ▾";
         ConfigStatusDot.SetResourceReference(
             System.Windows.Shapes.Shape.FillProperty,
             _settings.NeedsInitialSetup() ? "ErrorFgBrush" : "StatusDotOkBrush");
@@ -713,10 +740,12 @@ public partial class MainWindow : Window
         _activeCts = new CancellationTokenSource();
         var ct = _activeCts.Token;
 
+        _speechService.Stop();
         HideVisionWarning();
         _answerBuilder.Clear();
         _reasoningBuilder.Clear();
         _outputDirty = false;
+        _lastDiffSourceText = inputText;
         _lastOutputAction = action;
         _lastOutputActionNameOverride = null;
         var displayName = action.GetDisplayName(L.IsEnglish);
@@ -890,7 +919,11 @@ public partial class MainWindow : Window
         OutputPlaceholderText.Visibility = string.IsNullOrEmpty(answer) ? Visibility.Visible : Visibility.Collapsed;
         PlainOutputTextBox.Text = answer;
 
-        if (_settings.RenderMarkdown)
+        if (_showDiff)
+        {
+            MarkdownViewer.Document = DiffFlowRenderer.Render(_lastDiffSourceText ?? InputTextBox.Text, answer);
+        }
+        else if (_settings.RenderMarkdown)
         {
             MarkdownViewer.Document = MarkdownFlowRenderer.Render(answer);
         }
@@ -1115,10 +1148,12 @@ public partial class MainWindow : Window
 
     private void RestoreHistoryEntry(HistoryEntry entry)
     {
+        _speechService.Stop();
         ClearAttachedImage();
         HideVisionWarning();
         InputTextBox.Text = entry.InputText;
         InputTextBox.CaretIndex = InputTextBox.Text.Length;
+        _lastDiffSourceText = entry.InputText;
 
         lock (_answerBuilder)
         {
@@ -1249,24 +1284,134 @@ public partial class MainWindow : Window
         }
     }
 
-    private void LangSwitchButton_Click(object sender, RoutedEventArgs e)
+    private void ConfigBadgeButton_Click(object sender, RoutedEventArgs e)
     {
-        var next = L.IsEnglish ? L.ZhCn : L.EnUs;
-        _settings.UiLanguage = next;
-        L.SetLanguage(next);
+        _settings.EnsureProfilesInitialized();
+
+        var menu = new ContextMenu
+        {
+            PlacementTarget = ConfigBadgeButton,
+            Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom
+        };
+
+        // 1. Multi-Profile quick switcher
+        if (_settings.Profiles.Count > 0)
+        {
+            var profileHeader = new MenuItem
+            {
+                Header = L.Get("Main.QuickProfiles"),
+                IsEnabled = false,
+                FontWeight = FontWeights.SemiBold
+            };
+            menu.Items.Add(profileHeader);
+
+            foreach (var profile in _settings.Profiles)
+            {
+                var pId = profile.Id;
+                var label = string.IsNullOrWhiteSpace(profile.Model)
+                    ? profile.Name
+                    : $"{profile.Name} ({profile.Model})";
+                var item = new MenuItem
+                {
+                    Header = label,
+                    IsCheckable = true,
+                    IsChecked = string.Equals(pId, _settings.ActiveProfileId, StringComparison.OrdinalIgnoreCase)
+                };
+                item.Click += (_, _) => SwitchActiveProfileFromQuickMenu(pId);
+                menu.Items.Add(item);
+            }
+        }
+
+        // 2. Cached models of current profile
+        var cachedModels = AppSettings.NormalizeCachedModels(_settings.CachedModels);
+        if (cachedModels.Count > 0)
+        {
+            menu.Items.Add(new Separator());
+            var modelHeader = new MenuItem
+            {
+                Header = L.Get("Main.QuickModels"),
+                IsEnabled = false,
+                FontWeight = FontWeights.SemiBold
+            };
+            menu.Items.Add(modelHeader);
+
+            foreach (var modelName in cachedModels.Take(25))
+            {
+                var targetModel = modelName;
+                var item = new MenuItem
+                {
+                    Header = targetModel,
+                    IsCheckable = true,
+                    IsChecked = string.Equals(targetModel, _settings.Model, StringComparison.OrdinalIgnoreCase)
+                };
+                item.Click += (_, _) => SwitchModelFromQuickMenu(targetModel);
+                menu.Items.Add(item);
+            }
+        }
+
+        // 3. Disable Thinking quick toggle
+        menu.Items.Add(new Separator());
+        var disableThinkingItem = new MenuItem
+        {
+            Header = L.Get("Main.QuickDisableThinking"),
+            IsCheckable = true,
+            IsChecked = _settings.DisableThinking
+        };
+        disableThinkingItem.Click += (_, _) =>
+        {
+            _settings.DisableThinking = !_settings.DisableThinking;
+            _settings.SyncTopLevelToActiveProfile();
+            TrySaveSettingsQuietly();
+            SetStatus(_settings.DisableThinking
+                ? L.Get("Main.DisableThinkingEnabled")
+                : L.Get("Main.DisableThinkingDisabled"));
+        };
+        menu.Items.Add(disableThinkingItem);
+
+        // 4. Open full connection settings
+        menu.Items.Add(new Separator());
+        var openSettingsItem = new MenuItem
+        {
+            Header = L.Get("Main.QuickOpenSettings")
+        };
+        openSettingsItem.Click += (_, _) => OpenSettingsDialog(initialSectionIndex: 0);
+        menu.Items.Add(openSettingsItem);
+
+        menu.IsOpen = true;
+    }
+
+    private void SwitchActiveProfileFromQuickMenu(string profileId)
+    {
+        if (!_settings.SwitchActiveProfile(profileId))
+        {
+            return;
+        }
+
+        TrySaveSettingsQuietly();
+        UpdateConfigBadge();
+        HideVisionWarning();
+        var active = _settings.GetActiveProfile();
+        SetStatus(L.Format("Main.ProfileSwitched", active.Name, string.IsNullOrWhiteSpace(_settings.Model) ? "-" : _settings.Model));
+    }
+
+    private void SwitchModelFromQuickMenu(string modelName)
+    {
+        _settings.Model = modelName;
+        _settings.SyncTopLevelToActiveProfile();
+        TrySaveSettingsQuietly();
+        UpdateConfigBadge();
+        HideVisionWarning();
+        SetStatus(L.Format("Main.ModelSwitched", modelName));
+    }
+
+    private void TrySaveSettingsQuietly()
+    {
         try
         {
             _settingsService.SaveSettings(_settings);
         }
         catch
         {
-        }
-
-        ApplyLocalization();
-        RebuildActionButtons();
-        if (!_isStreaming)
-        {
-            SetStatus(L.Get("Main.Ready"));
         }
     }
 
@@ -1602,6 +1747,95 @@ public partial class MainWindow : Window
         }
     }
 
+    private void DiffToggleButton_Click(object sender, RoutedEventArgs e)
+    {
+        _showDiff = DiffToggleButton.IsChecked == true;
+        UpdateOutputViewerMode();
+        FlushOutputToUi();
+    }
+
+    private void SpeakToggleButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_speechService.IsSpeaking)
+        {
+            _speechService.Stop();
+            return;
+        }
+
+        string text;
+        lock (_answerBuilder)
+        {
+            text = _answerBuilder.ToString();
+        }
+
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            SpeakToggleButton.IsChecked = false;
+            return;
+        }
+
+        if (!_speechService.TrySpeak(text, out var err))
+        {
+            SpeakToggleButton.IsChecked = false;
+            SetStatus(err ?? L.Get("Main.SpeakFailed"), isError: true);
+        }
+    }
+
+    private void OnSpeechStateChanged(object? sender, bool isSpeaking)
+    {
+        if (_isExiting) return;
+        _ = Dispatcher.BeginInvoke(() =>
+        {
+            SpeakToggleButton.IsChecked = isSpeaking;
+            SpeakToggleLabel.Text = isSpeaking ? L.Get("Main.StopSpeak") : L.Get("Main.Speak");
+        });
+    }
+
+    private async void InsertBackButton_Click(object sender, RoutedEventArgs e)
+    {
+        string text;
+        lock (_answerBuilder)
+        {
+            text = _answerBuilder.ToString();
+        }
+
+        if (string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        try
+        {
+            Clipboard.SetText(text);
+        }
+        catch
+        {
+            SetStatus(L.Get("Main.CopyFailed"), isError: true);
+            return;
+        }
+
+        if (!ForegroundWindowInsertService.IsValidExternalWindow(_previousForegroundHwnd))
+        {
+            SetStatus(L.Get("Main.InsertBackCopiedOnly"));
+            return;
+        }
+
+        if (_settings.MinimizeToTray)
+        {
+            HideToTray(showTip: false);
+        }
+        else
+        {
+            WindowState = WindowState.Minimized;
+        }
+
+        var pasted = await ForegroundWindowInsertService.PasteIntoWindowAsync(_previousForegroundHwnd);
+        if (!pasted)
+        {
+            SetStatus(L.Get("Main.InsertBackCopiedOnly"));
+        }
+    }
+
     private void MarkdownToggleButton_Click(object sender, RoutedEventArgs e)
     {
         _settings.RenderMarkdown = MarkdownToggleButton.IsChecked == true;
@@ -1618,8 +1852,9 @@ public partial class MainWindow : Window
 
     private void UpdateOutputViewerMode()
     {
-        MarkdownViewer.Visibility = _settings.RenderMarkdown ? Visibility.Visible : Visibility.Collapsed;
-        PlainOutputTextBox.Visibility = _settings.RenderMarkdown ? Visibility.Collapsed : Visibility.Visible;
+        var showFlowDoc = _showDiff || _settings.RenderMarkdown;
+        MarkdownViewer.Visibility = showFlowDoc ? Visibility.Visible : Visibility.Collapsed;
+        PlainOutputTextBox.Visibility = showFlowDoc ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void SettingsButton_Click(object sender, RoutedEventArgs e)

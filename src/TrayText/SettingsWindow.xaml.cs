@@ -27,6 +27,9 @@ public partial class SettingsWindow : Window
     private bool _suppressThemeEvent;
     private bool _suppressFontSizeEvent;
     private bool _suppressHistoryCountEvent;
+    private bool _suppressProfileEvent;
+    private List<ApiProfile> _editableProfiles = [];
+    private string _activeProfileId = string.Empty;
     private List<string> _cachedModels = [];
 
     public AppSettings UpdatedSettings { get; private set; }
@@ -125,6 +128,10 @@ public partial class SettingsWindow : Window
         HeadingUpdatesText.Text = L.Get("Settings.NavUpdates");
 
         SectionAiTitle.Text = L.Get("Settings.SectionAi");
+        ProfileLabel.Text = L.Get("Settings.Profile");
+        ProfileNameLabel.Text = L.Get("Settings.ProfileName");
+        AddProfileButton.Content = L.Get("Settings.Add");
+        DeleteProfileButton.Content = L.Get("Settings.Delete");
         BaseUrlLabel.Text = L.Get("Settings.BaseUrl");
         ApiKeyLabel.Text = L.Get("Settings.ApiKey");
         ShowApiKeyToggle.Content = ShowApiKeyToggle.IsChecked == true ? L.Get("Settings.Hide") : L.Get("Settings.Show");
@@ -199,16 +206,15 @@ public partial class SettingsWindow : Window
 
     private void LoadSettingsIntoControls(AppSettings s)
     {
-        BaseUrlTextBox.Text = s.BaseUrl;
-        ApiKeyPasswordBox.Password = s.ApiKey;
-        ApiKeyVisibleTextBox.Text = s.ApiKey;
-        _cachedModels = AppSettings.NormalizeCachedModels(s.CachedModels);
-        if (_cachedModels.Count > 0)
-        {
-            ModelComboBox.ItemsSource = _cachedModels;
-        }
-        ModelComboBox.Text = s.Model;
-        DisableThinkingCheckBox.IsChecked = s.DisableThinking;
+        s.EnsureProfilesInitialized();
+        _editableProfiles = s.Profiles.Select(p => p.Clone()).ToList();
+        _activeProfileId = s.ActiveProfileId;
+        var active = _editableProfiles.FirstOrDefault(p => string.Equals(p.Id, _activeProfileId, StringComparison.OrdinalIgnoreCase))
+            ?? _editableProfiles[0];
+        _activeProfileId = active.Id;
+
+        RefreshProfileComboBox(active.Id);
+        LoadProfileIntoFields(active);
         TimeoutTextBox.Text = s.TimeoutSeconds.ToString();
 
         ProxyDirectRadio.IsChecked = s.ProxyMode == ProxyMode.Direct;
@@ -258,16 +264,137 @@ public partial class SettingsWindow : Window
         UpdateCustomProxyPanelState();
     }
 
-    private AppSettings BuildSettingsFromControls()
+    private void RefreshProfileComboBox(string selectedId)
     {
-        var s = UpdatedSettings.Clone();
-        s.BaseUrl = BaseUrlTextBox.Text.Trim();
-        s.ApiKey = ShowApiKeyToggle.IsChecked == true
+        _suppressProfileEvent = true;
+        try
+        {
+            ProfileComboBox.ItemsSource = null;
+            ProfileComboBox.ItemsSource = _editableProfiles;
+            var target = _editableProfiles.FirstOrDefault(p => string.Equals(p.Id, selectedId, StringComparison.OrdinalIgnoreCase))
+                ?? _editableProfiles.FirstOrDefault();
+            ProfileComboBox.SelectedItem = target;
+            DeleteProfileButton.IsEnabled = _editableProfiles.Count > 1;
+        }
+        finally
+        {
+            _suppressProfileEvent = false;
+        }
+    }
+
+    private void LoadProfileIntoFields(ApiProfile profile)
+    {
+        _suppressProfileEvent = true;
+        try
+        {
+            ProfileNameTextBox.Text = profile.Name;
+            BaseUrlTextBox.Text = profile.BaseUrl;
+            ApiKeyPasswordBox.Password = profile.ApiKey;
+            ApiKeyVisibleTextBox.Text = profile.ApiKey;
+            _cachedModels = AppSettings.NormalizeCachedModels(profile.CachedModels);
+            ModelComboBox.ItemsSource = _cachedModels.Count > 0 ? _cachedModels : null;
+            ModelComboBox.Text = profile.Model;
+            DisableThinkingCheckBox.IsChecked = profile.DisableThinking;
+        }
+        finally
+        {
+            _suppressProfileEvent = false;
+        }
+
+        UpdateResolvedUrlPreview();
+    }
+
+    private void SaveFieldsIntoActiveProfile()
+    {
+        var active = _editableProfiles.FirstOrDefault(p => string.Equals(p.Id, _activeProfileId, StringComparison.OrdinalIgnoreCase));
+        if (active is null) return;
+
+        var name = ProfileNameTextBox.Text.Trim();
+        if (!string.IsNullOrEmpty(name))
+        {
+            active.Name = name;
+        }
+
+        active.BaseUrl = BaseUrlTextBox.Text.Trim();
+        active.ApiKey = ShowApiKeyToggle.IsChecked == true
             ? ApiKeyVisibleTextBox.Text.Trim()
             : ApiKeyPasswordBox.Password.Trim();
-        s.Model = ModelComboBox.Text.Trim();
-        s.DisableThinking = DisableThinkingCheckBox.IsChecked == true;
-        s.CachedModels = AppSettings.NormalizeCachedModels(_cachedModels);
+        active.Model = ModelComboBox.Text.Trim();
+        active.DisableThinking = DisableThinkingCheckBox.IsChecked == true;
+        active.CachedModels = AppSettings.NormalizeCachedModels(_cachedModels);
+    }
+
+    private void ProfileComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressProfileEvent) return;
+        if (ProfileComboBox.SelectedItem is not ApiProfile next) return;
+        if (string.Equals(next.Id, _activeProfileId, StringComparison.OrdinalIgnoreCase)) return;
+
+        SaveFieldsIntoActiveProfile();
+        _activeProfileId = next.Id;
+        LoadProfileIntoFields(next);
+        TestResultText.Visibility = Visibility.Collapsed;
+    }
+
+    private void ProfileNameTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_suppressProfileEvent) return;
+        var active = _editableProfiles.FirstOrDefault(p => string.Equals(p.Id, _activeProfileId, StringComparison.OrdinalIgnoreCase));
+        if (active is null) return;
+
+        var name = ProfileNameTextBox.Text.Trim();
+        if (!string.IsNullOrEmpty(name) && active.Name != name)
+        {
+            active.Name = name;
+            ProfileComboBox.Items.Refresh();
+        }
+    }
+
+    private void AddProfileButton_Click(object sender, RoutedEventArgs e)
+    {
+        SaveFieldsIntoActiveProfile();
+        var nextIndex = _editableProfiles.Count + 1;
+        var created = new ApiProfile
+        {
+            Id = Guid.NewGuid().ToString("N")[..8],
+            Name = L.Format("Settings.NewProfileName", nextIndex),
+            BaseUrl = AppSettings.DefaultOpenAiBaseUrl,
+            ApiKey = string.Empty,
+            Model = string.Empty,
+            DisableThinking = false,
+            CachedModels = []
+        };
+        _editableProfiles.Add(created);
+        _activeProfileId = created.Id;
+        RefreshProfileComboBox(created.Id);
+        LoadProfileIntoFields(created);
+        TestResultText.Visibility = Visibility.Collapsed;
+        ProfileNameTextBox.Focus();
+        ProfileNameTextBox.SelectAll();
+    }
+
+    private void DeleteProfileButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_editableProfiles.Count <= 1) return;
+        var idx = _editableProfiles.FindIndex(p => string.Equals(p.Id, _activeProfileId, StringComparison.OrdinalIgnoreCase));
+        if (idx < 0) return;
+
+        _editableProfiles.RemoveAt(idx);
+        var next = _editableProfiles[Math.Clamp(idx - 1, 0, _editableProfiles.Count - 1)];
+        _activeProfileId = next.Id;
+        RefreshProfileComboBox(next.Id);
+        LoadProfileIntoFields(next);
+        TestResultText.Visibility = Visibility.Collapsed;
+    }
+
+    private AppSettings BuildSettingsFromControls()
+    {
+        SaveFieldsIntoActiveProfile();
+        var s = UpdatedSettings.Clone();
+        s.Profiles = _editableProfiles.Select(p => p.Clone()).ToList();
+        s.ActiveProfileId = _activeProfileId;
+        var active = s.EnsureProfilesInitialized();
+        s.ApplyProfileToTopLevel(active);
 
         if (!int.TryParse(TimeoutTextBox.Text.Trim(), out var timeout))
         {

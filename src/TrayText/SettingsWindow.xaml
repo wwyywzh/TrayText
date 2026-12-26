@@ -91,7 +91,45 @@
                         <StackPanel>
                             <TextBlock x:Name="SectionAiTitle" FontSize="13.5" FontWeight="SemiBold"
                                        Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"
-                                       TextWrapping="Wrap" Margin="0,0,0,14" />
+                                       TextWrapping="Wrap" Margin="0,0,0,12" />
+
+                            <!-- Multi-Profile Bar -->
+                            <Grid Margin="0,0,0,14">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="120" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <TextBlock x:Name="ProfileLabel" Grid.Row="0" Grid.Column="0" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,8,8" />
+                                <ComboBox x:Name="ProfileComboBox" Grid.Row="0" Grid.Column="1"
+                                          DisplayMemberPath="Name"
+                                          Height="32" VerticalContentAlignment="Center" FontSize="13"
+                                          Margin="0,0,6,8"
+                                          SelectionChanged="ProfileComboBox_SelectionChanged" />
+                                <Button x:Name="AddProfileButton" Grid.Row="0" Grid.Column="2"
+                                        Style="{StaticResource ActionButtonStyle}"
+                                        Padding="10,4" Margin="0,0,6,8"
+                                        Click="AddProfileButton_Click" />
+                                <Button x:Name="DeleteProfileButton" Grid.Row="0" Grid.Column="3"
+                                        Style="{StaticResource GhostButtonStyle}"
+                                        Padding="10,4" Margin="0,0,0,8"
+                                        Click="DeleteProfileButton_Click" />
+
+                                <TextBlock x:Name="ProfileNameLabel" Grid.Row="1" Grid.Column="0" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,8,0" />
+                                <TextBox x:Name="ProfileNameTextBox" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="3"
+                                         Style="{StaticResource ModernTextBoxStyle}"
+                                         TextChanged="ProfileNameTextBox_TextChanged" />
+                            </Grid>
+
+                            <Separator Margin="0,0,0,14" Background="{DynamicResource BorderBrushLight}" />
 
                             <Grid>
                                 <Grid.ColumnDefinitions>

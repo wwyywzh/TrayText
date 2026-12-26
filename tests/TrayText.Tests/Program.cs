@@ -75,13 +75,16 @@ internal static class Program
 
             // Dynamic bilingual display name for built-in defaults, preserving user custom names
             var zhActions = TextAction.CreateDefaults("zh-CN");
-            AssertEqual("英文润色", zhActions[0].GetDisplayName(isEnglish: false));
-            AssertEqual("Polish English", zhActions[0].GetDisplayName(isEnglish: true));
-            AssertEqual("Translate to Chinese", zhActions[1].GetDisplayName(isEnglish: true));
-            AssertEqual("Summarize", zhActions[2].GetDisplayName(isEnglish: true));
+            AssertEqual(4, zhActions.Count, "Built-in defaults should include Smart ZH-EN");
+            AssertEqual("智能中英互译", zhActions[0].GetDisplayName(isEnglish: false));
+            AssertEqual("Smart ZH ↔ EN", zhActions[0].GetDisplayName(isEnglish: true));
+            AssertEqual("英文润色", zhActions[1].GetDisplayName(isEnglish: false));
+            AssertEqual("Polish English", zhActions[1].GetDisplayName(isEnglish: true));
+            AssertEqual("Translate to Chinese", zhActions[2].GetDisplayName(isEnglish: true));
+            AssertEqual("Summarize", zhActions[3].GetDisplayName(isEnglish: true));
 
-            zhActions[0].Name = "邮件润色";
-            AssertEqual("邮件润色", zhActions[0].GetDisplayName(isEnglish: true), "Custom action name must be preserved");
+            zhActions[1].Name = "邮件润色";
+            AssertEqual("邮件润色", zhActions[1].GetDisplayName(isEnglish: true), "Custom action name must be preserved");
 
             AssertEqual("https://api.openai.com/v1/chat/completions",
                 OpenAiCompatibleClient.NormalizeChatCompletionsUrl(AppSettings.DefaultOpenAiBaseUrl));
@@ -195,14 +198,35 @@ internal static class Program
                 AssertEqual(false, loaded.MinimizeToTray);
                 AssertEqual("en-US", loaded.UiLanguage);
 
+                // Multi-profile DPAPI encryption & switching check
+                loaded.Profiles.Add(new ApiProfile
+                {
+                    Id = "deepseek",
+                    Name = "DeepSeek",
+                    BaseUrl = "https://api.deepseek.com/v1",
+                    ApiKey = "sk-deepseek-secret-999",
+                    Model = "deepseek-chat",
+                    DisableThinking = true,
+                    CachedModels = ["deepseek-chat", "deepseek-reasoner"]
+                });
+                AssertTrue(loaded.SwitchActiveProfile("deepseek"), "SwitchActiveProfile must succeed");
+                svc.SaveSettings(loaded);
+                var rawProfileJson = File.ReadAllText(svc.SettingsFilePath);
+                AssertTrue(!rawProfileJson.Contains("sk-deepseek-secret-999"), "Profile API key must be DPAPI encrypted");
+                var reloadedProfiles = svc.LoadSettings();
+                AssertEqual(2, reloadedProfiles.Profiles.Count);
+                AssertEqual("deepseek", reloadedProfiles.ActiveProfileId);
+                AssertEqual("sk-deepseek-secret-999", reloadedProfiles.ApiKey);
+                AssertEqual("deepseek-chat", reloadedProfiles.Model);
+
                 var actions = svc.LoadActions();
-                AssertEqual(3, actions.Count, "Default actions count");
+                AssertEqual(4, actions.Count, "Default actions count");
                 actions.Add(new TextAction { Name = "中译英", Prompt = "Translate to English.", IsEnabled = true });
                 svc.SaveActions(actions);
 
                 var reloadedActions = svc.LoadActions();
-                AssertEqual(4, reloadedActions.Count);
-                AssertEqual("中译英", reloadedActions[3].Name);
+                AssertEqual(5, reloadedActions.Count);
+                AssertEqual("中译英", reloadedActions[4].Name);
             }
             finally
             {
@@ -1814,6 +1838,24 @@ internal static class Program
                 server.Stop();
                 try { await serverTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
             }
+        });
+
+        // 18. TextDiffEngine (EN + CJK) & DiffFlowRenderer
+        await RunTest("TextDiffEngine Word/CJK Diff & DiffFlowRenderer", () =>
+        {
+            var enDiff = TextDiffEngine.ComputeDiff("This is a bad sentence.", "This is a great sentence.");
+            AssertTrue(enDiff.Any(s => s.Op == DiffOp.Delete && s.Text.Contains("bad")), "EN diff must mark deleted word");
+            AssertTrue(enDiff.Any(s => s.Op == DiffOp.Insert && s.Text.Contains("great")), "EN diff must mark inserted word");
+            AssertTrue(enDiff.Any(s => s.Op == DiffOp.Equal && s.Text.Contains("This is a")), "EN diff must keep equal prefix");
+
+            var zhDiff = TextDiffEngine.ComputeDiff("今天天气很不好。", "今天天气非常好。");
+            AssertTrue(zhDiff.Any(s => s.Op == DiffOp.Delete && s.Text.Contains("很不")), "CJK diff must mark deleted chars");
+            AssertTrue(zhDiff.Any(s => s.Op == DiffOp.Insert && s.Text.Contains("非常")), "CJK diff must mark inserted chars");
+
+            var sameDiff = TextDiffEngine.ComputeDiff("identical", "identical");
+            AssertEqual(1, sameDiff.Count);
+            AssertEqual(DiffOp.Equal, sameDiff[0].Op);
+            return Task.CompletedTask;
         });
 
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

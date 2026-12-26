@@ -61,6 +61,13 @@ public sealed class AppSettings
     /// </summary>
     public List<string> CachedModels { get; set; } = [];
 
+    /// <summary>
+    /// 多组 API 服务商配置档（Profile），支持一键切换。
+    /// </summary>
+    public List<ApiProfile> Profiles { get; set; } = [];
+
+    public string ActiveProfileId { get; set; } = string.Empty;
+
     public int TimeoutSeconds { get; set; } = 90;
 
     public ProxyMode ProxyMode { get; set; } = ProxyMode.System;
@@ -166,6 +173,89 @@ public sealed class AppSettings
 
     public bool IsEnglishUi => string.Equals(UiLanguage, "en-US", StringComparison.OrdinalIgnoreCase);
 
+    public ApiProfile EnsureProfilesInitialized()
+    {
+        Profiles ??= [];
+        if (Profiles.Count == 0)
+        {
+            var def = new ApiProfile
+            {
+                Id = "default",
+                Name = IsEnglishUi ? "Default" : "默认配置",
+                BaseUrl = BaseUrl,
+                ApiKey = ApiKey,
+                EncryptedApiKey = EncryptedApiKey,
+                Model = Model,
+                DisableThinking = DisableThinking,
+                CachedModels = NormalizeCachedModels(CachedModels)
+            };
+            Profiles.Add(def);
+            ActiveProfileId = def.Id;
+            return def;
+        }
+
+        foreach (var p in Profiles)
+        {
+            if (string.IsNullOrWhiteSpace(p.Id))
+            {
+                p.Id = Guid.NewGuid().ToString("N")[..8];
+            }
+
+            if (string.IsNullOrWhiteSpace(p.Name))
+            {
+                p.Name = "Profile";
+            }
+
+            p.CachedModels = NormalizeCachedModels(p.CachedModels);
+        }
+
+        var active = Profiles.FirstOrDefault(p => string.Equals(p.Id, ActiveProfileId, StringComparison.OrdinalIgnoreCase));
+        if (active is null)
+        {
+            active = Profiles[0];
+            ActiveProfileId = active.Id;
+        }
+
+        return active;
+    }
+
+    public ApiProfile GetActiveProfile() => EnsureProfilesInitialized();
+
+    public bool SwitchActiveProfile(string profileId)
+    {
+        EnsureProfilesInitialized();
+        var target = Profiles.FirstOrDefault(p => string.Equals(p.Id, profileId, StringComparison.OrdinalIgnoreCase));
+        if (target is null)
+        {
+            return false;
+        }
+
+        ActiveProfileId = target.Id;
+        ApplyProfileToTopLevel(target);
+        return true;
+    }
+
+    public void ApplyProfileToTopLevel(ApiProfile profile)
+    {
+        BaseUrl = profile.BaseUrl;
+        ApiKey = profile.ApiKey;
+        EncryptedApiKey = profile.EncryptedApiKey;
+        Model = profile.Model;
+        DisableThinking = profile.DisableThinking;
+        CachedModels = NormalizeCachedModels(profile.CachedModels);
+    }
+
+    public void SyncTopLevelToActiveProfile()
+    {
+        var active = EnsureProfilesInitialized();
+        active.BaseUrl = BaseUrl;
+        active.ApiKey = ApiKey;
+        active.EncryptedApiKey = EncryptedApiKey;
+        active.Model = Model;
+        active.DisableThinking = DisableThinking;
+        active.CachedModels = NormalizeCachedModels(CachedModels);
+    }
+
     public bool NeedsInitialSetup()
     {
         if (string.IsNullOrWhiteSpace(BaseUrl))
@@ -191,6 +281,8 @@ public sealed class AppSettings
             Model = Model,
             DisableThinking = DisableThinking,
             CachedModels = NormalizeCachedModels(CachedModels),
+            Profiles = (Profiles ?? []).Select(p => p.Clone()).ToList(),
+            ActiveProfileId = ActiveProfileId,
             TimeoutSeconds = TimeoutSeconds,
             ProxyMode = ProxyMode,
             ProxyProtocol = ProxyProtocol,

@@ -31,6 +31,8 @@ public sealed class TextAction
         var trimmed = (Name ?? string.Empty).Trim();
         return Id switch
         {
+            "auto-translate-zh-en" when trimmed is "智能中英互译" or "Smart ZH ↔ EN"
+                => isEnglish ? "Smart ZH ↔ EN" : "智能中英互译",
             "polish-en" when trimmed is "英文润色" or "Polish English"
                 => isEnglish ? "Polish English" : "英文润色",
             "translate-zh" when trimmed is "翻译成中文" or "Translate to Chinese"
@@ -61,6 +63,14 @@ public sealed class TextAction
 
         return
         [
+            new TextAction
+            {
+                Id = "auto-translate-zh-en",
+                Name = isEnglish ? "Smart ZH ↔ EN" : "智能中英互译",
+                IsEnabled = true,
+                Prompt =
+                    "You are a professional bilingual technical and business translator. Automatically detect the primary language of the user's text: if it is primarily Chinese, translate it into natural, clear, idiomatic English; if it is primarily English or any other language, translate it into natural, fluent Simplified Chinese. Preserve proper nouns, product names, code identifiers, and original paragraph structure. Output ONLY the final translation without any explanations or extra commentary."
+            },
             new TextAction
             {
                 Id = "polish-en",

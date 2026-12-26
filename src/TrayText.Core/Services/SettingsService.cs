@@ -43,6 +43,15 @@ public sealed class SettingsService
             settings.ProxyPort = Math.Clamp(settings.ProxyPort, 1, 65535);
             settings.HistoryMaxCount = AppSettings.ClampHistoryMaxCount(settings.HistoryMaxCount);
             settings.CachedModels = AppSettings.NormalizeCachedModels(settings.CachedModels);
+            if (settings.Profiles is not null)
+            {
+                foreach (var p in settings.Profiles)
+                {
+                    p.ApiKey = CredentialProtector.Unprotect(p.EncryptedApiKey);
+                    p.CachedModels = AppSettings.NormalizeCachedModels(p.CachedModels);
+                }
+            }
+            settings.EnsureProfilesInitialized();
             return settings;
         }
         catch
@@ -57,8 +66,15 @@ public sealed class SettingsService
         var toSave = settings.Clone();
         toSave.HistoryMaxCount = AppSettings.ClampHistoryMaxCount(toSave.HistoryMaxCount);
         toSave.CachedModels = AppSettings.NormalizeCachedModels(toSave.CachedModels);
+        toSave.EnsureProfilesInitialized();
+        toSave.SyncTopLevelToActiveProfile();
         toSave.EncryptedApiKey = CredentialProtector.Protect(toSave.ApiKey);
         toSave.EncryptedProxyPassword = CredentialProtector.Protect(toSave.ProxyPassword);
+        foreach (var p in toSave.Profiles)
+        {
+            p.CachedModels = AppSettings.NormalizeCachedModels(p.CachedModels);
+            p.EncryptedApiKey = CredentialProtector.Protect(p.ApiKey);
+        }
 
         var json = JsonSerializer.Serialize(toSave, JsonOptions);
         WriteAtomic(SettingsFilePath, json);
