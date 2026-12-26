@@ -2214,8 +2214,8 @@ internal static class Program
                 AssertTrue(dgQuery is not null && dgQuery.Contains("multichannel=true") && dgQuery.Contains("diarize=true"),
                     "Deepgram query must enable multichannel=true and diarize=true");
                 AssertEqual(8, dgBodyLen, "Deepgram must receive raw binary audio bytes");
-                AssertTrue(dgText.Contains("[10:01] [Me]: Hello team, let us review Q3."), "Deepgram ch0 must map to [Me] with 10m offset: " + dgText);
-                AssertTrue(dgText.Contains("[10:04] [Remote 1]: Sounds good, revenue grew 20%."), "Deepgram ch1 must map to [Remote 1]: " + dgText);
+                AssertTrue(dgText.Contains("[10:01] Me: Hello team, let us review Q3."), "Deepgram ch0 must map to Me with 10m offset: " + dgText);
+                AssertTrue(dgText.Contains("[10:04] Remote 1: Sounds good, revenue grew 20%."), "Deepgram ch1 must map to Remote 1: " + dgText);
 
                 // 2. Mistral multipart + diarize
                 var mistralSettings = new AppSettings
