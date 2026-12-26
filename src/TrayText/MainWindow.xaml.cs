@@ -265,6 +265,13 @@ public partial class MainWindow : Window
             }
             else
             {
+                if (_attachedAudio is not null)
+                {
+                    ShowAndActivate(readClipboard: false);
+                    SetStatus(L.Get("Main.RecordingBlockedByAttachment"), isError: true);
+                    return;
+                }
+
                 StartMeetingRecording();
                 if (!IsVisible && _audioRecorder.IsActive)
                 {
@@ -700,7 +707,7 @@ public partial class MainWindow : Window
         SettingsButton.ToolTip = L.Get("Main.SettingsTip");
         ConfigBadgeButton.ToolTip = L.Get("Main.BadgeTip");
         HistoryToggleButton.ToolTip = L.Get("Main.HistoryTip");
-        RecordMeetingButton.ToolTip = L.Get("Main.RecordTip");
+        UpdateRecordMeetingButtonState();
 
         InputTitleText.Text = L.Get("Main.InputTitle");
         InputCharCountText.Text = L.Format("Main.CharCount", InputTextBox.Text.Length);
@@ -1033,11 +1040,18 @@ public partial class MainWindow : Window
         {
             var effectiveHistoryModel = _settings.Model;
 
+            var shouldSplitChannels = useAudioStt
+                && _settings.SttDiarize
+                && _settings.SttLocalChannelSplit
+                && _settings.SttProvider != SttProvider.Deepgram
+                && attachedAudio is { Channels: >= 2 };
+
             if (isPureSttAction)
             {
                 effectiveHistoryModel = _settings.ResolveEffectiveSttModel();
                 SetStatus(L.Format("Main.RunningSttStep", GetActiveSttDisplayLabel()), isBusy: true);
-                var slices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(attachedAudio!, _settings.SttProvider, ct);
+                var slices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(
+                    attachedAudio!, _settings.SttProvider, ct, splitStereoChannels: shouldSplitChannels);
                 var transcript = await _sttClient.TranscribeSlicesAsync(
                     _settings,
                     slices,
@@ -1049,7 +1063,8 @@ public partial class MainWindow : Window
             {
                 // 附带音频 + 文本操作（总结/翻译/润色等）：先用 STT 模型转写为带说话人标记的文字稿，再交由主 AI 模型提炼
                 SetStatus(L.Format("Main.RunningSttStep", GetActiveSttDisplayLabel()), isBusy: true);
-                var slices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(attachedAudio!, _settings.SttProvider, ct);
+                var slices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(
+                    attachedAudio!, _settings.SttProvider, ct, splitStereoChannels: shouldSplitChannels);
                 var transcript = await _sttClient.TranscribeSlicesAsync(
                     _settings,
                     slices,
@@ -1841,6 +1856,13 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (_attachedAudio is not null)
+        {
+            SetStatus(L.Get("Main.RecordingBlockedByAttachment"), isError: true);
+            UpdateRecordMeetingButtonState();
+            return;
+        }
+
         if (!_audioRecorder.TryStart(out var error))
         {
             SetStatus(L.Format("Main.RecordingStartFailed", error ?? string.Empty), isError: true);
@@ -1849,6 +1871,21 @@ public partial class MainWindow : Window
 
         RefreshRecordingUi(_audioRecorder.GetSnapshot());
         SetStatus(L.Get("Main.RecordingLive"));
+    }
+
+    private void UpdateRecordMeetingButtonState()
+    {
+        if (RecordMeetingButton is null)
+        {
+            return;
+        }
+
+        var isActive = _audioRecorder.IsActive;
+        var blockedByAttachment = _attachedAudio is not null && !isActive;
+        RecordMeetingButton.IsEnabled = !_isStoppingRecording && !blockedByAttachment;
+        RecordMeetingButton.ToolTip = blockedByAttachment
+            ? L.Get("Main.RecordingBlockedByAttachment")
+            : L.Get("Main.RecordTip");
     }
 
     private void MuteMicToggleButton_Click(object sender, RoutedEventArgs e)
@@ -1920,12 +1957,12 @@ public partial class MainWindow : Window
         finally
         {
             _isStoppingRecording = false;
-            RecordMeetingButton.IsEnabled = true;
             PauseResumeRecordingButton.IsEnabled = true;
             StopRecordingButton.IsEnabled = true;
             MuteMicToggleButton.IsEnabled = true;
             RefreshRecordingUi(_audioRecorder.GetSnapshot());
             RefreshAttachedAudioUi();
+            UpdateRecordMeetingButtonState();
         }
     }
 
@@ -1983,6 +2020,7 @@ public partial class MainWindow : Window
         RecordMeetingLabel.Text = isActive
             ? $"{L.Get("Main.RecordStop")} {FormatDuration(snapshot.Elapsed)}"
             : L.Get("Main.Record");
+        UpdateRecordMeetingButtonState();
 
         RecordingBannerBorder.Visibility = isActive ? Visibility.Visible : Visibility.Collapsed;
         if (isActive)
@@ -2065,6 +2103,7 @@ public partial class MainWindow : Window
             AttachedAudioMetaText.Text = string.Empty;
             TranscribeAudioButton.IsEnabled = false;
             ExportAudioButton.IsEnabled = false;
+            UpdateRecordMeetingButtonState();
             return;
         }
 
@@ -2081,6 +2120,7 @@ public partial class MainWindow : Window
         ExportAudioButton.IsEnabled = !_isStreaming && !_isStoppingRecording;
         RemoveAudioButton.IsEnabled = !_isStreaming && !_isStoppingRecording;
         AudioAttachmentBorder.Visibility = Visibility.Visible;
+        UpdateRecordMeetingButtonState();
     }
 
     private async void ExportAudioButton_Click(object sender, RoutedEventArgs e)
@@ -2143,9 +2183,14 @@ public partial class MainWindow : Window
 
     private async Task LoadAndAttachAudioFileAsync(string filePath)
     {
+        if (_audioRecorder.IsActive || _isStoppingRecording)
+        {
+            return;
+        }
+
         SetStatus(L.Get("Main.EncodingAudio"), isBusy: true);
         var loaded = await MeetingAudioRecorder.LoadExternalAudioFileAsync(filePath);
-        if (_isExiting || _isStreaming)
+        if (_isExiting || _isStreaming || _audioRecorder.IsActive || _isStoppingRecording)
         {
             return;
         }

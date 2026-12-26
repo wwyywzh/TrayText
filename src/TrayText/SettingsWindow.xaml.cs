@@ -173,6 +173,8 @@ public partial class SettingsWindow : Window
         SttModelLabel.Text = L.Get("Settings.SttModel");
         TestSttConnectionButton.Content = L.Get("Settings.TestAndFetch");
         SttDiarizeCheckBox.Content = L.Get("Settings.SttDiarize");
+        SttLocalChannelSplitCheckBox.Content = L.Get("Settings.SttLocalChannelSplit");
+        SttSuppressBleedCheckBox.Content = L.Get("Settings.SttSuppressBleed");
         PopulateSttProviderComboBox(GetSelectedSttProvider());
         UpdateSttProviderUi();
 
@@ -295,6 +297,8 @@ public partial class SettingsWindow : Window
         PopulateSttProviderComboBox(s.SttProvider);
         LoadSttProviderIntoFields(s.SttProvider);
         SttDiarizeCheckBox.IsChecked = s.SttDiarize;
+        SttLocalChannelSplitCheckBox.IsChecked = s.SttLocalChannelSplit;
+        SttSuppressBleedCheckBox.IsChecked = s.SttSuppressBleed;
 
         ProxyDirectRadio.IsChecked = s.ProxyMode == ProxyMode.Direct;
         ProxySystemRadio.IsChecked = s.ProxyMode == ProxyMode.System;
@@ -603,6 +607,8 @@ public partial class SettingsWindow : Window
         s.SttApiKey = activeStt.ApiKey;
         s.SttModel = activeStt.Model;
         s.SttDiarize = SttDiarizeCheckBox.IsChecked == true;
+        s.SttLocalChannelSplit = SttLocalChannelSplitCheckBox.IsChecked == true;
+        s.SttSuppressBleed = SttSuppressBleedCheckBox.IsChecked == true;
         s.SttCachedModels = AppSettings.NormalizeCachedModels(activeStt.CachedModels);
 
         if (!int.TryParse(TimeoutTextBox.Text.Trim(), out var timeout))
@@ -1309,6 +1315,13 @@ public partial class SettingsWindow : Window
             SttProvider.Custom => L.Get("Settings.SttHintCustom"),
             _ => L.Get("Settings.SttHintDeepgram")
         };
+
+        if (SttLocalChannelSplitCheckBox is not null)
+        {
+            SttLocalChannelSplitCheckBox.Visibility = provider == SttProvider.Deepgram
+                ? Visibility.Collapsed
+                : Visibility.Visible;
+        }
     }
 
     private void RefreshSttModelComboBoxItems(SttProvider provider)

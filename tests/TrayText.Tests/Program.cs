@@ -1014,7 +1014,34 @@ internal static class Program
                     AssertEqual("stt-openrouter-ui-444", verified.GetSttProviderConfig(SttProvider.OpenRouter).ApiKey);
                     AssertEqual(string.Empty, verified.GetSttProviderConfig(SttProvider.Custom).ApiKey);
 
+                    var sttSplitCheck = (CheckBox)ppWin.FindName("SttLocalChannelSplitCheckBox");
+                    var sttBleedCheck = (CheckBox)ppWin.FindName("SttSuppressBleedCheckBox");
+                    sttCombo.SelectedIndex = 0; // Deepgram
+                    AssertEqual(Visibility.Collapsed, sttSplitCheck.Visibility, "Local channel split checkbox should hide for Deepgram");
+                    AssertEqual(Visibility.Visible, sttBleedCheck.Visibility, "Bleed suppression checkbox should remain visible for Deepgram");
+                    sttCombo.SelectedIndex = 1; // Mistral
+                    AssertEqual(Visibility.Visible, sttSplitCheck.Visibility, "Local channel split checkbox should show for Mistral");
+
                     ppWin.Close();
+
+                    // MainWindow must disable RecordMeetingButton while an audio attachment is present and re-enable on clear
+                    var dummyWav = Path.Combine(tempDir, "attached-guard.wav");
+                    using (var w = new NAudio.Wave.WaveFileWriter(dummyWav, new NAudio.Wave.WaveFormat(16000, 16, 2)))
+                    {
+                        w.Write(new byte[1600 * 4], 0, 1600 * 4);
+                    }
+                    var setAudioMethod = typeof(MainWindow).GetMethod("SetAttachedAudio", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                    var clearAudioMethod = typeof(MainWindow).GetMethod("ClearAttachedAudio", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                    var startRecMethod = typeof(MainWindow).GetMethod("StartMeetingRecording", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                    var recBtn = (Button)mainWin.FindName("RecordMeetingButton");
+
+                    AssertTrue(recBtn.IsEnabled, "RecordMeetingButton should be enabled before attaching audio");
+                    setAudioMethod.Invoke(mainWin, [new AudioAttachment(dummyWav, "Meeting.wav", TimeSpan.FromSeconds(2), 6444, 2, false)]);
+                    AssertTrue(!recBtn.IsEnabled, "RecordMeetingButton must be disabled while audio is attached");
+                    startRecMethod.Invoke(mainWin, null);
+                    AssertTrue(!mainWin.IsRecordingActive, "StartMeetingRecording must refuse to start while audio is attached");
+                    clearAudioMethod.Invoke(mainWin, null);
+                    AssertTrue(recBtn.IsEnabled, "RecordMeetingButton must re-enable after removing attached audio");
                 }
 
                 mainWin.PrepareForExit();
@@ -2640,6 +2667,220 @@ internal static class Program
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
             }
             return Task.CompletedTask;
+        });
+
+        // 24. Local Stereo Channel-Split Transcription, Digital Silence Skip & Cross-Channel Bleed Suppression
+        await RunTest("Local Stereo Channel Split, Digital Silence Skip & Cross-Channel Bleed Suppression", async () =>
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), "TrayTextSplitBleed_" + Guid.NewGuid().ToString("N")[..8]);
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                // A. Stereo WAV with audio ONLY on Left channel (Right = digital silence) -> skips silent Right track
+                var leftOnlyWav = Path.Combine(tempDir, "left-only.wav");
+                using (var writer = new NAudio.Wave.WaveFileWriter(leftOnlyWav, new NAudio.Wave.WaveFormat(16000, 16, 2)))
+                {
+                    var samples = new short[16000 * 2]; // 1 second stereo
+                    for (var i = 0; i < 16000; i++)
+                    {
+                        samples[i * 2] = (short)(Math.Sin(2 * Math.PI * 440 * i / 16000.0) * 12000); // Left active
+                        samples[i * 2 + 1] = 0; // Right digital silence
+                    }
+                    var bytes = new byte[samples.Length * 2];
+                    Buffer.BlockCopy(samples, 0, bytes, 0, bytes.Length);
+                    writer.Write(bytes, 0, bytes.Length);
+                }
+
+                var leftOnlyAtt = new AudioAttachment(leftOnlyWav, "left-only.wav", TimeSpan.FromSeconds(1), new FileInfo(leftOnlyWav).Length, 2, false);
+                var leftOnlySlices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(
+                    leftOnlyAtt, SttProvider.Mistral, CancellationToken.None, splitStereoChannels: true);
+                AssertEqual(1, leftOnlySlices.Count, "Silent right track must be skipped during channel split");
+                AssertEqual(AudioChannelRole.LocalMic, leftOnlySlices[0].ChannelRole, "Remaining slice must be LocalMic");
+                AssertEqual(1, leftOnlySlices[0].Channels, "Split slice must be mono");
+
+                // B. Stereo WAV with audio on BOTH channels -> splits into 2 mono slices (LocalMic + RemoteSpeaker)
+                var bothWav = Path.Combine(tempDir, "both-active.wav");
+                using (var writer = new NAudio.Wave.WaveFileWriter(bothWav, new NAudio.Wave.WaveFormat(16000, 16, 2)))
+                {
+                    var samples = new short[16000 * 2];
+                    for (var i = 0; i < 16000; i++)
+                    {
+                        samples[i * 2] = (short)(Math.Sin(2 * Math.PI * 440 * i / 16000.0) * 10000);
+                        samples[i * 2 + 1] = (short)(Math.Sin(2 * Math.PI * 880 * i / 16000.0) * 10000);
+                    }
+                    var bytes = new byte[samples.Length * 2];
+                    Buffer.BlockCopy(samples, 0, bytes, 0, bytes.Length);
+                    writer.Write(bytes, 0, bytes.Length);
+                }
+
+                var bothAtt = new AudioAttachment(bothWav, "both-active.wav", TimeSpan.FromSeconds(1), new FileInfo(bothWav).Length, 2, false);
+                var bothSlices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(
+                    bothAtt, SttProvider.Mistral, CancellationToken.None, splitStereoChannels: true);
+                AssertEqual(2, bothSlices.Count, "Dual active stereo must split into 2 mono slices");
+                AssertEqual(AudioChannelRole.LocalMic, bothSlices[0].ChannelRole);
+                AssertEqual(AudioChannelRole.RemoteSpeaker, bothSlices[1].ChannelRole);
+
+                // C. End-to-end mock HTTP Mistral split transcription + bleed suppression + OpenRouter flat-text labeling
+                var port = GetFreePort();
+                using var server = new HttpListener();
+                server.Prefixes.Add($"http://127.0.0.1:{port}/");
+                server.Start();
+                using var serverCts = new CancellationTokenSource();
+                var capturedMistralBodies = new List<string>();
+
+                var serverTask = Task.Run(async () =>
+                {
+                    while (!serverCts.IsCancellationRequested)
+                    {
+                        HttpListenerContext ctx;
+                        try { ctx = await server.GetContextAsync(); }
+                        catch { break; }
+
+                        using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                        var body = await sr.ReadToEndAsync();
+                        var path = ctx.Request.Url!.AbsolutePath;
+                        string respJson;
+
+                        if (path.StartsWith("/mistral", StringComparison.OrdinalIgnoreCase))
+                        {
+                            lock (capturedMistralBodies) capturedMistralBodies.Add(body);
+                            if (body.Contains("me-part-", StringComparison.OrdinalIgnoreCase))
+                            {
+                                // Mic captured both speaker bleed at 5.2s and real user reply at 12.0s
+                                respJson = """
+                                {
+                                  "segments": [
+                                    {"start": 5.2, "end": 8.3, "text": "我们下周三下午两点开评审会，大家提前准备好方案"},
+                                    {"start": 12.0, "end": 14.5, "text": "收到，我明天上午把设计文档发群里。"}
+                                  ]
+                                }
+                                """;
+                            }
+                            else
+                            {
+                                // Remote speaker track with two distinct attendees
+                                respJson = """
+                                {
+                                  "segments": [
+                                    {"start": 5.0, "end": 8.4, "speaker_id": "speaker_0", "text": "我们下周三下午两点开评审会，请大家提前准备好方案。"},
+                                    {"start": 8.8, "end": 11.2, "speaker_id": "speaker_1", "text": "没问题，我来同步前端和后端测试进度。"}
+                                  ]
+                                }
+                                """;
+                            }
+                        }
+                        else
+                        {
+                            // OpenRouter flat-text response
+                            var isMe = body.Contains(Convert.ToBase64String(Encoding.ASCII.GetBytes("ME-AUDIO")), StringComparison.Ordinal);
+                            respJson = isMe
+                                ? "{\"text\":\"I will handle the deployment tonight.\"}"
+                                : "{\"text\":\"Great, let me know once the build is live.\"}";
+                        }
+
+                        var outBytes = Encoding.UTF8.GetBytes(respJson);
+                        ctx.Response.ContentType = "application/json; charset=utf-8";
+                        await ctx.Response.OutputStream.WriteAsync(outBytes);
+                        ctx.Response.Close();
+                    }
+                });
+
+                try
+                {
+                    var sttClient = new AudioTranscriptionClient();
+                    var mistralSettings = new AppSettings
+                    {
+                        ProxyMode = ProxyMode.Direct,
+                        UiLanguage = "zh-CN",
+                        SttProvider = SttProvider.Mistral,
+                        SttBaseUrl = $"http://127.0.0.1:{port}/mistral/v1",
+                        SttApiKey = "mistral-key",
+                        SttModel = "voxtral-mini-transcribe-3",
+                        SttDiarize = true,
+                        SttLocalChannelSplit = true,
+                        SttSuppressBleed = true
+                    };
+
+                    var transcript = await sttClient.TranscribeSlicesAsync(mistralSettings, bothSlices, null, CancellationToken.None);
+                    AssertEqual(2, capturedMistralBodies.Count, "Mistral should receive 2 split-track requests");
+                    AssertTrue(!capturedMistralBodies[0].Contains("name=diarize", StringComparison.Ordinal) &&
+                               !capturedMistralBodies[0].Contains("name=\"diarize\"", StringComparison.Ordinal),
+                        "LocalMic split track should skip diarize=true");
+                    AssertTrue(capturedMistralBodies[0].Contains("timestamp_granularities", StringComparison.Ordinal),
+                        "LocalMic split track must still request segment timestamps for chronological merge");
+                    AssertTrue(capturedMistralBodies[1].Contains("diarize", StringComparison.Ordinal),
+                        "RemoteSpeaker split track must send diarize=true");
+
+                    var lines = transcript.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+                    AssertEqual(3, lines.Length, "Bleed mic segment at 00:05 must be suppressed, leaving 3 chronological lines: " + transcript);
+                    AssertTrue(lines[0].StartsWith("[00:05] 对方 1:", StringComparison.Ordinal), "Line 1 must be Remote 1: " + lines[0]);
+                    AssertTrue(lines[1].StartsWith("[00:08] 对方 2:", StringComparison.Ordinal), "Line 2 must be Remote 2: " + lines[1]);
+                    AssertTrue(lines[2].StartsWith("[00:12] 我:", StringComparison.Ordinal), "Line 3 must be Me: " + lines[2]);
+
+                    // With SttSuppressBleed = false, the bleed line must be preserved
+                    mistralSettings.SttSuppressBleed = false;
+                    var rawTranscript = await sttClient.TranscribeSlicesAsync(mistralSettings, bothSlices, null, CancellationToken.None);
+                    var rawLines = rawTranscript.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+                    AssertEqual(4, rawLines.Length, "With bleed suppression disabled, all 4 utterances must be kept");
+
+                    // OpenRouter flat-text channel-split labeling
+                    var orSettings = new AppSettings
+                    {
+                        ProxyMode = ProxyMode.Direct,
+                        UiLanguage = "en-US",
+                        SttProvider = SttProvider.OpenRouter,
+                        SttBaseUrl = $"http://127.0.0.1:{port}/openrouter/v1",
+                        SttApiKey = "or-key",
+                        SttModel = "openai/gpt-transcribe",
+                        SttDiarize = true,
+                        SttLocalChannelSplit = true,
+                        SttSuppressBleed = true
+                    };
+                    var orSlices = new List<AudioChunkSlice>
+                    {
+                        new(Encoding.ASCII.GetBytes("ME-AUDIO"), "me-part-01.wav", "wav", "audio/wav", 1, TimeSpan.Zero, AudioChannelRole.LocalMic),
+                        new(Encoding.ASCII.GetBytes("REMOTE-AUDIO"), "remote-part-01.wav", "wav", "audio/wav", 1, TimeSpan.Zero, AudioChannelRole.RemoteSpeaker)
+                    };
+                    var orTranscript = await sttClient.TranscribeSlicesAsync(orSettings, orSlices, null, CancellationToken.None);
+                    AssertTrue(orTranscript.Contains("Me: I will handle the deployment tonight.", StringComparison.Ordinal),
+                        "OpenRouter LocalMic must be labeled Me: " + orTranscript);
+                    AssertTrue(orTranscript.Contains("Remote: Great, let me know once the build is live.", StringComparison.Ordinal),
+                        "OpenRouter RemoteSpeaker must be labeled Remote: " + orTranscript);
+                }
+                finally
+                {
+                    serverCts.Cancel();
+                    server.Stop();
+                    try { await serverTask.WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
+                }
+
+                // D. Direct SuppressCrossChannelBleed edge cases (English bleed, short Chinese backchannel, time gap, double-talk)
+                var utterances = new List<AudioTranscriptionClient.TranscriptUtterance>
+                {
+                    new(TimeSpan.FromSeconds(2.0), TimeSpan.FromSeconds(5.5), AudioChannelRole.RemoteSpeaker, "Remote 1",
+                        "Let's schedule the design review for Wednesday afternoon."),
+                    new(TimeSpan.FromSeconds(2.2), TimeSpan.FromSeconds(5.6), AudioChannelRole.LocalMic, "Me",
+                        "Let's schedule design review for Wednesday afternoon"), // English acoustic bleed -> DROP
+                    new(TimeSpan.FromSeconds(4.0), TimeSpan.FromSeconds(4.5), AudioChannelRole.LocalMic, "Me",
+                        "好的"), // Short backchannel during remote speech -> KEEP
+                    new(TimeSpan.FromSeconds(15.0), TimeSpan.FromSeconds(18.0), AudioChannelRole.LocalMic, "Me",
+                        "Let's schedule the design review for Wednesday afternoon."), // Repeated 10s later -> KEEP
+                    new(TimeSpan.FromSeconds(20.0), TimeSpan.FromSeconds(24.0), AudioChannelRole.RemoteSpeaker, "对方 1",
+                        "请大家把测试报告发到群里"),
+                    new(TimeSpan.FromSeconds(20.5), TimeSpan.FromSeconds(24.0), AudioChannelRole.LocalMic, "我",
+                        "我这边已经把新版本打包好了") // Genuine double-talk -> KEEP
+                };
+
+                var cleaned = AudioTranscriptionClient.SuppressCrossChannelBleed(utterances);
+                AssertEqual(5, cleaned.Count, "Only the 1 overlapping acoustic bleed utterance should be suppressed");
+                AssertTrue(cleaned.Any(u => u.Text == "好的"), "Short backchannel must be preserved");
+                AssertTrue(cleaned.Any(u => u.Start == TimeSpan.FromSeconds(15.0)), "Later genuine repetition must be preserved");
+                AssertTrue(cleaned.Any(u => u.Text == "我这边已经把新版本打包好了"), "Genuine simultaneous double-talk must be preserved");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
         });
 
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

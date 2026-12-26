@@ -272,6 +272,14 @@ public sealed class AudioTranscriptionClient
         }
     }
 
+    public sealed record TranscriptUtterance(
+        TimeSpan Start,
+        TimeSpan End,
+        AudioChannelRole ChannelRole,
+        string SpeakerLabel,
+        string Text,
+        bool HasTimestamp = true);
+
     public async Task<string> TranscribeSlicesAsync(
         AppSettings settings,
         IReadOnlyList<AudioChunkSlice> slices,
@@ -286,25 +294,56 @@ public sealed class AudioTranscriptionClient
         // 所有切片复用同一个 HttpClient（共享 TLS/HTTP2 连接池）
         using var client = CreateTranscriptionHttpClient(settings);
 
-        var parts = new List<string>(slices.Count);
+        var allUtterances = new List<TranscriptUtterance>();
+        var hasSplitRoles = slices.Any(s => s.ChannelRole != AudioChannelRole.Mixed);
         for (var i = 0; i < slices.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (slices.Count > 1)
+            var slice = slices[i];
+            if (slices.Count > 1 || hasSplitRoles)
             {
-                onProgress?.Invoke(settings.IsEnglishUi
-                    ? $"Transcribing segment {i + 1}/{slices.Count}..."
-                    : $"正在转写第 {i + 1}/{slices.Count} 段...");
+                var progressMsg = slice.ChannelRole switch
+                {
+                    AudioChannelRole.LocalMic => settings.IsEnglishUi
+                        ? $"Transcribing [Me] track ({i + 1}/{slices.Count})..."
+                        : $"正在转写「我」音轨（第 {i + 1}/{slices.Count} 段）...",
+                    AudioChannelRole.RemoteSpeaker => settings.IsEnglishUi
+                        ? $"Transcribing [Remote] track ({i + 1}/{slices.Count})..."
+                        : $"正在转写「对方」音轨（第 {i + 1}/{slices.Count} 段）...",
+                    _ => settings.IsEnglishUi
+                        ? $"Transcribing segment {i + 1}/{slices.Count}..."
+                        : $"正在转写第 {i + 1}/{slices.Count} 段..."
+                };
+                onProgress?.Invoke(progressMsg);
             }
 
-            var text = await TranscribeSingleSliceWithClientAsync(client, settings, slices[i], cancellationToken);
-            if (!string.IsNullOrWhiteSpace(text))
+            var sliceUtterances = await TranscribeSingleSliceUtterancesWithClientAsync(client, settings, slice, cancellationToken);
+            if (sliceUtterances.Count > 0)
             {
-                parts.Add(text.Trim());
+                allUtterances.AddRange(sliceUtterances);
             }
         }
 
-        return string.Join("\n\n", parts);
+        if (allUtterances.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var hasDualChannelRoles = allUtterances.Any(u => u.ChannelRole != AudioChannelRole.Mixed);
+        if (hasDualChannelRoles)
+        {
+            allUtterances = allUtterances
+                .OrderBy(u => u.Start)
+                .ThenBy(u => u.ChannelRole == AudioChannelRole.LocalMic ? 0 : 1)
+                .ToList();
+
+            if (settings.SttSuppressBleed)
+            {
+                allUtterances = SuppressCrossChannelBleed(allUtterances);
+            }
+        }
+
+        return FormatUtterances(allUtterances);
     }
 
     public async Task<string> TranscribeSingleSliceAsync(
@@ -313,7 +352,13 @@ public sealed class AudioTranscriptionClient
         CancellationToken cancellationToken)
     {
         using var client = CreateTranscriptionHttpClient(settings);
-        return await TranscribeSingleSliceWithClientAsync(client, settings, slice, cancellationToken);
+        var utterances = await TranscribeSingleSliceUtterancesWithClientAsync(client, settings, slice, cancellationToken);
+        if (settings.SttSuppressBleed && utterances.Any(u => u.ChannelRole != AudioChannelRole.Mixed))
+        {
+            utterances = SuppressCrossChannelBleed(utterances);
+        }
+
+        return FormatUtterances(utterances);
     }
 
     private static HttpClient CreateTranscriptionHttpClient(AppSettings settings)
@@ -324,7 +369,7 @@ public sealed class AudioTranscriptionClient
         return client;
     }
 
-    private static async Task<string> TranscribeSingleSliceWithClientAsync(
+    private static async Task<List<TranscriptUtterance>> TranscribeSingleSliceUtterancesWithClientAsync(
         HttpClient client,
         AppSettings settings,
         AudioChunkSlice slice,
@@ -354,7 +399,7 @@ public sealed class AudioTranscriptionClient
         };
     }
 
-    private static async Task<string> TranscribeDeepgramAsync(
+    private static async Task<List<TranscriptUtterance>> TranscribeDeepgramAsync(
         HttpClient client,
         AppSettings settings,
         string endpoint,
@@ -403,10 +448,10 @@ public sealed class AudioTranscriptionClient
                 : "Deepgram 接口返回了 HTML 页面而非 JSON，请检查网络或代理设置。");
         }
 
-        return ParseDeepgramTranscript(body, slice.Offset, multiChannel, en);
+        return ParseDeepgramUtterances(body, slice.Offset, multiChannel, en);
     }
 
-    private static async Task<string> TranscribeOpenRouterAsync(
+    private static async Task<List<TranscriptUtterance>> TranscribeOpenRouterAsync(
         HttpClient client,
         AppSettings settings,
         string endpoint,
@@ -455,10 +500,10 @@ public sealed class AudioTranscriptionClient
                 : "OpenRouter 接口返回了 HTML 页面而非 JSON，请检查网络或代理设置。");
         }
 
-        return ParseGenericTranscriptJson(body, slice.Offset, en);
+        return ParseGenericUtterances(body, slice.Offset, en, slice.ChannelRole);
     }
 
-    private static async Task<string> TranscribeMistralAsync(
+    private static async Task<List<TranscriptUtterance>> TranscribeMistralAsync(
         HttpClient client,
         AppSettings settings,
         string endpoint,
@@ -467,7 +512,9 @@ public sealed class AudioTranscriptionClient
         CancellationToken ct)
     {
         var en = settings.IsEnglishUi;
-        var tryDiarize = settings.SttDiarize;
+        // 本地分轨模式下，左声道（我）只需 segment 时间戳用于合并，不需要再做声纹拆分；右声道（对方）开启 diarize 区分多名远端发言人
+        var tryDiarize = settings.SttDiarize && slice.ChannelRole != AudioChannelRole.LocalMic;
+        var tryTimestamps = settings.SttDiarize || slice.ChannelRole != AudioChannelRole.Mixed;
 
         while (true)
         {
@@ -476,6 +523,9 @@ public sealed class AudioTranscriptionClient
             if (tryDiarize)
             {
                 form.Add(new StringContent("true"), "diarize");
+            }
+            if (tryTimestamps)
+            {
                 form.Add(new StringContent("segment"), "timestamp_granularities");
             }
 
@@ -490,20 +540,29 @@ public sealed class AudioTranscriptionClient
             var body = await resp.Content.ReadAsStringAsync(ct);
             if (!resp.IsSuccessStatusCode)
             {
-                if (tryDiarize && resp.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)
+                if (resp.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)
                 {
-                    tryDiarize = false;
-                    continue;
+                    if (tryDiarize)
+                    {
+                        tryDiarize = false;
+                        continue;
+                    }
+
+                    if (tryTimestamps)
+                    {
+                        tryTimestamps = false;
+                        continue;
+                    }
                 }
 
                 throw new OpenAiClientException(FormatHttpError(resp.StatusCode, body, en));
             }
 
-            return ParseGenericTranscriptJson(body, slice.Offset, en);
+            return ParseGenericUtterances(body, slice.Offset, en, slice.ChannelRole);
         }
     }
 
-    private static async Task<string> TranscribeXaiAsync(
+    private static async Task<List<TranscriptUtterance>> TranscribeXaiAsync(
         HttpClient client,
         AppSettings settings,
         string endpoint,
@@ -513,7 +572,7 @@ public sealed class AudioTranscriptionClient
     {
         var en = settings.IsEnglishUi;
         var currentEndpoint = endpoint;
-        var tryDiarize = settings.SttDiarize;
+        var tryDiarize = settings.SttDiarize && slice.ChannelRole != AudioChannelRole.LocalMic;
         var triedFallbackUrl = false;
 
         while (true)
@@ -555,11 +614,11 @@ public sealed class AudioTranscriptionClient
                 throw new OpenAiClientException(FormatHttpError(resp.StatusCode, body, en));
             }
 
-            return ParseGenericTranscriptJson(body, slice.Offset, en);
+            return ParseGenericUtterances(body, slice.Offset, en, slice.ChannelRole);
         }
     }
 
-    private static async Task<string> TranscribeOpenAiCompatibleAsync(
+    private static async Task<List<TranscriptUtterance>> TranscribeOpenAiCompatibleAsync(
         HttpClient client,
         AppSettings settings,
         string endpoint,
@@ -599,11 +658,17 @@ public sealed class AudioTranscriptionClient
                 throw new OpenAiClientException(FormatHttpError(resp.StatusCode, body, en));
             }
 
-            return ParseGenericTranscriptJson(body, slice.Offset, en);
+            return ParseGenericUtterances(body, slice.Offset, en, slice.ChannelRole);
         }
     }
 
     public static string ParseDeepgramTranscript(string json, TimeSpan offset, bool multiChannel, bool isEnglish)
+    {
+        var utterances = ParseDeepgramUtterances(json, offset, multiChannel, isEnglish);
+        return FormatUtterances(utterances);
+    }
+
+    public static List<TranscriptUtterance> ParseDeepgramUtterances(string json, TimeSpan offset, bool multiChannel, bool isEnglish)
     {
         var root = ParseJsonOrThrow(json, isEnglish);
         var embeddedError = TryExtractEmbeddedError(root);
@@ -615,12 +680,12 @@ public sealed class AudioTranscriptionClient
         var results = root?["results"];
         if (results is null)
         {
-            return ParseGenericTranscriptJson(json, offset, isEnglish);
+            return ParseGenericUtterances(json, offset, isEnglish, AudioChannelRole.Mixed);
         }
 
+        var list = new List<TranscriptUtterance>();
         if (results["utterances"] is JsonArray utterances && utterances.Count > 0)
         {
-            var sb = new StringBuilder();
             foreach (var u in utterances)
             {
                 var transcript = u?["transcript"]?.GetValue<string>()?.Trim();
@@ -630,17 +695,21 @@ public sealed class AudioTranscriptionClient
                 }
 
                 var startSec = TryReadDouble(u?["start"]) ?? 0;
-                var ts = FormatTimestamp(offset + TimeSpan.FromSeconds(startSec));
+                var endSec = TryReadDouble(u?["end"]) ?? (startSec + 1.5);
+                if (endSec < startSec) endSec = startSec + 0.5;
                 var channel = TryReadInt(u?["channel"]);
                 var speaker = TryReadInt(u?["speaker"]);
 
+                var role = AudioChannelRole.Mixed;
                 string label;
                 if (multiChannel && channel == 0)
                 {
+                    role = AudioChannelRole.LocalMic;
                     label = isEnglish ? "Me" : "我";
                 }
                 else if (multiChannel && channel is >= 1)
                 {
+                    role = AudioChannelRole.RemoteSpeaker;
                     label = speaker.HasValue
                         ? (isEnglish ? $"Remote {speaker.Value + 1}" : $"对方 {speaker.Value + 1}")
                         : (isEnglish ? "Remote" : "对方");
@@ -654,21 +723,23 @@ public sealed class AudioTranscriptionClient
                     label = string.Empty;
                 }
 
-                if (sb.Length > 0) sb.AppendLine();
-                sb.Append(string.IsNullOrEmpty(label)
-                    ? $"[{ts}] {transcript}"
-                    : $"[{ts}] {label}: {transcript}");
+                list.Add(new TranscriptUtterance(
+                    Start: offset + TimeSpan.FromSeconds(startSec),
+                    End: offset + TimeSpan.FromSeconds(endSec),
+                    ChannelRole: role,
+                    SpeakerLabel: label,
+                    Text: transcript,
+                    HasTimestamp: true));
             }
 
-            if (sb.Length > 0)
+            if (list.Count > 0)
             {
-                return sb.ToString();
+                return list;
             }
         }
 
         if (results["channels"] is JsonArray channels && channels.Count > 0)
         {
-            var channelTexts = new List<string>();
             for (var c = 0; c < channels.Count; c++)
             {
                 var alt = channels[c]?["alternatives"]?[0];
@@ -677,32 +748,54 @@ public sealed class AudioTranscriptionClient
                 {
                     if (multiChannel && channels.Count >= 2)
                     {
-                        var prefix = c == 0
-                            ? (isEnglish ? "[Me] " : "[我] ")
-                            : (isEnglish ? "[Remote] " : "[对方] ");
-                        channelTexts.Add(prefix + t);
+                        var role = c == 0 ? AudioChannelRole.LocalMic : AudioChannelRole.RemoteSpeaker;
+                        var label = c == 0
+                            ? (isEnglish ? "Me" : "我")
+                            : (isEnglish ? "Remote" : "对方");
+                        list.Add(new TranscriptUtterance(
+                            Start: offset,
+                            End: offset + TimeSpan.FromSeconds(1),
+                            ChannelRole: role,
+                            SpeakerLabel: label,
+                            Text: t,
+                            HasTimestamp: false));
                     }
                     else
                     {
-                        channelTexts.Add(t);
+                        list.Add(new TranscriptUtterance(
+                            Start: offset,
+                            End: offset + TimeSpan.FromSeconds(1),
+                            ChannelRole: AudioChannelRole.Mixed,
+                            SpeakerLabel: string.Empty,
+                            Text: t,
+                            HasTimestamp: false));
                     }
                 }
             }
-
-            if (channelTexts.Count > 0)
-            {
-                return string.Join("\n\n", channelTexts);
-            }
         }
 
-        return string.Empty;
+        return list;
     }
 
-    public static string ParseGenericTranscriptJson(string json, TimeSpan offset, bool isEnglish)
+    public static string ParseGenericTranscriptJson(
+        string json,
+        TimeSpan offset,
+        bool isEnglish,
+        AudioChannelRole channelRole = AudioChannelRole.Mixed)
+    {
+        var utterances = ParseGenericUtterances(json, offset, isEnglish, channelRole);
+        return FormatUtterances(utterances);
+    }
+
+    public static List<TranscriptUtterance> ParseGenericUtterances(
+        string json,
+        TimeSpan offset,
+        bool isEnglish,
+        AudioChannelRole channelRole = AudioChannelRole.Mixed)
     {
         if (string.IsNullOrWhiteSpace(json))
         {
-            return string.Empty;
+            return [];
         }
 
         var trimmed = json.Trim();
@@ -713,10 +806,21 @@ public sealed class AudioTranscriptionClient
                 : "语音转写接口返回了 HTML 页面而非转写结果（请检查 Base URL、代理配置或网关登录拦截）。");
         }
 
+        var defaultRoleLabel = GetDefaultRoleLabel(channelRole, isEnglish);
+
         // 部分兼容服务在非 JSON 模式下直接返回纯文本
         if (!trimmed.StartsWith('{') && !trimmed.StartsWith('['))
         {
-            return trimmed;
+            return
+            [
+                new TranscriptUtterance(
+                    Start: offset,
+                    End: offset + TimeSpan.FromSeconds(1),
+                    ChannelRole: channelRole,
+                    SpeakerLabel: defaultRoleLabel,
+                    Text: trimmed,
+                    HasTimestamp: false)
+            ];
         }
 
         var root = ParseJsonOrThrow(trimmed, isEnglish);
@@ -730,7 +834,9 @@ public sealed class AudioTranscriptionClient
         var segments = root?["segments"] as JsonArray ?? root?["utterances"] as JsonArray;
         if (segments is { Count: > 0 })
         {
-            var sb = new StringBuilder();
+            var list = new List<TranscriptUtterance>(segments.Count);
+            var remoteSpeakerOrder = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
             foreach (var seg in segments)
             {
                 var text = (seg?["text"]?.GetValue<string>() ?? seg?["transcript"]?.GetValue<string>())?.Trim();
@@ -740,33 +846,348 @@ public sealed class AudioTranscriptionClient
                 }
 
                 var startSec = TryReadDouble(seg?["start"]);
-                var speaker = ReadSpeakerLabel(seg?["speaker_id"] ?? seg?["speaker"], isEnglish);
+                var endSec = TryReadDouble(seg?["end"]);
+                var rawSpeakerNode = seg?["speaker_id"] ?? seg?["speaker"];
+                var label = ResolveChannelAwareSpeakerLabel(rawSpeakerNode, channelRole, isEnglish, remoteSpeakerOrder);
 
-                if (sb.Length > 0) sb.AppendLine();
-                if (startSec.HasValue)
-                {
-                    var ts = FormatTimestamp(offset + TimeSpan.FromSeconds(startSec.Value));
-                    sb.Append(string.IsNullOrEmpty(speaker)
-                        ? $"[{ts}] {text}"
-                        : $"[{ts}] {speaker}: {text}");
-                }
-                else
-                {
-                    sb.Append(string.IsNullOrEmpty(speaker) ? text : $"{speaker}: {text}");
-                }
+                var startTs = startSec.HasValue ? offset + TimeSpan.FromSeconds(startSec.Value) : offset;
+                var endTs = endSec.HasValue && (!startSec.HasValue || endSec.Value >= startSec.Value)
+                    ? offset + TimeSpan.FromSeconds(endSec.Value)
+                    : startTs + TimeSpan.FromSeconds(1.5);
+
+                list.Add(new TranscriptUtterance(
+                    Start: startTs,
+                    End: endTs,
+                    ChannelRole: channelRole,
+                    SpeakerLabel: label,
+                    Text: text,
+                    HasTimestamp: startSec.HasValue));
             }
 
-            if (sb.Length > 0)
+            if (list.Count > 0)
             {
-                return sb.ToString();
+                return list;
             }
         }
 
         // 2. 标准 text / transcript 字段
-        var directText = root?["text"]?.GetValue<string>()
-                         ?? root?["transcript"]?.GetValue<string>()
-                         ?? root?["choices"]?[0]?["message"]?["content"]?.GetValue<string>();
-        return directText?.Trim() ?? string.Empty;
+        var directText = (root?["text"]?.GetValue<string>()
+                          ?? root?["transcript"]?.GetValue<string>()
+                          ?? root?["choices"]?[0]?["message"]?["content"]?.GetValue<string>())?.Trim();
+        if (string.IsNullOrWhiteSpace(directText))
+        {
+            return [];
+        }
+
+        return
+        [
+            new TranscriptUtterance(
+                Start: offset,
+                End: offset + TimeSpan.FromSeconds(1),
+                ChannelRole: channelRole,
+                SpeakerLabel: defaultRoleLabel,
+                Text: directText,
+                HasTimestamp: false)
+        ];
+    }
+
+    private static string GetDefaultRoleLabel(AudioChannelRole role, bool isEnglish) => role switch
+    {
+        AudioChannelRole.LocalMic => isEnglish ? "Me" : "我",
+        AudioChannelRole.RemoteSpeaker => isEnglish ? "Remote" : "对方",
+        _ => string.Empty
+    };
+
+    private static string ResolveChannelAwareSpeakerLabel(
+        JsonNode? speakerNode,
+        AudioChannelRole role,
+        bool isEnglish,
+        Dictionary<string, int> remoteSpeakerOrder)
+    {
+        if (role == AudioChannelRole.LocalMic)
+        {
+            return isEnglish ? "Me" : "我";
+        }
+
+        if (role == AudioChannelRole.RemoteSpeaker)
+        {
+            var rawKey = ExtractRawSpeakerKey(speakerNode);
+            if (string.IsNullOrEmpty(rawKey))
+            {
+                return isEnglish ? "Remote" : "对方";
+            }
+
+            if (!remoteSpeakerOrder.TryGetValue(rawKey, out var ordinal))
+            {
+                ordinal = remoteSpeakerOrder.Count + 1;
+                remoteSpeakerOrder[rawKey] = ordinal;
+            }
+
+            return isEnglish ? $"Remote {ordinal}" : $"对方 {ordinal}";
+        }
+
+        return ReadSpeakerLabel(speakerNode, isEnglish);
+    }
+
+    private static string ExtractRawSpeakerKey(JsonNode? node)
+    {
+        if (node is not JsonValue v) return string.Empty;
+        if (v.TryGetValue<int>(out var idx)) return idx.ToString(CultureInfo.InvariantCulture);
+        if (v.TryGetValue<string>(out var raw) && !string.IsNullOrWhiteSpace(raw)) return raw.Trim();
+        return string.Empty;
+    }
+
+    public static string FormatUtterances(IReadOnlyList<TranscriptUtterance> utterances)
+    {
+        if (utterances.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var allUntimestamped = utterances.All(u => !u.HasTimestamp);
+        var separator = allUntimestamped ? "\n\n" : Environment.NewLine;
+        var sb = new StringBuilder();
+        foreach (var u in utterances)
+        {
+            if (string.IsNullOrWhiteSpace(u.Text)) continue;
+            if (sb.Length > 0) sb.Append(separator);
+            if (u.HasTimestamp)
+            {
+                var ts = FormatTimestamp(u.Start);
+                sb.Append(string.IsNullOrEmpty(u.SpeakerLabel)
+                    ? $"[{ts}] {u.Text}"
+                    : $"[{ts}] {u.SpeakerLabel}: {u.Text}");
+            }
+            else
+            {
+                sb.Append(string.IsNullOrEmpty(u.SpeakerLabel)
+                    ? u.Text
+                    : $"{u.SpeakerLabel}: {u.Text}");
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// 跨声道串音去重：当本地麦克风（我）与远端扬声器（对方）在相近时间窗口出现高度重合文本时，
+    /// 自动剔除麦克风中录到的扬声器回声串音，保留短句应答（如「好的」「嗯」）与真实发言。
+    /// </summary>
+    public static List<TranscriptUtterance> SuppressCrossChannelBleed(IReadOnlyList<TranscriptUtterance> utterances)
+    {
+        if (utterances.Count < 2)
+        {
+            return utterances.ToList();
+        }
+
+        var remoteEntries = new List<(TranscriptUtterance Utterance, List<BleedToken> Tokens)>();
+        var hasMic = false;
+        foreach (var u in utterances)
+        {
+            if (u.ChannelRole == AudioChannelRole.LocalMic)
+            {
+                hasMic = true;
+            }
+            else if (u.ChannelRole == AudioChannelRole.RemoteSpeaker)
+            {
+                var tokens = TokenizeForBleed(u.Text);
+                if (tokens.Count > 0)
+                {
+                    remoteEntries.Add((u, tokens));
+                }
+            }
+        }
+
+        if (!hasMic || remoteEntries.Count == 0)
+        {
+            return utterances.ToList();
+        }
+
+        var result = new List<TranscriptUtterance>(utterances.Count);
+        var overlapWindow = TimeSpan.FromSeconds(1.0);
+        var preSpeechTolerance = TimeSpan.FromSeconds(0.75);
+
+        foreach (var u in utterances)
+        {
+            if (u.ChannelRole != AudioChannelRole.LocalMic)
+            {
+                result.Add(u);
+                continue;
+            }
+
+            var micTokens = TokenizeForBleed(u.Text);
+            var micWeight = ComputeTokenWeight(micTokens);
+            // 短句应答（如「好的」「嗯」「ok」）不参与串音剔除，避免误伤真实互动
+            if (micWeight < 3.0)
+            {
+                result.Add(u);
+                continue;
+            }
+
+            var overlappingRemoteTokens = new List<BleedToken>();
+            foreach (var (r, rTokens) in remoteEntries)
+            {
+                bool overlaps;
+                if (u.HasTimestamp && r.HasTimestamp)
+                {
+                    overlaps = u.Start <= r.End + overlapWindow &&
+                               r.Start <= u.End + overlapWindow &&
+                               u.Start >= r.Start - preSpeechTolerance;
+                }
+                else if (!u.HasTimestamp && !r.HasTimestamp)
+                {
+                    overlaps = Math.Abs((u.Start - r.Start).TotalSeconds) <= 1.0;
+                }
+                else
+                {
+                    overlaps = false;
+                }
+
+                if (overlaps)
+                {
+                    overlappingRemoteTokens.AddRange(rTokens);
+                }
+            }
+
+            if (overlappingRemoteTokens.Count == 0)
+            {
+                result.Add(u);
+                continue;
+            }
+
+            var matchedWeight = ComputeOrderedOverlapWeight(micTokens, overlappingRemoteTokens);
+            var overlapRatio = matchedWeight / micWeight;
+            if (matchedWeight >= 3.0 && overlapRatio >= 0.65)
+            {
+                // 判定为麦克风拾取的远端扬声器串音，剔除该条
+                continue;
+            }
+
+            result.Add(u);
+        }
+
+        return result;
+    }
+
+    private readonly record struct BleedToken(string Value, bool IsCjk);
+
+    private static List<BleedToken> TokenizeForBleed(string text)
+    {
+        var tokens = new List<BleedToken>();
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return tokens;
+        }
+
+        var word = new StringBuilder();
+        void FlushWord()
+        {
+            if (word.Length > 0)
+            {
+                tokens.Add(new BleedToken(word.ToString(), IsCjk: false));
+                word.Clear();
+            }
+        }
+
+        foreach (var ch in text)
+        {
+            if (IsCjkChar(ch))
+            {
+                FlushWord();
+                tokens.Add(new BleedToken(ch.ToString(), IsCjk: true));
+            }
+            else if (char.IsLetterOrDigit(ch))
+            {
+                word.Append(char.ToLowerInvariant(ch));
+            }
+            else if (ch == '\'' && word.Length > 0)
+            {
+                // 跳过英语缩写撇号（如 let's -> lets），减少标点差异导致的漏匹配
+            }
+            else
+            {
+                FlushWord();
+            }
+        }
+
+        FlushWord();
+        return tokens;
+    }
+
+    private static bool IsCjkChar(char ch) =>
+        (ch >= '\u4E00' && ch <= '\u9FFF') ||
+        (ch >= '\u3400' && ch <= '\u4DBF') ||
+        (ch >= '\u3040' && ch <= '\u30FF') ||
+        (ch >= '\uAC00' && ch <= '\uD7AF');
+
+    private static double ComputeTokenWeight(IReadOnlyList<BleedToken> tokens)
+    {
+        double sum = 0;
+        for (var i = 0; i < tokens.Count; i++)
+        {
+            sum += tokens[i].IsCjk ? 0.75 : 1.0;
+        }
+
+        return sum;
+    }
+
+    private static double ComputeOrderedOverlapWeight(
+        IReadOnlyList<BleedToken> micTokens,
+        IReadOnlyList<BleedToken> remoteTokens)
+    {
+        var n = micTokens.Count;
+        var m = remoteTokens.Count;
+        if (n == 0 || m == 0)
+        {
+            return 0;
+        }
+
+        // 极大无时间戳段落时回退到词袋交集，防止 O(N*M) 过大
+        if ((long)n * m > 120_000)
+        {
+            var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var t in remoteTokens)
+            {
+                counts[t.Value] = counts.TryGetValue(t.Value, out var c) ? c + 1 : 1;
+            }
+
+            double bagWeight = 0;
+            foreach (var t in micTokens)
+            {
+                if (counts.TryGetValue(t.Value, out var c) && c > 0)
+                {
+                    counts[t.Value] = c - 1;
+                    bagWeight += t.IsCjk ? 0.75 : 1.0;
+                }
+            }
+
+            return bagWeight;
+        }
+
+        // 加权最长公共子序列（两行滚动数组，O(M) 空间）
+        var prev = new double[m + 1];
+        var curr = new double[m + 1];
+        for (var i = 1; i <= n; i++)
+        {
+            var mt = micTokens[i - 1];
+            var w = mt.IsCjk ? 0.75 : 1.0;
+            curr[0] = 0;
+            for (var j = 1; j <= m; j++)
+            {
+                if (string.Equals(mt.Value, remoteTokens[j - 1].Value, StringComparison.Ordinal))
+                {
+                    curr[j] = prev[j - 1] + w;
+                }
+                else
+                {
+                    curr[j] = prev[j] >= curr[j - 1] ? prev[j] : curr[j - 1];
+                }
+            }
+
+            (prev, curr) = (curr, prev);
+        }
+
+        return prev[m];
     }
 
     private static string ReadSpeakerLabel(JsonNode? node, bool isEnglish)

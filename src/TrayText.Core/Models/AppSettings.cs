@@ -178,6 +178,16 @@ public sealed class AppSettings
 
     public bool SttDiarize { get; set; } = true;
 
+    /// <summary>
+    /// 非 Deepgram 服务商启用本地双声道分轨转写（将立体声拆分为左=我 / 右=对方单声道分别转写，静默声道自动跳过）。
+    /// </summary>
+    public bool SttLocalChannelSplit { get; set; } = true;
+
+    /// <summary>
+    /// 跨声道串音去重：当麦克风（我）与远端（对方）在相近时间窗口出现重复内容时，自动剔除麦克风录到的扬声器回声。
+    /// </summary>
+    public bool SttSuppressBleed { get; set; } = true;
+
     public int TimeoutSeconds { get; set; } = 90;
 
     public ProxyMode ProxyMode { get; set; } = ProxyMode.System;
@@ -813,6 +823,8 @@ public sealed class AppSettings
             SttCachedModels = NormalizeCachedModels(SttCachedModels),
             SttProviderConfigs = NormalizeProviderConfigMap(SttProviderConfigs),
             SttDiarize = SttDiarize,
+            SttLocalChannelSplit = SttLocalChannelSplit,
+            SttSuppressBleed = SttSuppressBleed,
             TimeoutSeconds = TimeoutSeconds,
             ProxyMode = ProxyMode,
             ProxyProtocol = ProxyProtocol,

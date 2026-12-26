@@ -390,10 +390,17 @@
                                             Click="TestSttConnectionButton_Click" />
                                 </Grid>
 
-                                <CheckBox x:Name="SttDiarizeCheckBox"
-                                          Grid.Row="3" Grid.Column="1"
-                                          Style="{StaticResource ToggleSwitchCheckBoxStyle}"
-                                          Margin="0,2,0,2" />
+                                <StackPanel Grid.Row="3" Grid.Column="1" Margin="0,2,0,2">
+                                    <CheckBox x:Name="SttDiarizeCheckBox"
+                                              Style="{StaticResource ToggleSwitchCheckBoxStyle}"
+                                              Margin="0,0,0,6" />
+                                    <CheckBox x:Name="SttLocalChannelSplitCheckBox"
+                                              Style="{StaticResource ToggleSwitchCheckBoxStyle}"
+                                              Margin="0,0,0,6" />
+                                    <CheckBox x:Name="SttSuppressBleedCheckBox"
+                                              Style="{StaticResource ToggleSwitchCheckBoxStyle}"
+                                              Margin="0,0,0,0" />
+                                </StackPanel>
 
                                 <TextBlock x:Name="SttTestResultText"
                                            Grid.Row="4" Grid.Column="1"

@@ -33,7 +33,17 @@ public sealed record AudioAttachment(
 }
 
 /// <summary>
-/// 用于超长录音分段转写的切片信息。
+/// 音频切片对应的声道角色（用于区分本地麦克风「我」与远端系统播放「对方」）。
+/// </summary>
+public enum AudioChannelRole
+{
+    Mixed = 0,
+    LocalMic = 1,
+    RemoteSpeaker = 2
+}
+
+/// <summary>
+/// 用于超长录音分段转写或本地双声道分轨转写的切片信息。
 /// </summary>
 public sealed record AudioChunkSlice(
     byte[] Bytes,
@@ -41,4 +51,5 @@ public sealed record AudioChunkSlice(
     string Format,
     string MimeType,
     int Channels,
-    TimeSpan Offset);
+    TimeSpan Offset,
+    AudioChannelRole ChannelRole = AudioChannelRole.Mixed);

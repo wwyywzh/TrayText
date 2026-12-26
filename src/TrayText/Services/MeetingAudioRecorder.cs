@@ -581,12 +581,15 @@ public sealed class MeetingAudioRecorder : IDisposable
     }
 
     /// <summary>
-    /// 为语音转写准备音频切片：文件小于服务端单次上限时直接单次上传；超长录音自动重采样至 16kHz 并切分为多个有序片段。
+    /// 为语音转写准备音频切片：
+    /// - 当 splitStereoChannels=true 且音频为双声道时，在本地将立体声拆分为左（我）/右（对方）两路 16kHz 单声道切片，并自动跳过静默声道；
+    /// - 否则常规大小直接单文件上传，超长录音自动重采样至 16kHz 并切分为多个有序片段。
     /// </summary>
     public static Task<List<AudioChunkSlice>> PrepareTranscriptionSlicesAsync(
         AudioAttachment audio,
         SttProvider provider,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool splitStereoChannels = false)
     {
         return Task.Run(() =>
         {
@@ -594,6 +597,15 @@ public sealed class MeetingAudioRecorder : IDisposable
             if (!File.Exists(audio.FilePath))
             {
                 throw new FileNotFoundException("Audio file not found.", audio.FilePath);
+            }
+
+            if (splitStereoChannels && audio.Channels >= 2)
+            {
+                var splitSlices = PrepareSplitStereoSlices(audio.FilePath, provider, cancellationToken);
+                if (splitSlices is { Count: > 0 })
+                {
+                    return splitSlices;
+                }
             }
 
             var maxBytes = AudioTranscriptionClient.GetRecommendedMaxSliceBytes(provider);
@@ -611,7 +623,8 @@ public sealed class MeetingAudioRecorder : IDisposable
                         Format: audio.Format,
                         MimeType: audio.MimeType,
                         Channels: audio.Channels,
-                        Offset: TimeSpan.Zero)
+                        Offset: TimeSpan.Zero,
+                        ChannelRole: AudioChannelRole.Mixed)
                 ];
             }
 
@@ -686,7 +699,8 @@ public sealed class MeetingAudioRecorder : IDisposable
                         Format: isM4a ? "m4a" : "wav",
                         MimeType: isM4a ? "audio/mp4" : "audio/wav",
                         Channels: wf.Channels,
-                        Offset: sliceStartOffset));
+                        Offset: sliceStartOffset,
+                        ChannelRole: AudioChannelRole.Mixed));
                 }
                 finally
                 {
@@ -702,6 +716,166 @@ public sealed class MeetingAudioRecorder : IDisposable
 
             return slices;
         }, cancellationToken);
+    }
+
+    private static List<AudioChunkSlice>? PrepareSplitStereoSlices(
+        string filePath,
+        SttProvider provider,
+        CancellationToken cancellationToken)
+    {
+        EnsureMediaFoundation();
+        using var reader = CreateAudioReader(filePath)
+            ?? throw new InvalidOperationException("Unable to decode audio file for channel splitting.");
+
+        var sourceChannels = reader.WaveFormat.Channels;
+        if (sourceChannels < 2)
+        {
+            return null;
+        }
+
+        var sp = reader.ToSampleProvider();
+        ISampleProvider resampled = sp.WaveFormat.SampleRate != TargetSampleRate
+            ? new WdlResamplingSampleProvider(sp, TargetSampleRate)
+            : sp;
+
+        var channels = resampled.WaveFormat.Channels;
+        var monoFormat = new WaveFormat(TargetSampleRate, 16, 1);
+        var segmentSeconds = provider == SttProvider.OpenRouter ? 300 : 480;
+        var targetFramesPerSlice = (long)TargetSampleRate * segmentSeconds;
+
+        const int blockFrames = 2048;
+        var floatBuf = new float[blockFrames * channels];
+        var leftPcm = new byte[blockFrames * 2];
+        var rightPcm = new byte[blockFrames * 2];
+
+        var tempDir = GetTempRecordingsDirectory();
+        Directory.CreateDirectory(tempDir);
+
+        var slices = new List<AudioChunkSlice>();
+        long totalFramesRead = 0;
+        var chunkIndex = 0;
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var leftWavPath = Path.Combine(tempDir, $"split-l-{Guid.NewGuid():N}.wav");
+            var leftM4aPath = Path.ChangeExtension(leftWavPath, ".m4a");
+            var rightWavPath = Path.Combine(tempDir, $"split-r-{Guid.NewGuid():N}.wav");
+            var rightM4aPath = Path.ChangeExtension(rightWavPath, ".m4a");
+
+            var sliceStartOffset = TimeSpan.FromSeconds((double)totalFramesRead / TargetSampleRate);
+            long framesInSlice = 0;
+            float leftPeak = 0f;
+            float rightPeak = 0f;
+            long leftActiveFrames = 0;
+            long rightActiveFrames = 0;
+
+            try
+            {
+                using (var leftWriter = new WaveFileWriter(leftWavPath, monoFormat))
+                using (var rightWriter = new WaveFileWriter(rightWavPath, monoFormat))
+                {
+                    while (framesInSlice < targetFramesPerSlice)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var wantFrames = (int)Math.Min(blockFrames, targetFramesPerSlice - framesInSlice);
+                        var wantSamples = wantFrames * channels;
+                        var readSamples = resampled.Read(floatBuf, 0, wantSamples);
+                        var readFrames = readSamples / channels;
+                        if (readFrames <= 0)
+                        {
+                            break;
+                        }
+
+                        for (var f = 0; f < readFrames; f++)
+                        {
+                            var baseIdx = f * channels;
+                            var l = Math.Clamp(floatBuf[baseIdx], -1f, 1f);
+                            var r = Math.Clamp(floatBuf[baseIdx + 1], -1f, 1f);
+
+                            var absL = MathF.Abs(l);
+                            if (absL > leftPeak) leftPeak = absL;
+                            if (absL > 0.002f) leftActiveFrames++;
+
+                            var absR = MathF.Abs(r);
+                            if (absR > rightPeak) rightPeak = absR;
+                            if (absR > 0.002f) rightActiveFrames++;
+
+                            var sL = (short)Math.Clamp((int)MathF.Round(l * short.MaxValue), short.MinValue, short.MaxValue);
+                            var sR = (short)Math.Clamp((int)MathF.Round(r * short.MaxValue), short.MinValue, short.MaxValue);
+                            leftPcm[f * 2] = (byte)(sL & 0xFF);
+                            leftPcm[f * 2 + 1] = (byte)((sL >> 8) & 0xFF);
+                            rightPcm[f * 2] = (byte)(sR & 0xFF);
+                            rightPcm[f * 2 + 1] = (byte)((sR >> 8) & 0xFF);
+                        }
+
+                        var byteCount = readFrames * 2;
+                        leftWriter.Write(leftPcm, 0, byteCount);
+                        rightWriter.Write(rightPcm, 0, byteCount);
+                        framesInSlice += readFrames;
+                        totalFramesRead += readFrames;
+                    }
+                }
+
+                if (framesInSlice == 0)
+                {
+                    break;
+                }
+
+                chunkIndex++;
+                var leftSilent = IsTrackSilent(leftPeak, leftActiveFrames, TargetSampleRate);
+                var rightSilent = IsTrackSilent(rightPeak, rightActiveFrames, TargetSampleRate);
+
+                if (!leftSilent)
+                {
+                    var finalLeft = TryCompressToSingleM4a(leftWavPath);
+                    var isM4a = finalLeft.EndsWith(".m4a", StringComparison.OrdinalIgnoreCase);
+                    slices.Add(new AudioChunkSlice(
+                        Bytes: File.ReadAllBytes(finalLeft),
+                        FileName: $"me-part-{chunkIndex:D2}.{(isM4a ? "m4a" : "wav")}",
+                        Format: isM4a ? "m4a" : "wav",
+                        MimeType: isM4a ? "audio/mp4" : "audio/wav",
+                        Channels: 1,
+                        Offset: sliceStartOffset,
+                        ChannelRole: AudioChannelRole.LocalMic));
+                }
+
+                if (!rightSilent)
+                {
+                    var finalRight = TryCompressToSingleM4a(rightWavPath);
+                    var isM4a = finalRight.EndsWith(".m4a", StringComparison.OrdinalIgnoreCase);
+                    slices.Add(new AudioChunkSlice(
+                        Bytes: File.ReadAllBytes(finalRight),
+                        FileName: $"remote-part-{chunkIndex:D2}.{(isM4a ? "m4a" : "wav")}",
+                        Format: isM4a ? "m4a" : "wav",
+                        MimeType: isM4a ? "audio/mp4" : "audio/wav",
+                        Channels: 1,
+                        Offset: sliceStartOffset,
+                        ChannelRole: AudioChannelRole.RemoteSpeaker));
+                }
+            }
+            finally
+            {
+                TryDeleteFile(leftWavPath);
+                TryDeleteFile(leftM4aPath);
+                TryDeleteFile(rightWavPath);
+                TryDeleteFile(rightM4aPath);
+            }
+
+            if (framesInSlice < targetFramesPerSlice)
+            {
+                break;
+            }
+        }
+
+        return slices.Count > 0 ? slices : null;
+    }
+
+    internal static bool IsTrackSilent(float peak, long activeFrames, int sampleRate)
+    {
+        // 峰值低于 -50dBFS（约 0.003）或整段有效音频不足 120ms，即视为静音轨并跳过上传
+        var minActiveFrames = Math.Max(1, (long)(sampleRate * 0.12));
+        return peak < 0.003f || activeFrames < minActiveFrames;
     }
 
     private void StartSpeakerCapture(long expectedGeneration, MMDevice? preselectedDevice)
