@@ -216,6 +216,97 @@
                             </Grid>
                         </StackPanel>
                     </Border>
+
+                    <!-- Dedicated Image OCR API Card -->
+                    <Border Style="{StaticResource FluentCardStyle}" Padding="18,16" Margin="0,14,0,0">
+                        <StackPanel>
+                            <TextBlock x:Name="SectionOcrTitle" FontSize="13.5" FontWeight="SemiBold"
+                                       Foreground="{DynamicResource TextPrimaryBrush}"
+                                       TextWrapping="Wrap" Margin="0,0,0,10" />
+
+                            <Grid Margin="0,0,0,6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="120" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="OcrProviderLabel" Grid.Column="0" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,8,0" />
+                                <ComboBox x:Name="OcrProviderComboBox" Grid.Column="1"
+                                          Height="32" VerticalContentAlignment="Center" FontSize="13"
+                                          SelectionChanged="OcrProviderComboBox_SelectionChanged" />
+                            </Grid>
+
+                            <TextBlock x:Name="OcrProviderHintText"
+                                       FontSize="11.5"
+                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                       TextWrapping="Wrap"
+                                       Margin="120,0,0,4" />
+
+                            <Grid x:Name="OcrDetailGrid" Margin="0,10,0,0" Visibility="Collapsed">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="120" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <TextBlock x:Name="OcrBaseUrlLabel" Grid.Row="0" Grid.Column="0" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,8,10" />
+                                <StackPanel Grid.Row="0" Grid.Column="1" Margin="0,0,0,12">
+                                    <TextBox x:Name="OcrBaseUrlTextBox" Style="{StaticResource ModernTextBoxStyle}"
+                                             TextChanged="OcrEndpointInput_Changed" />
+                                    <TextBlock x:Name="OcrResolvedUrlPreviewText" FontSize="11.5"
+                                               Foreground="{DynamicResource TextSecondaryBrush}"
+                                               Margin="2,4,0,0" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+
+                                <TextBlock x:Name="OcrApiKeyLabel" Grid.Row="1" Grid.Column="0" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,8,12" />
+                                <Grid Grid.Row="1" Grid.Column="1" Margin="0,0,0,12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <PasswordBox x:Name="OcrApiKeyPasswordBox" Grid.Column="0"
+                                                 Style="{StaticResource ModernPasswordBoxStyle}" />
+                                    <TextBox x:Name="OcrApiKeyVisibleTextBox" Grid.Column="0"
+                                             Style="{StaticResource ModernTextBoxStyle}" Visibility="Collapsed" />
+                                    <ToggleButton x:Name="ShowOcrApiKeyToggle" Grid.Column="1"
+                                                  Style="{StaticResource GhostToggleButtonStyle}"
+                                                  Margin="6,0,0,0"
+                                                  Click="ShowOcrApiKeyToggle_Click" />
+                                </Grid>
+
+                                <TextBlock x:Name="OcrModelLabel" Grid.Row="2" Grid.Column="0" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,8,4" />
+                                <Grid Grid.Row="2" Grid.Column="1" Margin="0,0,0,4">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <ComboBox x:Name="OcrModelComboBox" Grid.Column="0" IsEditable="True"
+                                              Height="34" VerticalContentAlignment="Center" FontSize="13.5"
+                                              SelectionChanged="OcrModelComboBox_SelectionChanged"
+                                              TextBoxBase.TextChanged="OcrEndpointInput_Changed" />
+                                    <Button x:Name="TestOcrConnectionButton" Grid.Column="1"
+                                            Style="{StaticResource ActionButtonStyle}"
+                                            Margin="8,0,0,0"
+                                            Click="TestOcrConnectionButton_Click" />
+                                </Grid>
+
+                                <TextBlock x:Name="OcrTestResultText"
+                                           Grid.Row="3" Grid.Column="1"
+                                           Margin="0,8,0,0"
+                                           FontSize="12.5"
+                                           TextWrapping="Wrap"
+                                           Visibility="Collapsed" />
+                            </Grid>
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
             </ScrollViewer>
 

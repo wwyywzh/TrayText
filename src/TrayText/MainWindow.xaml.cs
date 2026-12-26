@@ -639,7 +639,7 @@ public partial class MainWindow : Window
         ClearInputLabel.Text = L.Get("Main.Clear");
         UpdateInputPlaceholderText();
         ExtractImageTextLabel.Text = L.Get("Main.ExtractImageText");
-        ExtractImageTextButton.ToolTip = L.Get("Main.ExtractImageTextTip");
+        ExtractImageTextButton.ToolTip = L.Format("Main.ExtractImageTextTip", GetActiveOcrDisplayLabel());
         RemoveImageButton.ToolTip = L.Get("Main.RemoveImageTip");
         RefreshAttachedImageUi();
         CancelButton.Content = L.Get("Main.Stop");
@@ -727,6 +727,7 @@ public partial class MainWindow : Window
         ConfigStatusDot.SetResourceReference(
             System.Windows.Shapes.Shape.FillProperty,
             _settings.NeedsInitialSetup() ? "ErrorFgBrush" : "StatusDotOkBrush");
+        ExtractImageTextButton.ToolTip = L.Format("Main.ExtractImageTextTip", GetActiveOcrDisplayLabel());
     }
 
     private void RebuildActionButtons()
@@ -787,17 +788,29 @@ public partial class MainWindow : Window
         await RunActionAsync(TextAction.CreateImageOcrAction(L.IsEnglish));
     }
 
+    private string GetActiveOcrDisplayLabel()
+    {
+        if (_settings.OcrProvider == OcrProvider.SameAsCurrent)
+        {
+            return string.IsNullOrWhiteSpace(_settings.Model)
+                ? L.Get("Main.UnconfiguredModel")
+                : _settings.Model.Trim();
+        }
+
+        var providerName = _settings.OcrProvider switch
+        {
+            OcrProvider.Mistral => "Mistral",
+            OcrProvider.OpenRouter => "OpenRouter",
+            _ => "OCR"
+        };
+        var model = _settings.ResolveEffectiveOcrModel();
+        return string.IsNullOrWhiteSpace(model) ? providerName : $"{providerName} · {model}";
+    }
+
     private async Task RunActionAsync(TextAction action)
     {
         if (_isStreaming)
         {
-            return;
-        }
-
-        if (_settings.NeedsInitialSetup())
-        {
-            SetStatus(L.Get("Main.NeedConfig"), isError: true);
-            OpenInitialSetupDialog();
             return;
         }
 
@@ -810,11 +823,31 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(_settings.BaseUrl) || string.IsNullOrWhiteSpace(_settings.Model))
+        var isPureOcrAction = action.Id == TextAction.BuiltInOcrActionId && attachedImage is not null;
+        var useDedicatedOcr = attachedImage is not null && _settings.OcrProvider != OcrProvider.SameAsCurrent;
+
+        if (useDedicatedOcr && _settings.NeedsOcrSetup())
         {
-            SetStatus(L.Get("Main.NeedConfig"), isError: true);
+            SetStatus(L.Get("Main.NeedOcrConfig"), isError: true);
             OpenSettingsDialog(initialSectionIndex: 0);
             return;
+        }
+
+        if (!isPureOcrAction || !useDedicatedOcr)
+        {
+            if (_settings.NeedsInitialSetup())
+            {
+                SetStatus(L.Get("Main.NeedConfig"), isError: true);
+                OpenInitialSetupDialog();
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(_settings.BaseUrl) || string.IsNullOrWhiteSpace(_settings.Model))
+            {
+                SetStatus(L.Get("Main.NeedConfig"), isError: true);
+                OpenSettingsDialog(initialSectionIndex: 0);
+                return;
+            }
         }
 
         if (action.Id != TextAction.BuiltInOcrActionId && _settings.LastActionId != action.Id)
@@ -853,31 +886,81 @@ public partial class MainWindow : Window
         _renderTimer.Start();
         var sw = Stopwatch.StartNew();
 
+        void HandleChunk(StreamChunk chunk)
+        {
+            lock (_answerBuilder)
+            {
+                if (!string.IsNullOrEmpty(chunk.AnswerDelta))
+                {
+                    _answerBuilder.Append(chunk.AnswerDelta);
+                }
+
+                if (!string.IsNullOrEmpty(chunk.ReasoningDelta))
+                {
+                    _reasoningBuilder.Append(chunk.ReasoningDelta);
+                }
+
+                _outputDirty = true;
+            }
+        }
+
         try
         {
-            await _aiClient.StreamActionAsync(
-                _settings,
-                action,
-                inputText,
-                attachedImage,
-                chunk =>
-                {
-                    lock (_answerBuilder)
+            var effectiveHistoryModel = _settings.Model;
+
+            if (isPureOcrAction && useDedicatedOcr)
+            {
+                effectiveHistoryModel = _settings.ResolveEffectiveOcrModel();
+                await _aiClient.StreamImageOcrAsync(
+                    _settings,
+                    attachedImage!,
+                    inputText,
+                    HandleChunk,
+                    ct);
+            }
+            else if (attachedImage is not null && useDedicatedOcr)
+            {
+                // 独立 OCR 模式 + 文本操作（翻译/总结等）：先用 OCR 模型提取文字，再交由当前主 AI 模型处理
+                SetStatus(L.Format("Main.RunningOcrStep", GetActiveOcrDisplayLabel()), isBusy: true);
+                var ocrTextBuilder = new StringBuilder();
+                await _aiClient.StreamImageOcrAsync(
+                    _settings,
+                    attachedImage,
+                    optionalUserPrompt: null,
+                    chunk =>
                     {
                         if (!string.IsNullOrEmpty(chunk.AnswerDelta))
                         {
-                            _answerBuilder.Append(chunk.AnswerDelta);
+                            ocrTextBuilder.Append(chunk.AnswerDelta);
                         }
+                    },
+                    ct);
 
-                        if (!string.IsNullOrEmpty(chunk.ReasoningDelta))
-                        {
-                            _reasoningBuilder.Append(chunk.ReasoningDelta);
-                        }
+                var extractedText = ocrTextBuilder.ToString().Trim();
+                var combinedInput = string.IsNullOrWhiteSpace(inputText)
+                    ? extractedText
+                    : $"{inputText.Trim()}\n\n{extractedText}";
+                _lastDiffSourceText = extractedText;
 
-                        _outputDirty = true;
-                    }
-                },
-                ct);
+                SetStatus(L.Format("Main.RunningAction", displayName), isBusy: true);
+                await _aiClient.StreamActionAsync(
+                    _settings,
+                    action,
+                    combinedInput,
+                    image: null,
+                    HandleChunk,
+                    ct);
+            }
+            else
+            {
+                await _aiClient.StreamActionAsync(
+                    _settings,
+                    action,
+                    inputText,
+                    attachedImage,
+                    HandleChunk,
+                    ct);
+            }
 
             sw.Stop();
             _renderTimer.Stop();
@@ -903,7 +986,7 @@ public partial class MainWindow : Window
                         TimestampUtc = DateTimeOffset.UtcNow,
                         ActionId = action.Id,
                         ActionName = displayName,
-                        Model = _settings.Model,
+                        Model = effectiveHistoryModel,
                         InputText = historyInputText,
                         OutputText = finalAnswer,
                         ReasoningText = finalReasoning,

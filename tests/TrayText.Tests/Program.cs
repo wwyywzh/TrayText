@@ -1831,6 +1831,167 @@ internal static class Program
             return Task.CompletedTask;
         });
 
+        // 20. Dedicated OCR API Settings, Mistral /v1/ocr & OpenRouter Vision Routing
+        await RunTest("Dedicated OCR Settings, Mistral /v1/ocr & OpenRouter Vision", async () =>
+        {
+            // A. Endpoint routing & URL normalization
+            AssertEqual(
+                "https://api.mistral.ai/v1/ocr",
+                OpenAiCompatibleClient.ResolveOcrRequestUrl(OcrProvider.Mistral, AppSettings.MistralBaseUrl, "mistral-ocr-latest", isEnglish: true));
+            AssertEqual(
+                "https://api.mistral.ai/v1/chat/completions",
+                OpenAiCompatibleClient.ResolveOcrRequestUrl(OcrProvider.Mistral, AppSettings.MistralBaseUrl, "pixtral-large-latest", isEnglish: true));
+            AssertEqual(
+                "https://openrouter.ai/api/v1/chat/completions",
+                OpenAiCompatibleClient.ResolveOcrRequestUrl(OcrProvider.OpenRouter, AppSettings.OpenRouterBaseUrl, "google/gemini-2.5-flash", isEnglish: true));
+
+            // B. Persistence & DPAPI encryption of OcrApiKey
+            var tempCfg = Path.Combine(Path.GetTempPath(), "TrayTextOcrCfg_" + Guid.NewGuid().ToString("N")[..8]);
+            try
+            {
+                var svc = new SettingsService(tempCfg);
+                var toSave = new AppSettings
+                {
+                    BaseUrl = "https://api.openai.com/v1",
+                    Model = "gpt-5",
+                    OcrProvider = OcrProvider.Mistral,
+                    OcrBaseUrl = AppSettings.MistralBaseUrl,
+                    OcrApiKey = "mistral-secret-ocr-key",
+                    OcrModel = "mistral-ocr-latest",
+                    OcrCachedModels = ["mistral-ocr-latest", "pixtral-large-latest"]
+                };
+                svc.SaveSettings(toSave);
+                var rawJson = File.ReadAllText(svc.SettingsFilePath);
+                AssertTrue(!rawJson.Contains("mistral-secret-ocr-key", StringComparison.Ordinal),
+                    "OcrApiKey must not be saved in plaintext");
+
+                var loaded = svc.LoadSettings();
+                AssertEqual(OcrProvider.Mistral, loaded.OcrProvider);
+                AssertEqual("mistral-secret-ocr-key", loaded.OcrApiKey);
+                AssertEqual("mistral-ocr-latest", loaded.OcrModel);
+                AssertEqual(2, loaded.OcrCachedModels.Count);
+            }
+            finally
+            {
+                if (Directory.Exists(tempCfg)) Directory.Delete(tempCfg, true);
+            }
+
+            // C. End-to-end mock Mistral /v1/ocr + OpenRouter /models vision sorting
+            var port = GetFreePort();
+            using var server = new HttpListener();
+            server.Prefixes.Add($"http://127.0.0.1:{port}/");
+            server.Start();
+
+            string? seenOcrPath = null;
+            string? seenOcrBody = null;
+            string? seenOcrAuth = null;
+
+            using var cts = new CancellationTokenSource();
+            var serverTask = Task.Run(async () =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    HttpListenerContext ctx;
+                    try { ctx = await server.GetContextAsync(); }
+                    catch { break; }
+
+                    var path = ctx.Request.Url!.AbsolutePath;
+                    if (path.EndsWith("/ocr", StringComparison.OrdinalIgnoreCase))
+                    {
+                        seenOcrPath = path;
+                        seenOcrAuth = ctx.Request.Headers["Authorization"];
+                        using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                        seenOcrBody = await reader.ReadToEndAsync();
+
+                        var respJson = """
+                        {
+                          "model": "mistral-ocr-latest",
+                          "pages": [
+                            { "index": 0, "markdown": "Invoice #1024\nTotal: $42.00" },
+                            { "index": 1, "markdown": "Thank you!" }
+                          ]
+                        }
+                        """;
+                        var bytes = Encoding.UTF8.GetBytes(respJson);
+                        ctx.Response.ContentType = "application/json";
+                        await ctx.Response.OutputStream.WriteAsync(bytes);
+                        ctx.Response.Close();
+                    }
+                    else if (path.EndsWith("/models", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var modelsJson = """
+                        {
+                          "data": [
+                            { "id": "aaa/text-only-model", "architecture": { "input_modalities": ["text"] } },
+                            { "id": "zzz/vision-model", "architecture": { "input_modalities": ["text", "image"] } }
+                          ]
+                        }
+                        """;
+                        var bytes = Encoding.UTF8.GetBytes(modelsJson);
+                        ctx.Response.ContentType = "application/json";
+                        await ctx.Response.OutputStream.WriteAsync(bytes);
+                        ctx.Response.Close();
+                    }
+                    else
+                    {
+                        ctx.Response.StatusCode = 404;
+                        ctx.Response.Close();
+                    }
+                }
+            });
+
+            try
+            {
+                using var client = new OpenAiCompatibleClient();
+                var sampleImage = new ImageInput([0x89, 0x50, 0x4E, 0x47], "image/png", "receipt.png", 100, 100);
+                var mistralSettings = new AppSettings
+                {
+                    ProxyMode = ProxyMode.Direct,
+                    UiLanguage = "en-US",
+                    OcrProvider = OcrProvider.Mistral,
+                    OcrBaseUrl = $"http://127.0.0.1:{port}/v1",
+                    OcrApiKey = "sk-mistral-demo",
+                    OcrModel = "mistral-ocr-latest"
+                };
+
+                var output = new StringBuilder();
+                await client.StreamImageOcrAsync(
+                    mistralSettings,
+                    sampleImage,
+                    optionalUserPrompt: null,
+                    chunk => output.Append(chunk.AnswerDelta),
+                    CancellationToken.None);
+
+                AssertEqual("/v1/ocr", seenOcrPath);
+                AssertEqual("Bearer sk-mistral-demo", seenOcrAuth);
+                AssertTrue(seenOcrBody is not null && seenOcrBody.Contains("\"type\":\"image_url\"", StringComparison.Ordinal),
+                    "Mistral OCR payload must include document.type=image_url");
+                AssertTrue(seenOcrBody is not null && seenOcrBody.Contains("data:image/png;base64,", StringComparison.Ordinal),
+                    "Mistral OCR payload must include base64 image data URL");
+                AssertEqual("Invoice #1024\nTotal: $42.00\n\nThank you!", output.ToString());
+
+                // OpenRouter /models prioritizes image-capable models ahead of text-only models
+                var openRouterSettings = new AppSettings
+                {
+                    ProxyMode = ProxyMode.Direct,
+                    UiLanguage = "en-US",
+                    OcrProvider = OcrProvider.OpenRouter,
+                    OcrBaseUrl = $"http://127.0.0.1:{port}/v1",
+                    OcrApiKey = "sk-or-demo",
+                    OcrModel = "google/gemini-2.5-flash"
+                };
+                var modelTest = await client.TestOcrConnectionAndListModelsAsync(openRouterSettings, CancellationToken.None);
+                AssertTrue(modelTest.Success, "OpenRouter /models test should succeed");
+                AssertEqual("zzz/vision-model", modelTest.Models[0], "Vision model must be prioritized before text-only model");
+            }
+            finally
+            {
+                cts.Cancel();
+                server.Stop();
+                try { await serverTask.WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
+            }
+        });
+
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
         return failed == 0 ? 0 : 1;
     }

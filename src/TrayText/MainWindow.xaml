@@ -32,19 +32,12 @@
                 Padding="16,8,14,8">
             <Grid>
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <!-- Brand -->
-                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock Text="TrayText" FontSize="15" FontWeight="SemiBold"
-                               Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
-                </StackPanel>
-
                 <!-- Status Pills -->
-                <Grid Grid.Column="1" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="12,0,8,0">
+                <Grid Grid.Column="0" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="0,0,8,0">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
@@ -82,7 +75,7 @@
                                        FontSize="11.5"
                                        Foreground="{DynamicResource TextSecondaryBrush}"
                                        TextTrimming="CharacterEllipsis"
-                                       MaxWidth="260" />
+                                       MaxWidth="360" />
                         </StackPanel>
                     </Button>
 
@@ -117,7 +110,7 @@
                 </Grid>
 
                 <!-- Right Vector Icon Toolbar -->
-                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                     <ToggleButton x:Name="HistoryToggleButton"
                                   Style="{StaticResource GhostToggleButtonStyle}"
                                   Padding="8,4"

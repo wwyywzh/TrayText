@@ -62,9 +62,16 @@ public sealed class OpenAiCompatibleClient : IDisposable
         }
 
         var builder = new UriBuilder(uri);
-        builder.Path = string.IsNullOrEmpty(path)
-            ? "/v1/chat/completions"
-            : path + "/chat/completions";
+        if (path.EndsWith("/ocr", StringComparison.OrdinalIgnoreCase))
+        {
+            builder.Path = path[..^"/ocr".Length] + "/chat/completions";
+        }
+        else
+        {
+            builder.Path = string.IsNullOrEmpty(path)
+                ? "/v1/chat/completions"
+                : path + "/chat/completions";
+        }
 
         return builder.Uri.ToString();
     }
@@ -86,6 +93,139 @@ public sealed class OpenAiCompatibleClient : IDisposable
         }
 
         return builder.Uri.ToString();
+    }
+
+    public static string NormalizeMistralOcrUrl(string? baseUrl, bool isEnglish = false)
+    {
+        var raw = (baseUrl ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            throw new OpenAiClientException(isEnglish
+                ? "Please enter an OCR API Base URL in Settings."
+                : "请先在设置中填写 OCR API Base URL。");
+        }
+
+        if (!raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+            !raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            raw = "https://" + raw;
+        }
+
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out var uri))
+        {
+            throw new OpenAiClientException(isEnglish
+                ? $"Invalid OCR API Base URL: {raw}"
+                : $"OCR API Base URL 格式无效：{raw}");
+        }
+
+        var path = uri.AbsolutePath.TrimEnd('/');
+        if (path.EndsWith("/ocr", StringComparison.OrdinalIgnoreCase))
+        {
+            return uri.ToString();
+        }
+
+        var builder = new UriBuilder(uri);
+        if (path.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+        {
+            builder.Path = path[..^"/chat/completions".Length] + "/ocr";
+        }
+        else if (string.IsNullOrEmpty(path))
+        {
+            builder.Path = "/v1/ocr";
+        }
+        else
+        {
+            builder.Path = path + "/ocr";
+        }
+
+        return builder.Uri.ToString();
+    }
+
+    public static bool ShouldUseMistralOcrEndpoint(OcrProvider provider, string? baseUrl, string? model)
+    {
+        var rawUrl = (baseUrl ?? string.Empty).Trim().TrimEnd('/');
+        var m = (model ?? string.Empty).Trim();
+
+        if (rawUrl.EndsWith("/ocr", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (m.StartsWith("mistral-ocr", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (provider == OcrProvider.Mistral &&
+            (string.IsNullOrWhiteSpace(m) || m.Contains("ocr", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    public static string ResolveOcrRequestUrl(OcrProvider provider, string? baseUrl, string? model, bool isEnglish = false)
+    {
+        return ShouldUseMistralOcrEndpoint(provider, baseUrl, model)
+            ? NormalizeMistralOcrUrl(baseUrl, isEnglish)
+            : NormalizeChatCompletionsUrl(baseUrl, isEnglish);
+    }
+
+    public static Dictionary<string, object> BuildMistralOcrPayload(string modelName, ImageInput image)
+    {
+        return new Dictionary<string, object>
+        {
+            ["model"] = modelName.Trim(),
+            ["document"] = new Dictionary<string, string>
+            {
+                ["type"] = "image_url",
+                ["image_url"] = image.ToDataUrl()
+            },
+            ["include_image_base64"] = false
+        };
+    }
+
+    public static string ExtractMistralOcrText(string json, bool isEnglish)
+    {
+        JsonNode? root;
+        try
+        {
+            root = JsonNode.Parse(json);
+        }
+        catch (Exception ex)
+        {
+            throw new OpenAiClientException(
+                isEnglish ? $"Invalid JSON returned by OCR endpoint: {ex.Message}" : $"OCR 接口返回的 JSON 格式无效：{ex.Message}",
+                ex);
+        }
+
+        var errMsg = ExtractErrorMessage(root);
+        if (!string.IsNullOrEmpty(errMsg))
+        {
+            throw new OpenAiClientException(isEnglish ? $"OCR service returned an error: {errMsg}" : $"OCR 服务返回错误：{errMsg}");
+        }
+
+        var pageTexts = new List<string>();
+        if (root?["pages"] is JsonArray pages)
+        {
+            foreach (var page in pages)
+            {
+                var md = page?["markdown"]?.GetValue<string>() ?? page?["text"]?.GetValue<string>();
+                if (!string.IsNullOrWhiteSpace(md))
+                {
+                    pageTexts.Add(md.Trim());
+                }
+            }
+        }
+
+        if (pageTexts.Count > 0)
+        {
+            return string.Join("\n\n", pageTexts);
+        }
+
+        var fallback = root?["markdown"]?.GetValue<string>() ?? root?["text"]?.GetValue<string>();
+        return fallback?.Trim() ?? string.Empty;
     }
 
     public static List<Dictionary<string, string>> BuildMessages(TextAction action, string inputText)
@@ -486,7 +626,8 @@ public sealed class OpenAiCompatibleClient : IDisposable
 
     public async Task<ConnectionTestResult> TestConnectionAndListModelsAsync(
         AppSettings settings,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool prioritizeVisionModels = false)
     {
         var en = settings.IsEnglishUi;
 
@@ -554,7 +695,7 @@ public sealed class OpenAiCompatibleClient : IDisposable
                         []);
                 }
 
-                var (validJson, models, jsonError) = TryParseModelIds(body, en);
+                var (validJson, models, jsonError) = TryParseModelIds(body, en, prioritizeVisionModels);
                 if (!validJson)
                 {
                     return new ConnectionTestResult(false, jsonError, []);
@@ -583,6 +724,143 @@ public sealed class OpenAiCompatibleClient : IDisposable
                 return new ConnectionTestResult(false, en ? $"Connection failed: {ex.Message}" : $"连接失败：{ex.Message}", []);
             }
         }
+    }
+
+    /// <summary>
+    /// 使用配置的 OCR 服务执行图片文字识别：支持跟随当前 AI 模型、Mistral 原生 /v1/ocr、OpenRouter 视觉模型以及自定义 OpenAI 兼容接口。
+    /// </summary>
+    public async Task StreamImageOcrAsync(
+        AppSettings settings,
+        ImageInput image,
+        string? optionalUserPrompt,
+        Action<StreamChunk> onChunk,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        var en = settings.IsEnglishUi;
+
+        if (settings.OcrProvider == OcrProvider.SameAsCurrent)
+        {
+            await StreamActionAsync(
+                settings,
+                TextAction.CreateImageOcrAction(en),
+                optionalUserPrompt ?? string.Empty,
+                image,
+                onChunk,
+                cancellationToken);
+            return;
+        }
+
+        var ocrSettings = settings.BuildEffectiveOcrSettings();
+        var modelName = ocrSettings.Model.Trim();
+        if (string.IsNullOrWhiteSpace(modelName))
+        {
+            throw new OpenAiClientException(en
+                ? "Please select or enter an OCR model name in Settings."
+                : "请先在设置中填写或选择 OCR 模型名称。");
+        }
+
+        if (!ShouldUseMistralOcrEndpoint(settings.OcrProvider, ocrSettings.BaseUrl, modelName))
+        {
+            await StreamActionAsync(
+                ocrSettings,
+                TextAction.CreateImageOcrAction(en),
+                optionalUserPrompt ?? string.Empty,
+                image,
+                onChunk,
+                cancellationToken);
+            return;
+        }
+
+        var url = NormalizeMistralOcrUrl(ocrSettings.BaseUrl, en);
+        var client = GetOrCreateClient(ocrSettings);
+        var ioTimeout = StreamReadTimeoutOverride ?? TimeSpan.FromSeconds(Math.Clamp(ocrSettings.TimeoutSeconds, 10, 600));
+        var payload = BuildMistralOcrPayload(modelName, image);
+        var jsonBody = JsonSerializer.Serialize(payload);
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            Content = new StringContent(jsonBody, Encoding.UTF8, "application/json")
+        };
+        ApplyHeaders(request, ocrSettings, acceptSse: false);
+
+        HttpResponseMessage response;
+        try
+        {
+            using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            reqCts.CancelAfter(ioTimeout);
+            response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, reqCts.Token);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException ex)
+        {
+            throw new OpenAiClientException(FormatTimeoutError(ocrSettings, en), ex);
+        }
+        catch (HttpRequestException ex)
+        {
+            throw new OpenAiClientException(FormatNetworkError(ocrSettings, ex, en), ex);
+        }
+
+        using (response)
+        {
+            if (!response.IsSuccessStatusCode)
+            {
+                var errorBody = await SafeReadStringAsync(response.Content, cancellationToken, ioTimeout);
+                throw CreateHttpException(response.StatusCode, errorBody, modelName, hasImage: true, en);
+            }
+
+            var body = await ReadBodyWithTimeoutAsync(response.Content, ioTimeout, ocrSettings, en, cancellationToken);
+            var text = ExtractMistralOcrText(body, en);
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                throw CreateEmptyImageResponseException(finishReason: null, en);
+            }
+
+            onChunk(new StreamChunk(text, string.Empty));
+        }
+    }
+
+    public async Task<ConnectionTestResult> TestOcrConnectionAndListModelsAsync(
+        AppSettings settings,
+        CancellationToken cancellationToken)
+    {
+        var ocrSettings = settings.BuildEffectiveOcrSettings();
+        var prioritizeVision = settings.OcrProvider is OcrProvider.OpenRouter or OcrProvider.Mistral;
+        var res = await TestConnectionAndListModelsAsync(ocrSettings, cancellationToken, prioritizeVision);
+        if (!res.Success)
+        {
+            return res;
+        }
+
+        if (settings.OcrProvider == OcrProvider.Mistral)
+        {
+            var merged = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // 确保内置推荐的 mistral-ocr-latest 始终排在最前
+            foreach (var rec in AppSettings.GetRecommendedOcrModels(OcrProvider.Mistral))
+            {
+                if (seen.Add(rec))
+                {
+                    merged.Add(rec);
+                }
+            }
+
+            foreach (var m in res.Models)
+            {
+                if (seen.Add(m))
+                {
+                    merged.Add(m);
+                }
+            }
+
+            return new ConnectionTestResult(true, res.Message, merged);
+        }
+
+        return res;
     }
 
     private static async Task<string?> ReadLineWithIdleTimeoutAsync(
@@ -671,6 +949,13 @@ public sealed class OpenAiCompatibleClient : IDisposable
         request.Headers.Accept.Clear();
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(acceptSse ? "text/event-stream" : "application/json"));
         request.Headers.UserAgent.ParseAdd("TrayText/1.0");
+
+        var host = request.RequestUri?.Host ?? string.Empty;
+        if (host.Contains("openrouter.ai", StringComparison.OrdinalIgnoreCase))
+        {
+            request.Headers.TryAddWithoutValidation("HTTP-Referer", "https://github.com/wwyywzh/TrayText");
+            request.Headers.TryAddWithoutValidation("X-Title", "TrayText");
+        }
     }
 
     private static JsonNode? GetFirstChoice(JsonNode? root)
@@ -798,7 +1083,10 @@ public sealed class OpenAiCompatibleClient : IDisposable
         }
     }
 
-    private static (bool Valid, List<string> Models, string Error) TryParseModelIds(string json, bool isEnglish)
+    private static (bool Valid, List<string> Models, string Error) TryParseModelIds(
+        string json,
+        bool isEnglish,
+        bool prioritizeVisionModels = false)
     {
         var result = new List<string>();
         JsonNode? root;
@@ -832,17 +1120,67 @@ public sealed class OpenAiCompatibleClient : IDisposable
                 : "/models 接口返回的 JSON 结构不符合预期（缺少 data 或 models 列表），请检查 Base URL。");
         }
 
+        var visionFirst = new List<string>();
+        var others = new List<string>();
         foreach (var item in dataArray)
         {
             var id = item?["id"]?.GetValue<string>() ?? item?["name"]?.GetValue<string>();
-            if (!string.IsNullOrWhiteSpace(id))
+            if (string.IsNullOrWhiteSpace(id))
             {
-                result.Add(id.Trim());
+                continue;
+            }
+
+            var trimmed = id.Trim();
+            if (prioritizeVisionModels && IsLikelyVisionOrOcrModel(item, trimmed))
+            {
+                visionFirst.Add(trimmed);
+            }
+            else
+            {
+                others.Add(trimmed);
             }
         }
 
-        result.Sort(StringComparer.OrdinalIgnoreCase);
+        visionFirst.Sort(StringComparer.OrdinalIgnoreCase);
+        others.Sort(StringComparer.OrdinalIgnoreCase);
+        result.AddRange(visionFirst);
+        result.AddRange(others);
         return (true, result, string.Empty);
+    }
+
+    private static bool IsLikelyVisionOrOcrModel(JsonNode? item, string id)
+    {
+        // OpenRouter: architecture.input_modalities includes "image"
+        if (item?["architecture"]?["input_modalities"] is JsonArray inputModalities)
+        {
+            foreach (var mod in inputModalities)
+            {
+                if (string.Equals(mod?.GetValue<string>(), "image", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        // OpenRouter legacy field: architecture.modality contains "image"
+        var modality = item?["architecture"]?["modality"]?.GetValue<string>();
+        if (!string.IsNullOrEmpty(modality) && modality.Contains("image", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // Mistral: capabilities.vision == true
+        if (item?["capabilities"]?["vision"] is JsonValue visionVal &&
+            visionVal.TryGetValue<bool>(out var supportsVision) &&
+            supportsVision)
+        {
+            return true;
+        }
+
+        return id.Contains("ocr", StringComparison.OrdinalIgnoreCase) ||
+               id.Contains("pixtral", StringComparison.OrdinalIgnoreCase) ||
+               id.Contains("vision", StringComparison.OrdinalIgnoreCase) ||
+               id.Contains("-vl", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string? ExtractTextContent(JsonNode? node)

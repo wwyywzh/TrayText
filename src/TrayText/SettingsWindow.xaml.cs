@@ -22,6 +22,7 @@ public partial class SettingsWindow : Window
     private readonly AppColorTheme _originalColorTheme;
     private readonly AppFontSizePreset _originalFontSizePreset;
     private CancellationTokenSource? _testCts;
+    private CancellationTokenSource? _ocrTestCts;
     private CancellationTokenSource? _updateCts;
     private bool _suppressActionEditorEvents;
     private bool _suppressLanguageEvent;
@@ -30,9 +31,11 @@ public partial class SettingsWindow : Window
     private bool _suppressFontSizeEvent;
     private bool _suppressHistoryCountEvent;
     private bool _suppressProfileEvent;
+    private bool _suppressOcrProviderEvent;
     private List<ApiProfile> _editableProfiles = [];
     private string _activeProfileId = string.Empty;
     private List<string> _cachedModels = [];
+    private List<string> _ocrCachedModels = [];
 
     public AppSettings UpdatedSettings { get; private set; }
     public List<TextAction> UpdatedActions { get; private set; }
@@ -144,6 +147,16 @@ public partial class SettingsWindow : Window
         TimeoutLabel.Text = L.Get("Settings.Timeout");
         ApiKeyHintText.Text = L.Get("Settings.ApiKeyHint");
 
+        SectionOcrTitle.Text = L.Get("Settings.SectionOcr");
+        OcrProviderLabel.Text = L.Get("Settings.OcrProvider");
+        OcrBaseUrlLabel.Text = L.Get("Settings.BaseUrl");
+        OcrApiKeyLabel.Text = L.Get("Settings.ApiKey");
+        ShowOcrApiKeyToggle.Content = ShowOcrApiKeyToggle.IsChecked == true ? L.Get("Settings.Hide") : L.Get("Settings.Show");
+        OcrModelLabel.Text = L.Get("Settings.OcrModel");
+        TestOcrConnectionButton.Content = L.Get("Settings.TestAndFetch");
+        PopulateOcrProviderComboBox(GetSelectedOcrProvider());
+        UpdateOcrProviderUi();
+
         SectionProxyTitle.Text = L.Get("Settings.SectionProxy");
         ProxyDirectRadio.Content = L.Get("Settings.ProxyDirect");
         ProxySystemRadio.Content = L.Get("Settings.ProxySystem");
@@ -212,6 +225,7 @@ public partial class SettingsWindow : Window
         SaveDialogButton.Content = L.Get("Settings.Save");
 
         UpdateResolvedUrlPreview();
+        UpdateOcrResolvedUrlPreview();
     }
 
     private void LoadSettingsIntoControls(AppSettings s)
@@ -226,6 +240,19 @@ public partial class SettingsWindow : Window
         RefreshProfileComboBox(active.Id);
         LoadProfileIntoFields(active);
         TimeoutTextBox.Text = s.TimeoutSeconds.ToString();
+
+        _ocrCachedModels = AppSettings.NormalizeCachedModels(s.OcrCachedModels);
+        PopulateOcrProviderComboBox(s.OcrProvider);
+        OcrBaseUrlTextBox.Text = string.IsNullOrWhiteSpace(s.OcrBaseUrl)
+            ? AppSettings.GetDefaultOcrBaseUrl(s.OcrProvider)
+            : s.OcrBaseUrl;
+        OcrApiKeyPasswordBox.Password = s.OcrApiKey;
+        OcrApiKeyVisibleTextBox.Text = s.OcrApiKey;
+        RefreshOcrModelComboBoxItems(s.OcrProvider);
+        OcrModelComboBox.Text = string.IsNullOrWhiteSpace(s.OcrModel)
+            ? AppSettings.GetDefaultOcrModel(s.OcrProvider)
+            : s.OcrModel;
+        UpdateOcrProviderUi();
 
         ProxyDirectRadio.IsChecked = s.ProxyMode == ProxyMode.Direct;
         ProxySystemRadio.IsChecked = s.ProxyMode == ProxyMode.System;
@@ -280,6 +307,7 @@ public partial class SettingsWindow : Window
         AutoCheckUpdatesCheckBox.IsChecked = s.AutoCheckUpdates;
 
         UpdateResolvedUrlPreview();
+        UpdateOcrResolvedUrlPreview();
         UpdateCustomProxyPanelState();
     }
 
@@ -484,6 +512,14 @@ public partial class SettingsWindow : Window
         var active = s.EnsureProfilesInitialized();
         s.ApplyProfileToTopLevel(active);
         s.ColorTheme = GetSelectedColorTheme();
+
+        s.OcrProvider = GetSelectedOcrProvider();
+        s.OcrBaseUrl = OcrBaseUrlTextBox.Text.Trim();
+        s.OcrApiKey = ShowOcrApiKeyToggle.IsChecked == true
+            ? OcrApiKeyVisibleTextBox.Text.Trim()
+            : OcrApiKeyPasswordBox.Password.Trim();
+        s.OcrModel = OcrModelComboBox.Text.Trim();
+        s.OcrCachedModels = AppSettings.NormalizeCachedModels(_ocrCachedModels);
 
         if (!int.TryParse(TimeoutTextBox.Text.Trim(), out var timeout))
         {
@@ -761,6 +797,234 @@ public partial class SettingsWindow : Window
         }
     }
 
+    // --- Dedicated Image OCR Settings ---
+
+    private void PopulateOcrProviderComboBox(OcrProvider selected)
+    {
+        if (OcrProviderComboBox is null) return;
+        _suppressOcrProviderEvent = true;
+        try
+        {
+            OcrProviderComboBox.ItemsSource = new[]
+            {
+                L.Get("Settings.OcrProviderSame"),
+                L.Get("Settings.OcrProviderMistral"),
+                L.Get("Settings.OcrProviderOpenRouter"),
+                L.Get("Settings.OcrProviderCustom")
+            };
+            OcrProviderComboBox.SelectedIndex = selected switch
+            {
+                OcrProvider.Mistral => 1,
+                OcrProvider.OpenRouter => 2,
+                OcrProvider.Custom => 3,
+                _ => 0
+            };
+        }
+        finally
+        {
+            _suppressOcrProviderEvent = false;
+        }
+    }
+
+    private OcrProvider GetSelectedOcrProvider()
+    {
+        if (OcrProviderComboBox is null) return OcrProvider.SameAsCurrent;
+        return OcrProviderComboBox.SelectedIndex switch
+        {
+            1 => OcrProvider.Mistral,
+            2 => OcrProvider.OpenRouter,
+            3 => OcrProvider.Custom,
+            _ => OcrProvider.SameAsCurrent
+        };
+    }
+
+    private void OcrProviderComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressOcrProviderEvent) return;
+        var provider = GetSelectedOcrProvider();
+
+        if (provider == OcrProvider.Mistral)
+        {
+            var url = OcrBaseUrlTextBox.Text.Trim();
+            if (string.IsNullOrWhiteSpace(url) ||
+                string.Equals(url, AppSettings.OpenRouterBaseUrl, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(url, AppSettings.DefaultOpenAiBaseUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                OcrBaseUrlTextBox.Text = AppSettings.MistralBaseUrl;
+            }
+
+            var model = OcrModelComboBox.Text.Trim();
+            if (string.IsNullOrWhiteSpace(model) || model.Contains('/'))
+            {
+                OcrModelComboBox.Text = AppSettings.DefaultMistralOcrModel;
+            }
+        }
+        else if (provider == OcrProvider.OpenRouter)
+        {
+            var url = OcrBaseUrlTextBox.Text.Trim();
+            if (string.IsNullOrWhiteSpace(url) ||
+                string.Equals(url, AppSettings.MistralBaseUrl, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(url, AppSettings.DefaultOpenAiBaseUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                OcrBaseUrlTextBox.Text = AppSettings.OpenRouterBaseUrl;
+            }
+
+            var model = OcrModelComboBox.Text.Trim();
+            if (string.IsNullOrWhiteSpace(model) ||
+                model.StartsWith("mistral-ocr", StringComparison.OrdinalIgnoreCase) ||
+                model.StartsWith("pixtral", StringComparison.OrdinalIgnoreCase))
+            {
+                OcrModelComboBox.Text = AppSettings.DefaultOpenRouterOcrModel;
+            }
+        }
+
+        RefreshOcrModelComboBoxItems(provider);
+        OcrTestResultText.Visibility = Visibility.Collapsed;
+        UpdateOcrProviderUi();
+        UpdateOcrResolvedUrlPreview();
+    }
+
+    private void UpdateOcrProviderUi()
+    {
+        if (OcrDetailGrid is null || OcrProviderHintText is null) return;
+        var provider = GetSelectedOcrProvider();
+        OcrDetailGrid.Visibility = provider == OcrProvider.SameAsCurrent
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+
+        OcrProviderHintText.Text = provider switch
+        {
+            OcrProvider.Mistral => L.Get("Settings.OcrHintMistral"),
+            OcrProvider.OpenRouter => L.Get("Settings.OcrHintOpenRouter"),
+            OcrProvider.Custom => L.Get("Settings.OcrHintCustom"),
+            _ => L.Get("Settings.OcrHintSame")
+        };
+    }
+
+    private void RefreshOcrModelComboBoxItems(OcrProvider provider)
+    {
+        if (OcrModelComboBox is null) return;
+        var currentText = OcrModelComboBox.Text;
+        var items = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var rec in AppSettings.GetRecommendedOcrModels(provider))
+        {
+            if (seen.Add(rec))
+            {
+                items.Add(rec);
+            }
+        }
+
+        foreach (var cached in _ocrCachedModels)
+        {
+            if (seen.Add(cached))
+            {
+                items.Add(cached);
+            }
+        }
+
+        OcrModelComboBox.ItemsSource = items.Count > 0 ? items : null;
+        OcrModelComboBox.Text = currentText;
+    }
+
+    private void OcrEndpointInput_Changed(object sender, TextChangedEventArgs e)
+    {
+        UpdateOcrResolvedUrlPreview();
+    }
+
+    private void OcrModelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (OcrModelComboBox.SelectedItem is string selected)
+        {
+            OcrModelComboBox.Text = selected;
+        }
+
+        UpdateOcrResolvedUrlPreview();
+    }
+
+    private void UpdateOcrResolvedUrlPreview()
+    {
+        if (OcrResolvedUrlPreviewText is null) return;
+        var provider = GetSelectedOcrProvider();
+        if (provider == OcrProvider.SameAsCurrent)
+        {
+            OcrResolvedUrlPreviewText.Text = string.Empty;
+            return;
+        }
+
+        try
+        {
+            var rawBase = string.IsNullOrWhiteSpace(OcrBaseUrlTextBox.Text)
+                ? AppSettings.GetDefaultOcrBaseUrl(provider)
+                : OcrBaseUrlTextBox.Text;
+            var model = string.IsNullOrWhiteSpace(OcrModelComboBox.Text)
+                ? AppSettings.GetDefaultOcrModel(provider)
+                : OcrModelComboBox.Text;
+            var resolved = OpenAiCompatibleClient.ResolveOcrRequestUrl(provider, rawBase, model, L.IsEnglish);
+            OcrResolvedUrlPreviewText.Text = L.Format("Settings.ResolvedUrl", resolved);
+            OcrResolvedUrlPreviewText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+        }
+        catch (OpenAiClientException ex)
+        {
+            OcrResolvedUrlPreviewText.Text = ex.Message;
+            OcrResolvedUrlPreviewText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+        }
+    }
+
+    private void ShowOcrApiKeyToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (ShowOcrApiKeyToggle.IsChecked == true)
+        {
+            OcrApiKeyVisibleTextBox.Text = OcrApiKeyPasswordBox.Password;
+            OcrApiKeyPasswordBox.Visibility = Visibility.Collapsed;
+            OcrApiKeyVisibleTextBox.Visibility = Visibility.Visible;
+            ShowOcrApiKeyToggle.Content = L.Get("Settings.Hide");
+        }
+        else
+        {
+            OcrApiKeyPasswordBox.Password = OcrApiKeyVisibleTextBox.Text;
+            OcrApiKeyVisibleTextBox.Visibility = Visibility.Collapsed;
+            OcrApiKeyPasswordBox.Visibility = Visibility.Visible;
+            ShowOcrApiKeyToggle.Content = L.Get("Settings.Show");
+        }
+    }
+
+    private async void TestOcrConnectionButton_Click(object sender, RoutedEventArgs e)
+    {
+        _ocrTestCts?.Cancel();
+        _ocrTestCts?.Dispose();
+        _ocrTestCts = new CancellationTokenSource();
+
+        var candidate = BuildSettingsFromControls();
+        TestOcrConnectionButton.IsEnabled = false;
+        OcrTestResultText.Visibility = Visibility.Visible;
+        OcrTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+        OcrTestResultText.Text = L.Get("Settings.Testing");
+
+        try
+        {
+            var result = await _aiClient.TestOcrConnectionAndListModelsAsync(candidate, _ocrTestCts.Token);
+            OcrTestResultText.Text = result.Message;
+            OcrTestResultText.SetResourceReference(
+                TextBlock.ForegroundProperty,
+                result.Success ? "SuccessFgBrush" : "ErrorFgBrush");
+
+            if (result.Models.Count > 0)
+            {
+                var currentText = OcrModelComboBox.Text.Trim();
+                _ocrCachedModels = AppSettings.NormalizeCachedModels(result.Models);
+                OcrModelComboBox.ItemsSource = _ocrCachedModels;
+                OcrModelComboBox.Text = string.IsNullOrWhiteSpace(currentText) ? _ocrCachedModels[0] : currentText;
+                UpdateOcrResolvedUrlPreview();
+            }
+        }
+        finally
+        {
+            TestOcrConnectionButton.IsEnabled = true;
+        }
+    }
+
     private void HotKeyRecorderTextBox_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         e.Handled = true;
@@ -939,6 +1203,32 @@ public partial class SettingsWindow : Window
                 MessageBox.Show(this, $"[{profile.Name}] {ex.Message}", L.Get("Settings.ValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
+        }
+
+        if (candidate.OcrProvider != OcrProvider.SameAsCurrent)
+        {
+            var effectiveOcrUrl = candidate.ResolveEffectiveOcrBaseUrl();
+            var effectiveOcrModel = candidate.ResolveEffectiveOcrModel();
+            try
+            {
+                _ = OpenAiCompatibleClient.ResolveOcrRequestUrl(candidate.OcrProvider, effectiveOcrUrl, effectiveOcrModel, L.IsEnglish);
+            }
+            catch (OpenAiClientException ex)
+            {
+                SelectSection(0);
+                MessageBox.Show(this, ex.Message, L.Get("Settings.ValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(effectiveOcrModel))
+            {
+                SelectSection(0);
+                MessageBox.Show(this, L.Get("Settings.OcrModelEmptyError"), L.Get("Settings.ValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            candidate.OcrBaseUrl = effectiveOcrUrl;
+            candidate.OcrModel = effectiveOcrModel;
         }
 
         if (candidate.ProxyMode == ProxyMode.Custom)
@@ -1147,6 +1437,7 @@ public partial class SettingsWindow : Window
     private void CancelButton_Click(object sender, RoutedEventArgs e)
     {
         _testCts?.Cancel();
+        _ocrTestCts?.Cancel();
         _updateCts?.Cancel();
         DialogResult = false;
     }
@@ -1163,6 +1454,8 @@ public partial class SettingsWindow : Window
 
         _testCts?.Cancel();
         _testCts?.Dispose();
+        _ocrTestCts?.Cancel();
+        _ocrTestCts?.Dispose();
         _updateCts?.Cancel();
         _updateCts?.Dispose();
         base.OnClosed(e);

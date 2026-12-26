@@ -46,9 +46,22 @@ public enum AppFontSizePreset
     ExtraLarge
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum OcrProvider
+{
+    SameAsCurrent,
+    Mistral,
+    OpenRouter,
+    Custom
+}
+
 public sealed class AppSettings
 {
     public const string DefaultOpenAiBaseUrl = "https://api.openai.com/v1";
+    public const string MistralBaseUrl = "https://api.mistral.ai/v1";
+    public const string OpenRouterBaseUrl = "https://openrouter.ai/api/v1";
+    public const string DefaultMistralOcrModel = "mistral-ocr-latest";
+    public const string DefaultOpenRouterOcrModel = "google/gemini-2.5-flash";
     public const int MinHistoryMaxCount = 0;
     public const int MaxHistoryMaxCount = 20;
     public const int DefaultHistoryMaxCount = 20;
@@ -78,6 +91,22 @@ public sealed class AppSettings
     public List<ApiProfile> Profiles { get; set; } = [];
 
     public string ActiveProfileId { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 独立的图片 OCR 服务商：可跟随当前 AI 模型，或使用内置 Mistral / OpenRouter / 自定义 OpenAI 兼容接口。
+    /// </summary>
+    public OcrProvider OcrProvider { get; set; } = OcrProvider.SameAsCurrent;
+
+    public string OcrBaseUrl { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public string OcrApiKey { get; set; } = string.Empty;
+
+    public string EncryptedOcrApiKey { get; set; } = string.Empty;
+
+    public string OcrModel { get; set; } = string.Empty;
+
+    public List<string> OcrCachedModels { get; set; } = [];
 
     public int TimeoutSeconds { get; set; } = 90;
 
@@ -288,6 +317,85 @@ public sealed class AppSettings
         return false;
     }
 
+    public static string GetDefaultOcrBaseUrl(OcrProvider provider) => provider switch
+    {
+        OcrProvider.Mistral => MistralBaseUrl,
+        OcrProvider.OpenRouter => OpenRouterBaseUrl,
+        _ => string.Empty
+    };
+
+    public static string GetDefaultOcrModel(OcrProvider provider) => provider switch
+    {
+        OcrProvider.Mistral => DefaultMistralOcrModel,
+        OcrProvider.OpenRouter => DefaultOpenRouterOcrModel,
+        _ => string.Empty
+    };
+
+    public static IReadOnlyList<string> GetRecommendedOcrModels(OcrProvider provider) => provider switch
+    {
+        OcrProvider.Mistral => [DefaultMistralOcrModel, "pixtral-large-latest", "mistral-small-latest"],
+        OcrProvider.OpenRouter =>
+        [
+            DefaultOpenRouterOcrModel,
+            "openai/gpt-4o-mini",
+            "mistralai/mistral-small-3.2-24b-instruct",
+            "qwen/qwen2.5-vl-72b-instruct"
+        ],
+        _ => []
+    };
+
+    public string ResolveEffectiveOcrBaseUrl()
+    {
+        if (OcrProvider == OcrProvider.SameAsCurrent)
+        {
+            return BaseUrl;
+        }
+
+        return string.IsNullOrWhiteSpace(OcrBaseUrl)
+            ? GetDefaultOcrBaseUrl(OcrProvider)
+            : OcrBaseUrl.Trim();
+    }
+
+    public string ResolveEffectiveOcrModel()
+    {
+        if (OcrProvider == OcrProvider.SameAsCurrent)
+        {
+            return Model;
+        }
+
+        return string.IsNullOrWhiteSpace(OcrModel)
+            ? GetDefaultOcrModel(OcrProvider)
+            : OcrModel.Trim();
+    }
+
+    public bool NeedsOcrSetup()
+    {
+        if (OcrProvider == OcrProvider.SameAsCurrent)
+        {
+            return NeedsInitialSetup();
+        }
+
+        return string.IsNullOrWhiteSpace(ResolveEffectiveOcrBaseUrl()) ||
+               string.IsNullOrWhiteSpace(ResolveEffectiveOcrModel());
+    }
+
+    public AppSettings BuildEffectiveOcrSettings()
+    {
+        var effective = Clone();
+        if (OcrProvider == OcrProvider.SameAsCurrent)
+        {
+            return effective;
+        }
+
+        effective.BaseUrl = ResolveEffectiveOcrBaseUrl();
+        effective.ApiKey = OcrApiKey;
+        effective.EncryptedApiKey = EncryptedOcrApiKey;
+        effective.Model = ResolveEffectiveOcrModel();
+        effective.DisableThinking = false;
+        effective.CachedModels = NormalizeCachedModels(OcrCachedModels);
+        return effective;
+    }
+
     public AppSettings Clone()
     {
         return new AppSettings
@@ -300,6 +408,12 @@ public sealed class AppSettings
             CachedModels = NormalizeCachedModels(CachedModels),
             Profiles = (Profiles ?? []).Select(p => p.Clone()).ToList(),
             ActiveProfileId = ActiveProfileId,
+            OcrProvider = OcrProvider,
+            OcrBaseUrl = OcrBaseUrl,
+            OcrApiKey = OcrApiKey,
+            EncryptedOcrApiKey = EncryptedOcrApiKey,
+            OcrModel = OcrModel,
+            OcrCachedModels = NormalizeCachedModels(OcrCachedModels),
             TimeoutSeconds = TimeoutSeconds,
             ProxyMode = ProxyMode,
             ProxyProtocol = ProxyProtocol,
