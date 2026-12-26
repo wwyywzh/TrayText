@@ -32,7 +32,9 @@ public sealed class SettingsService
         {
             if (!File.Exists(SettingsFilePath))
             {
-                return new AppSettings();
+                var defaults = new AppSettings();
+                defaults.EnsureProfilesInitialized();
+                return defaults;
             }
 
             var json = File.ReadAllText(SettingsFilePath);
@@ -56,7 +58,9 @@ public sealed class SettingsService
         }
         catch
         {
-            return new AppSettings();
+            var fallback = new AppSettings();
+            fallback.EnsureProfilesInitialized();
+            return fallback;
         }
     }
 

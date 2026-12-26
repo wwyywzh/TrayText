@@ -25,7 +25,22 @@ public partial class App : Application
         // 提权原地升级接力（当程序位于 C:\traytext 或 Program Files 等受写保护目录时）
         if (InPlaceUpdateService.TryParseElevatedApplyArgs(e.Args, out var elevatedOldPid, out var targetExePath))
         {
-            InPlaceUpdateService.ExecuteElevatedApply(Environment.ProcessPath ?? string.Empty, elevatedOldPid, targetExePath);
+            if (!InPlaceUpdateService.ExecuteElevatedApply(
+                    Environment.ProcessPath ?? string.Empty,
+                    elevatedOldPid,
+                    targetExePath,
+                    out var elevatedError,
+                    enforceFallbackStagingDir: true))
+            {
+                MessageBox.Show(
+                    string.IsNullOrWhiteSpace(elevatedError)
+                        ? "Update failed. The existing executable was not modified."
+                        : $"Update failed:\n{elevatedError}",
+                    "TrayText",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
+
             Shutdown(0);
             return;
         }
@@ -44,7 +59,20 @@ public partial class App : Application
             InPlaceUpdateService.CleanupStagingDirectory(Path.Combine(appDir, InPlaceUpdateService.StagingDirectoryName));
         }
 
-        InPlaceUpdateService.CleanupStagingDirectory(InPlaceUpdateService.GetUserFallbackStagingDirectory());
+        var fallbackStagingDir = InPlaceUpdateService.GetUserFallbackStagingDirectory();
+        InPlaceUpdateService.CleanupStagingDirectory(fallbackStagingDir);
+        if (Directory.Exists(fallbackStagingDir))
+        {
+            // 若刚刚由提权暂存进程通过 explorer.exe 拉起新版，提权进程可能仍在退出中，后台短暂重试清理
+            _ = Task.Run(async () =>
+            {
+                for (var attempt = 0; attempt < 5 && Directory.Exists(fallbackStagingDir); attempt++)
+                {
+                    await Task.Delay(800);
+                    InPlaceUpdateService.CleanupStagingDirectory(fallbackStagingDir);
+                }
+            });
+        }
 
         _singleInstance = new SingleInstanceManager();
         if (!_singleInstance.TryAcquireOrSignalExisting())

@@ -160,15 +160,83 @@ public static class InPlaceUpdateService
         return (true, null);
     }
 
+    private static string QuoteWindowsArgument(string value)
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append('"');
+        var backslashes = 0;
+        foreach (var ch in value)
+        {
+            if (ch == '\\')
+            {
+                backslashes++;
+            }
+            else if (ch == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1);
+                sb.Append('"');
+                backslashes = 0;
+            }
+            else
+            {
+                if (backslashes > 0)
+                {
+                    sb.Append('\\', backslashes);
+                    backslashes = 0;
+                }
+
+                sb.Append(ch);
+            }
+        }
+
+        if (backslashes > 0)
+        {
+            sb.Append('\\', backslashes * 2);
+        }
+
+        sb.Append('"');
+        return sb.ToString();
+    }
+
+    private static bool IsPathWithinDirectory(string filePath, string directoryPath)
+    {
+        try
+        {
+            var fullFile = Path.GetFullPath(filePath);
+            var fullDir = Path.GetFullPath(directoryPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                          + Path.DirectorySeparatorChar;
+            return fullFile.StartsWith(fullDir, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void RetryFileOperation(Action operation, int maxAttempts = 5, int delayMs = 150)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                operation();
+                return;
+            }
+            catch (Exception ex) when (attempt < maxAttempts && (ex is IOException || ex is UnauthorizedAccessException))
+            {
+                Thread.Sleep(delayMs * attempt);
+            }
+        }
+    }
+
     private static bool StartElevatedApplyProcess(string stagedExePath, int oldProcessId, string targetExePath)
     {
-        var escapedTarget = targetExePath.Replace("\"", "\\\"");
         var psi = new ProcessStartInfo(stagedExePath)
         {
             WorkingDirectory = Path.GetDirectoryName(stagedExePath) ?? string.Empty,
             UseShellExecute = true,
             Verb = "runas",
-            Arguments = $"{ElevatedApplyArg} {oldProcessId} \"{escapedTarget}\""
+            Arguments = $"{ElevatedApplyArg} {oldProcessId} {QuoteWindowsArgument(targetExePath)}"
         };
 
         using var proc = Process.Start(psi);
@@ -191,8 +259,13 @@ public static class InPlaceUpdateService
                 oldProcessId > 0 &&
                 !string.IsNullOrWhiteSpace(args[i + 2]))
             {
-                targetExePath = args[i + 2].Trim().Trim('"');
-                return Path.IsPathRooted(targetExePath);
+                var candidate = args[i + 2].Trim().Trim('"');
+                if (Path.IsPathRooted(candidate) &&
+                    candidate.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    targetExePath = candidate;
+                    return true;
+                }
             }
         }
 
@@ -205,37 +278,72 @@ public static class InPlaceUpdateService
     /// 提权后的新版暂存进程执行：等待旧进程退出 → 替换受保护目录中的目标 EXE → 清理备份 → 以普通用户权限重启目标 EXE。
     /// </summary>
     public static bool ExecuteElevatedApply(string stagedExePath, int oldProcessId, string targetExePath)
+        => ExecuteElevatedApply(stagedExePath, oldProcessId, targetExePath, out _, enforceFallbackStagingDir: false);
+
+    /// <summary>
+    /// 提权后的新版暂存进程执行（带错误信息与暂存目录边界校验）。
+    /// </summary>
+    public static bool ExecuteElevatedApply(
+        string stagedExePath,
+        int oldProcessId,
+        string targetExePath,
+        out string? errorMessage,
+        bool enforceFallbackStagingDir = false)
     {
+        errorMessage = null;
         if (string.IsNullOrWhiteSpace(stagedExePath) || !File.Exists(stagedExePath) ||
             string.IsNullOrWhiteSpace(targetExePath))
         {
+            errorMessage = "Invalid updater or target executable path.";
+            return false;
+        }
+
+        if (!Path.IsPathRooted(targetExePath) || !targetExePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            errorMessage = "Target path must be a rooted .exe file.";
+            return false;
+        }
+
+        var fullStaged = Path.GetFullPath(stagedExePath);
+        var fullTarget = Path.GetFullPath(targetExePath);
+        if (string.Equals(fullStaged, fullTarget, StringComparison.OrdinalIgnoreCase))
+        {
+            errorMessage = "Updater executable path cannot match the target executable path.";
+            return false;
+        }
+
+        if (enforceFallbackStagingDir && !IsPathWithinDirectory(fullStaged, GetUserFallbackStagingDirectory()))
+        {
+            errorMessage = "Elevated updater must run from the TrayText staging directory.";
             return false;
         }
 
         WaitForProcessExit(oldProcessId);
 
-        var backupPath = targetExePath + OldExeExtension;
+        var backupPath = fullTarget + OldExeExtension;
         TryDeleteFile(backupPath);
 
         try
         {
-            if (File.Exists(targetExePath))
+            if (File.Exists(fullTarget))
             {
-                File.Move(targetExePath, backupPath);
+                RetryFileOperation(() => File.Move(fullTarget, backupPath));
             }
         }
-        catch
+        catch (Exception ex)
         {
+            errorMessage = $"Failed to back up existing executable: {ex.Message}";
             return false;
         }
 
         try
         {
-            File.Copy(stagedExePath, targetExePath, overwrite: true);
+            RetryFileOperation(() => File.Copy(fullStaged, fullTarget, overwrite: true));
         }
-        catch
+        catch (Exception ex)
         {
-            Rollback(targetExePath, backupPath);
+            Rollback(fullTarget, backupPath);
+            errorMessage = $"Failed to copy updated executable: {ex.Message}";
             return false;
         }
 
@@ -244,7 +352,7 @@ public static class InPlaceUpdateService
         // 通过 explorer.exe 以普通用户权限拉起新版程序，避免重启后长期处于管理员权限
         try
         {
-            var psi = new ProcessStartInfo("explorer.exe", $"\"{targetExePath}\"")
+            var psi = new ProcessStartInfo("explorer.exe", QuoteWindowsArgument(fullTarget))
             {
                 UseShellExecute = false
             };
@@ -254,9 +362,9 @@ public static class InPlaceUpdateService
         {
             try
             {
-                var fallback = new ProcessStartInfo(targetExePath)
+                var fallback = new ProcessStartInfo(fullTarget)
                 {
-                    WorkingDirectory = Path.GetDirectoryName(targetExePath) ?? string.Empty,
+                    WorkingDirectory = Path.GetDirectoryName(fullTarget) ?? string.Empty,
                     UseShellExecute = true
                 };
                 using var _ = Process.Start(fallback);

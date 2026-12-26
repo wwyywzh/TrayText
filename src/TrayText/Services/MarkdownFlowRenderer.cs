@@ -21,8 +21,8 @@ public static partial class MarkdownFlowRenderer
     private static readonly Brush LightHeadingBrush = CreateFrozenBrush(0x0F, 0x17, 0x2A);
     private static readonly Brush LightCodeBgBrush = CreateFrozenBrush(0xF1, 0xF5, 0xF9);
     private static readonly Brush LightCodeBorderBrush = CreateFrozenBrush(0xE2, 0xE8, 0xF0);
-    private static readonly Brush LightCodeTextBrush = CreateFrozenBrush(0xB9, 0x1C, 0x1C);
-    private static readonly Brush LightQuoteBorderBrush = CreateFrozenBrush(0xDA, 0x29, 0x1C);
+    private static readonly Brush LightCodeTextBrush = CreateFrozenBrush(0xB4, 0x53, 0x09);
+    private static readonly Brush LightQuoteBorderBrush = CreateFrozenBrush(0xD9, 0x77, 0x06);
     private static readonly Brush LightQuoteBgBrush = CreateFrozenBrush(0xF8, 0xFA, 0xFC);
     private static readonly Brush LightQuoteTextBrush = CreateFrozenBrush(0x47, 0x55, 0x69);
 
@@ -31,8 +31,8 @@ public static partial class MarkdownFlowRenderer
     private static readonly Brush DarkHeadingBrush = CreateFrozenBrush(0xFF, 0xFF, 0xFF);
     private static readonly Brush DarkCodeBgBrush = CreateFrozenBrush(0x1E, 0x21, 0x26);
     private static readonly Brush DarkCodeBorderBrush = CreateFrozenBrush(0x36, 0x3B, 0x44);
-    private static readonly Brush DarkCodeTextBrush = CreateFrozenBrush(0xFC, 0xA5, 0xA5);
-    private static readonly Brush DarkQuoteBorderBrush = CreateFrozenBrush(0xEF, 0x44, 0x44);
+    private static readonly Brush DarkCodeTextBrush = CreateFrozenBrush(0xFD, 0xE6, 0x8A);
+    private static readonly Brush DarkQuoteBorderBrush = CreateFrozenBrush(0xF5, 0x9E, 0x0B);
     private static readonly Brush DarkQuoteBgBrush = CreateFrozenBrush(0x2D, 0x31, 0x38);
     private static readonly Brush DarkQuoteTextBrush = CreateFrozenBrush(0xCB, 0xD5, 0xE1);
 
@@ -46,13 +46,25 @@ public static partial class MarkdownFlowRenderer
         Brush QuoteBg,
         Brush QuoteText);
 
+    private static Brush ResolveThemeBrush(string key, Brush fallback)
+    {
+        if (Application.Current?.Resources[key] is Brush brush)
+        {
+            return brush;
+        }
+
+        return fallback;
+    }
+
     public static FlowDocument Render(string? markdown, bool? isDark = null, AppFontSizePreset? fontSizePreset = null)
     {
         var dark = isDark ?? ThemeService.IsDark;
         var metrics = ThemeService.GetFontMetrics(fontSizePreset ?? ThemeService.CurrentFontSizePreset);
+        var accent = ResolveThemeBrush("AccentBrush", dark ? DarkQuoteBorderBrush : LightQuoteBorderBrush);
+        var codeText = ResolveThemeBrush(dark ? "AccentGuideTextBrush" : "AccentHoverBrush", dark ? DarkCodeTextBrush : LightCodeTextBrush);
         var p = dark
-            ? new Palette(DarkTextBrush, DarkHeadingBrush, DarkCodeBgBrush, DarkCodeBorderBrush, DarkCodeTextBrush, DarkQuoteBorderBrush, DarkQuoteBgBrush, DarkQuoteTextBrush)
-            : new Palette(LightTextBrush, LightHeadingBrush, LightCodeBgBrush, LightCodeBorderBrush, LightCodeTextBrush, LightQuoteBorderBrush, LightQuoteBgBrush, LightQuoteTextBrush);
+            ? new Palette(DarkTextBrush, DarkHeadingBrush, DarkCodeBgBrush, DarkCodeBorderBrush, codeText, accent, DarkQuoteBgBrush, DarkQuoteTextBrush)
+            : new Palette(LightTextBrush, LightHeadingBrush, LightCodeBgBrush, LightCodeBorderBrush, codeText, accent, LightQuoteBgBrush, LightQuoteTextBrush);
 
         var doc = new FlowDocument
         {

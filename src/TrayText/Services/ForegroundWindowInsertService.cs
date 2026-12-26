@@ -82,14 +82,13 @@ public static class ForegroundWindowInsertService
             _ = SetForegroundWindow(targetHwnd);
             await Task.Delay(90);
 
-            // 再次确认目标窗口有效后发送 Ctrl+V
-            if (!IsWindow(targetHwnd))
+            // 再次确认目标窗口有效且已成功获得前台焦点，避免将 Ctrl+V 发到错误窗口
+            if (!IsWindow(targetHwnd) || GetForegroundWindow() != targetHwnd)
             {
                 return false;
             }
 
-            SendCtrlV();
-            return true;
+            return SendCtrlV();
         }
         catch
         {
@@ -97,7 +96,7 @@ public static class ForegroundWindowInsertService
         }
     }
 
-    private static void SendCtrlV()
+    private static bool SendCtrlV()
     {
         var inputs = new INPUT[]
         {
@@ -107,7 +106,8 @@ public static class ForegroundWindowInsertService
             CreateKeyInput(VkControl, keyUp: true)
         };
 
-        _ = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+        var sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+        return sent == (uint)inputs.Length;
     }
 
     private static INPUT CreateKeyInput(ushort vk, bool keyUp)

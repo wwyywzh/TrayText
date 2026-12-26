@@ -10,13 +10,13 @@
     <sys:Double x:Key="HistoryInputFontSize">12</sys:Double>
     <sys:Double x:Key="HistoryOutputFontSize">11.5</sys:Double>
 
-    <!-- Default Light Palette (dynamically swapped by ThemeService for Dark Mode) -->
-    <SolidColorBrush x:Key="AccentBrush" Color="#0284C7" />
-    <SolidColorBrush x:Key="AccentHoverBrush" Color="#0369A1" />
-    <SolidColorBrush x:Key="AccentPressedBrush" Color="#075985" />
-    <SolidColorBrush x:Key="AccentSoftBgBrush" Color="#F0F9FF" />
-    <SolidColorBrush x:Key="AccentSoftBorderBrush" Color="#BAE6FD" />
-    <SolidColorBrush x:Key="AccentGuideTextBrush" Color="#0C4A6E" />
+    <!-- Default Light Palette (Amber accent; dynamically swapped by ThemeService) -->
+    <SolidColorBrush x:Key="AccentBrush" Color="#D97706" />
+    <SolidColorBrush x:Key="AccentHoverBrush" Color="#B45309" />
+    <SolidColorBrush x:Key="AccentPressedBrush" Color="#92400E" />
+    <SolidColorBrush x:Key="AccentSoftBgBrush" Color="#FFFBEB" />
+    <SolidColorBrush x:Key="AccentSoftBorderBrush" Color="#FDE68A" />
+    <SolidColorBrush x:Key="AccentGuideTextBrush" Color="#78350F" />
     <SolidColorBrush x:Key="ErrorFgBrush" Color="#DC2626" />
 
     <SolidColorBrush x:Key="CanvasBgBrush" Color="#F3F5F8" />

@@ -1926,7 +1926,12 @@ public partial class MainWindow : Window
         var pasted = await ForegroundWindowInsertService.PasteIntoWindowAsync(_previousForegroundHwnd);
         if (!pasted)
         {
-            SetStatus(L.Get("Main.InsertBackCopiedOnly"));
+            var msg = L.Get("Main.InsertBackCopiedOnly");
+            SetStatus(msg);
+            if (!IsVisible || WindowState == WindowState.Minimized)
+            {
+                TrayBalloonRequested?.Invoke(this, new TrayBalloonArgs("TrayText", msg));
+            }
         }
     }
 

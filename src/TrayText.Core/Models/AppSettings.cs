@@ -230,6 +230,7 @@ public sealed class AppSettings
         {
             active = Profiles[0];
             ActiveProfileId = active.Id;
+            ApplyProfileToTopLevel(active);
         }
 
         return active;

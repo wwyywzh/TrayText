@@ -286,9 +286,11 @@ public sealed class OpenAiCompatibleClient : IDisposable
         var mentionsParam =
             lower.Contains("reasoning_effort", StringComparison.Ordinal) ||
             lower.Contains("enable_thinking", StringComparison.Ordinal) ||
+            lower.Contains("thinking_budget", StringComparison.Ordinal) ||
             lower.Contains("\"thinking\"", StringComparison.Ordinal) ||
             lower.Contains("'thinking'", StringComparison.Ordinal) ||
-            lower.Contains("thinking", StringComparison.Ordinal) ||
+            lower.Contains("parameter thinking", StringComparison.Ordinal) ||
+            lower.Contains("field thinking", StringComparison.Ordinal) ||
             lower.Contains("\"think\"", StringComparison.Ordinal) ||
             lower.Contains("'think'", StringComparison.Ordinal);
 

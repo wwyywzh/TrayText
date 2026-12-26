@@ -913,6 +913,34 @@ public partial class SettingsWindow : Window
             return;
         }
 
+        foreach (var profile in candidate.Profiles)
+        {
+            if (string.Equals(profile.Id, candidate.ActiveProfileId, StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(profile.BaseUrl))
+            {
+                continue;
+            }
+
+            try
+            {
+                _ = OpenAiCompatibleClient.NormalizeChatCompletionsUrl(profile.BaseUrl, L.IsEnglish);
+            }
+            catch (OpenAiClientException ex)
+            {
+                SelectSection(0);
+                _activeProfileId = profile.Id;
+                RefreshProfileComboBox(_activeProfileId);
+                var editable = _editableProfiles.FirstOrDefault(p => string.Equals(p.Id, profile.Id, StringComparison.OrdinalIgnoreCase));
+                if (editable is not null)
+                {
+                    LoadProfileIntoFields(editable);
+                }
+
+                MessageBox.Show(this, $"[{profile.Name}] {ex.Message}", L.Get("Settings.ValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+        }
+
         if (candidate.ProxyMode == ProxyMode.Custom)
         {
             try

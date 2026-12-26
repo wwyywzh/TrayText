@@ -13,7 +13,7 @@ public sealed class SpeechService : IDisposable
 
     private readonly object _sync = new();
     private object? _voice;
-    private CancellationTokenSource? _pollCts;
+    private System.Windows.Threading.DispatcherTimer? _pollTimer;
     private bool _isSpeaking;
     private bool _disposed;
 
@@ -158,65 +158,97 @@ public sealed class SpeechService : IDisposable
 
     private void StartCompletionWatcher(dynamic voice)
     {
-        var cts = new CancellationTokenSource();
-        lock (_sync) _pollCts = cts;
-        var token = cts.Token;
-
-        _ = Task.Run(async () =>
+        StopPolling();
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher is null)
         {
-            try
+            return;
+        }
+
+        var tickCount = 0;
+        var timer = new System.Windows.Threading.DispatcherTimer(
+            TimeSpan.FromMilliseconds(200),
+            System.Windows.Threading.DispatcherPriority.Background,
+            (_, _) =>
             {
-                // 等待一小段时间让异步朗读进入 RunningState == 2
-                await Task.Delay(250, token);
-                while (!token.IsCancellationRequested)
+                tickCount++;
+                // 等待至少一个周期让异步朗读进入 RunningState == 2
+                if (tickCount < 2)
                 {
-                    int runningState;
-                    try
-                    {
-                        // SpeechRunState: 1 = SRSEDone, 2 = SRSEIsSpeaking
-                        runningState = (int)voice.Status.RunningState;
-                    }
-                    catch
-                    {
-                        break;
-                    }
-
-                    if (runningState != 2)
-                    {
-                        break;
-                    }
-
-                    await Task.Delay(200, token);
+                    return;
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-            catch
-            {
-            }
 
-            if (!token.IsCancellationRequested)
-            {
-                SetSpeakingState(false);
-            }
-        }, token);
+                int runningState;
+                try
+                {
+                    object? current;
+                    lock (_sync)
+                    {
+                        if (_disposed || !ReferenceEquals(_voice, voice))
+                        {
+                            StopPolling();
+                            return;
+                        }
+
+                        current = _voice;
+                    }
+
+                    if (current is null)
+                    {
+                        StopPolling();
+                        return;
+                    }
+
+                    // SpeechRunState: 1 = SRSEDone, 2 = SRSEIsSpeaking
+                    runningState = (int)((dynamic)current).Status.RunningState;
+                }
+                catch
+                {
+                    StopPolling();
+                    SetSpeakingState(false);
+                    return;
+                }
+
+                if (runningState != 2)
+                {
+                    StopPolling();
+                    SetSpeakingState(false);
+                }
+            },
+            dispatcher);
+
+        lock (_sync)
+        {
+            _pollTimer = timer;
+        }
+
+        timer.Start();
     }
 
     private void StopPolling()
     {
-        CancellationTokenSource? cts;
+        System.Windows.Threading.DispatcherTimer? timer;
         lock (_sync)
         {
-            cts = _pollCts;
-            _pollCts = null;
+            timer = _pollTimer;
+            _pollTimer = null;
+        }
+
+        if (timer is null)
+        {
+            return;
         }
 
         try
         {
-            cts?.Cancel();
-            cts?.Dispose();
+            if (timer.Dispatcher.CheckAccess())
+            {
+                timer.Stop();
+            }
+            else
+            {
+                timer.Dispatcher.BeginInvoke(timer.Stop);
+            }
         }
         catch
         {

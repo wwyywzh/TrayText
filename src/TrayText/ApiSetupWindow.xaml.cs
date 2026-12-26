@@ -97,6 +97,7 @@ public partial class ApiSetupWindow : Window
         s.Model = ModelComboBox.Text.Trim();
         s.CachedModels = AppSettings.NormalizeCachedModels(_cachedModels);
         s.UiLanguage = L.CurrentLanguage;
+        s.SyncTopLevelToActiveProfile();
         return s;
     }
 

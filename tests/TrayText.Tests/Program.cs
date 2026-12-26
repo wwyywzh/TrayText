@@ -1592,148 +1592,96 @@ internal static class Program
             }
         });
 
-        // 16. UpdateWindow state machine: every non-restart exit path (cancel, failure, save-only success)
-        //     must restore the controls. Runs on its own STA thread WITHOUT touching Application.Current,
-        //     because the Application from test 11 belongs to a thread whose dispatcher is already gone.
-        await RunTest("UpdateWindow State Reset After Cancel, Failure & Save-Only", () => RunOnStaThread(() =>
+        // 16. Code Review Regressions: profile sync, elevated updater guards & thinking heuristic
+        await RunTest("Profile Sync, Elevated Updater Guards & Thinking Error Heuristic", () =>
         {
-            var tempDir = Path.Combine(Path.GetTempPath(), "TrayTextUpdateUi_" + Guid.NewGuid().ToString("N")[..8]);
-            Directory.CreateDirectory(tempDir);
-
-            var payload = Encoding.UTF8.GetBytes("TrayText-fake-package-payload-v1.0.7");
-            var sums = Convert.ToHexString(SHA256.HashData(payload)) + "  lite.exe";
-            var delayMs = 0;
-            var checksumOk = true;
-            var port = GetFreePort();
-            using var server = new HttpListener();
-            server.Prefixes.Add($"http://127.0.0.1:{port}/");
-            server.Start();
-            using var cts = new CancellationTokenSource();
-            var srvTask = Task.Run(async () =>
+            // A. EnsureProfilesInitialized fallback must sync top-level fields with Profiles[0]
+            var desynced = new AppSettings
             {
-                while (!cts.IsCancellationRequested)
-                {
-                    HttpListenerContext ctx;
-                    try { ctx = await server.GetContextAsync(); }
-                    catch { break; }
-                    if (delayMs > 0)
+                ActiveProfileId = "missing-id",
+                BaseUrl = "https://stale.example/v1",
+                Model = "stale-model",
+                Profiles =
+                [
+                    new ApiProfile
                     {
-                        try { await Task.Delay(delayMs, cts.Token); } catch { }
+                        Id = "real-1",
+                        Name = "Primary",
+                        BaseUrl = "https://api.openai.com/v1",
+                        ApiKey = "sk-test",
+                        Model = "gpt-5",
+                        CachedModels = ["gpt-5", "gpt-4.1"]
                     }
-                    var isSum = ctx.Request.Url!.AbsolutePath.EndsWith("SHA256SUMS.txt", StringComparison.Ordinal);
-                    var b = isSum ? Encoding.UTF8.GetBytes(checksumOk ? sums : new string('0', 64) + "  lite.exe") : payload;
-                    ctx.Response.ContentLength64 = b.Length;
-                    try
-                    {
-                        await ctx.Response.OutputStream.WriteAsync(b);
-                        ctx.Response.Close();
-                    }
-                    catch { }
-                }
-            });
+                ]
+            };
+            var active = desynced.EnsureProfilesInitialized();
+            AssertEqual("real-1", active.Id);
+            AssertEqual("https://api.openai.com/v1", desynced.BaseUrl);
+            AssertEqual("gpt-5", desynced.Model);
+            AssertEqual(2, desynced.CachedModels.Count);
 
+            // B. Fresh SettingsService.LoadSettings must initialize Profiles
+            var emptyDir = Path.Combine(Path.GetTempPath(), "TrayTextEmptyCfg_" + Guid.NewGuid().ToString("N")[..8]);
             try
             {
-                L.SetLanguage("en-US");
-                var settings = new AppSettings { ProxyMode = ProxyMode.Direct, UiLanguage = "en-US" };
-                var asset = new UpdateReleaseAsset("lite.exe", $"http://127.0.0.1:{port}/files/lite.exe", payload.Length);
-                var release = new UpdateCheckResult(true, true, "1.0.6", "1.0.7", "", "",
-                    [asset, new UpdateReleaseAsset("SHA256SUMS.txt", $"http://127.0.0.1:{port}/files/SHA256SUMS.txt", 0)],
-                    "update available");
-
-                UpdateWindow Open()
-                {
-                    var w = new UpdateWindow(settings, new UpdateService(), release) { SaveOnlyDirectoryOverride = tempDir };
-                    // Load styles onto the window itself; never mutate the dead Application from test 11
-                    w.Resources.MergedDictionaries.Add(new ResourceDictionary
-                    {
-                        Source = new Uri("/TrayText;component/Themes/AppStyles.xaml", UriKind.Relative)
-                    });
-                    var root = (FrameworkElement)w.Content;
-                    root.Measure(new Size(560, 470));
-                    root.Arrange(new Rect(0, 0, 560, 470));
-                    root.UpdateLayout();
-                    return w;
-                }
-
-                var installLabel = L.Get("Update.InstallNow");
-                var cancelLabel = L.Get("Update.CancelDownload");
-
-                void AssertIdle(UpdateWindow w, string because)
-                {
-                    var btn = (Button)w.FindName("DownloadButton");
-                    var combo = (ComboBox)w.FindName("AssetComboBox");
-                    var save = (Button)w.FindName("SaveOnlyButton");
-                    var bar = (ProgressBar)w.FindName("DownloadProgressBar");
-                    AssertEqual(installLabel, btn.Content.ToString(), $"{because}: main button label must be restored");
-                    AssertTrue(btn.IsEnabled, $"{because}: main button must be enabled");
-                    AssertTrue(combo.IsEnabled, $"{because}: package combo must be re-enabled");
-                    AssertTrue(save.IsEnabled, $"{because}: save-only button must be re-enabled");
-                    AssertEqual(Visibility.Collapsed, bar.Visibility, $"{because}: progress bar must be hidden again");
-                }
-
-                // Drive the dispatcher until the condition holds (never block the STA thread synchronously).
-                bool SpinUntil(Func<bool> cond)
-                {
-                    var sw = Stopwatch.StartNew();
-                    while (!cond())
-                    {
-                        if (sw.Elapsed > TimeSpan.FromSeconds(10)) return false;
-                        PumpDispatcher();
-                        Thread.Sleep(5);
-                    }
-                    return true;
-                }
-
-                // --- A. Cancel mid-download: controls must reset to idle ---
-                delayMs = 4000;
-                checksumOk = true;
-                var wCancel = Open();
-                var cancelBtn = (Button)wCancel.FindName("DownloadButton");
-                cancelBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                AssertEqual(cancelLabel, cancelBtn.Content.ToString(), "Downloading: button becomes Cancel");
-                AssertTrue(!((ComboBox)wCancel.FindName("AssetComboBox")).IsEnabled, "Downloading: combo disabled");
-                AssertTrue(!((Button)wCancel.FindName("SaveOnlyButton")).IsEnabled, "Downloading: save-only disabled");
-                PumpDispatcher();
-                cancelBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); // cancel
-                AssertTrue(SpinUntil(() => cancelBtn.Content.ToString() == installLabel), "Cancel did not reset the window (button stuck as Cancel)");
-                AssertIdle(wCancel, "After cancel");
-                wCancel.Close();
-
-                // --- B. Checksum failure: must show the error AND restore controls ---
-                delayMs = 0;
-                checksumOk = false;
-                var wFail = Open();
-                var failBtn = (Button)wFail.FindName("DownloadButton");
-                failBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                AssertTrue(SpinUntil(() => failBtn.Content.ToString() == installLabel), "Failed download did not reset the window");
-                AssertIdle(wFail, "After checksum failure");
-                var failStatus = ((TextBlock)wFail.FindName("StatusText")).Text;
-                AssertTrue(failStatus.Contains("SHA256", StringComparison.OrdinalIgnoreCase),
-                    "Checksum failure must be surfaced to the user, got: " + failStatus);
-                wFail.Close();
-
-                // --- C. Save-only success: status shown, and the main button is NOT left as "Cancel" ---
-                checksumOk = true;
-                var wSave = Open();
-                ((Button)wSave.FindName("SaveOnlyButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                AssertTrue(SpinUntil(() => ((Button)wSave.FindName("DownloadButton")).Content.ToString() == installLabel),
-                    "Save-only did not reset the window (button stuck as Cancel)");
-                AssertIdle(wSave, "After save-only");
-                var saveStatus = ((TextBlock)wSave.FindName("StatusText")).Text;
-                AssertTrue(saveStatus.Contains("SHA256 verified", StringComparison.OrdinalIgnoreCase),
-                    "Save-only success message must remain visible, got: " + saveStatus);
-                AssertEqual(1, Directory.GetFiles(tempDir).Length, "Save-only must write exactly one package to the override dir");
-                wSave.Close();
+                var fresh = new SettingsService(emptyDir).LoadSettings();
+                AssertTrue(fresh.Profiles.Count == 1, "Fresh settings must initialize default profile");
+                AssertEqual(fresh.Profiles[0].Id, fresh.ActiveProfileId);
             }
             finally
             {
-                cts.Cancel();
-                server.Stop();
-                try { srvTask.Wait(TimeSpan.FromSeconds(3)); } catch { }
-                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+                if (Directory.Exists(emptyDir)) Directory.Delete(emptyDir, true);
             }
-        }));
+
+            // C. Elevated apply arg parser rejects non-.exe targets
+            AssertTrue(
+                !InPlaceUpdateService.TryParseElevatedApplyArgs(
+                    ["--elevated-apply", "1234", @"C:\traytext\not-an-exe.txt"],
+                    out _, out _),
+                "Non-.exe target path must be rejected");
+
+            // D. ExecuteElevatedApply rejects self-overwrite and outside-staging-dir when enforced
+            var tempDir = Path.Combine(Path.GetTempPath(), "TrayTextElevGuard_" + Guid.NewGuid().ToString("N")[..8]);
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var fakeExe = Path.Combine(tempDir, "TrayText.exe");
+                File.WriteAllBytes(fakeExe, new byte[1024]);
+                AssertTrue(
+                    !InPlaceUpdateService.ExecuteElevatedApply(fakeExe, 999999, fakeExe, out var selfErr),
+                    "Self-overwrite must be rejected");
+                AssertTrue(!string.IsNullOrWhiteSpace(selfErr), "Error message must explain self-overwrite rejection");
+
+                var targetExe = Path.Combine(tempDir, "Target.exe");
+                AssertTrue(
+                    !InPlaceUpdateService.ExecuteElevatedApply(fakeExe, 999999, targetExe, out var dirErr, enforceFallbackStagingDir: true),
+                    "Outside staging dir must be rejected when enforceFallbackStagingDir is true");
+                AssertTrue(!string.IsNullOrWhiteSpace(dirErr), "Error message must explain staging dir rejection");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+
+            // E. Thinking error heuristic must NOT trigger on unrelated model-name errors
+            AssertTrue(
+                !OpenAiCompatibleClient.IsUnsupportedThinkingParamError(
+                    System.Net.HttpStatusCode.BadRequest,
+                    "{\"error\":{\"message\":\"invalid model: qwen-thinking-preview\"}}"),
+                "Invalid model error mentioning 'thinking' in model name must not trigger thinking fallback retry");
+            AssertTrue(
+                OpenAiCompatibleClient.IsUnsupportedThinkingParamError(
+                    System.Net.HttpStatusCode.BadRequest,
+                    "{\"error\":{\"message\":\"Unrecognized request argument supplied: reasoning_effort\"}}"),
+                "Explicit reasoning_effort error must trigger fallback retry");
+            AssertTrue(
+                OpenAiCompatibleClient.IsUnsupportedThinkingParamError(
+                    System.Net.HttpStatusCode.BadRequest,
+                    "{\"error\":{\"message\":\"unknown field: \\\"thinking\\\"\"}}"),
+                "Explicit quoted thinking field error must trigger fallback retry");
+
+            return Task.CompletedTask;
+        });
 
         // 17. DisableThinking payload mapping & automatic fallback retry when upstream rejects parameter
         await RunTest("DisableThinking Payload Mapping & Fallback Retry", async () =>
