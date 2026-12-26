@@ -282,7 +282,7 @@ public sealed class OpenAiCompatibleClient : IDisposable
             return false;
         }
 
-        var lower = errorBody.ToLowerInvariant();
+        var lower = errorBody.ToLowerInvariant().Replace("\\\"", "\"", StringComparison.Ordinal);
         var mentionsParam =
             lower.Contains("reasoning_effort", StringComparison.Ordinal) ||
             lower.Contains("enable_thinking", StringComparison.Ordinal) ||
