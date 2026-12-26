@@ -3,6 +3,7 @@ namespace TrayText.Core.Models;
 public sealed class TextAction
 {
     public const string BuiltInOcrActionId = "__ocr-image__";
+    public const string BuiltInSttActionId = "__transcribe-audio__";
 
     public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8];
 
@@ -41,7 +42,20 @@ public sealed class TextAction
                 => isEnglish ? "Summarize" : "内容总结",
             BuiltInOcrActionId
                 => isEnglish ? "Extract Image Text" : "识别图片文字",
+            BuiltInSttActionId
+                => isEnglish ? "Meeting Transcript" : "会议录音转文字",
             _ => trimmed
+        };
+    }
+
+    public static TextAction CreateAudioTranscribeAction(bool isEnglish)
+    {
+        return new TextAction
+        {
+            Id = BuiltInSttActionId,
+            Name = isEnglish ? "Meeting Transcript" : "会议录音转文字",
+            IsEnabled = true,
+            Prompt = string.Empty
         };
     }
 

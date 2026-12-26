@@ -13,6 +13,7 @@ namespace TrayText;
 public partial class SettingsWindow : Window
 {
     private readonly OpenAiCompatibleClient _aiClient;
+    private readonly AudioTranscriptionClient _sttClient = new();
     private readonly UpdateService _updateService;
     private readonly HistoryService _historyService;
     private readonly string _currentVersion;
@@ -23,6 +24,7 @@ public partial class SettingsWindow : Window
     private readonly AppFontSizePreset _originalFontSizePreset;
     private CancellationTokenSource? _testCts;
     private CancellationTokenSource? _ocrTestCts;
+    private CancellationTokenSource? _sttTestCts;
     private CancellationTokenSource? _updateCts;
     private bool _suppressActionEditorEvents;
     private bool _suppressLanguageEvent;
@@ -32,10 +34,12 @@ public partial class SettingsWindow : Window
     private bool _suppressHistoryCountEvent;
     private bool _suppressProfileEvent;
     private bool _suppressOcrProviderEvent;
+    private bool _suppressSttProviderEvent;
     private List<ApiProfile> _editableProfiles = [];
     private string _activeProfileId = string.Empty;
     private List<string> _cachedModels = [];
     private List<string> _ocrCachedModels = [];
+    private List<string> _sttCachedModels = [];
 
     public AppSettings UpdatedSettings { get; private set; }
     public List<TextAction> UpdatedActions { get; private set; }
@@ -157,6 +161,17 @@ public partial class SettingsWindow : Window
         PopulateOcrProviderComboBox(GetSelectedOcrProvider());
         UpdateOcrProviderUi();
 
+        SectionSttTitle.Text = L.Get("Settings.SectionStt");
+        SttProviderLabel.Text = L.Get("Settings.SttProvider");
+        SttBaseUrlLabel.Text = L.Get("Settings.BaseUrl");
+        SttApiKeyLabel.Text = L.Get("Settings.ApiKey");
+        ShowSttApiKeyToggle.Content = ShowSttApiKeyToggle.IsChecked == true ? L.Get("Settings.Hide") : L.Get("Settings.Show");
+        SttModelLabel.Text = L.Get("Settings.SttModel");
+        TestSttConnectionButton.Content = L.Get("Settings.TestAndFetch");
+        SttDiarizeCheckBox.Content = L.Get("Settings.SttDiarize");
+        PopulateSttProviderComboBox(GetSelectedSttProvider());
+        UpdateSttProviderUi();
+
         SectionProxyTitle.Text = L.Get("Settings.SectionProxy");
         ProxyDirectRadio.Content = L.Get("Settings.ProxyDirect");
         ProxySystemRadio.Content = L.Get("Settings.ProxySystem");
@@ -226,6 +241,7 @@ public partial class SettingsWindow : Window
 
         UpdateResolvedUrlPreview();
         UpdateOcrResolvedUrlPreview();
+        UpdateSttResolvedUrlPreview();
     }
 
     private void LoadSettingsIntoControls(AppSettings s)
@@ -253,6 +269,20 @@ public partial class SettingsWindow : Window
             ? AppSettings.GetDefaultOcrModel(s.OcrProvider)
             : s.OcrModel;
         UpdateOcrProviderUi();
+
+        _sttCachedModels = AppSettings.NormalizeCachedModels(s.SttCachedModels);
+        PopulateSttProviderComboBox(s.SttProvider);
+        SttBaseUrlTextBox.Text = string.IsNullOrWhiteSpace(s.SttBaseUrl)
+            ? AppSettings.GetDefaultSttBaseUrl(s.SttProvider)
+            : s.SttBaseUrl;
+        SttApiKeyPasswordBox.Password = s.SttApiKey;
+        SttApiKeyVisibleTextBox.Text = s.SttApiKey;
+        RefreshSttModelComboBoxItems(s.SttProvider);
+        SttModelComboBox.Text = string.IsNullOrWhiteSpace(s.SttModel)
+            ? AppSettings.GetDefaultSttModel(s.SttProvider)
+            : s.SttModel;
+        SttDiarizeCheckBox.IsChecked = s.SttDiarize;
+        UpdateSttProviderUi();
 
         ProxyDirectRadio.IsChecked = s.ProxyMode == ProxyMode.Direct;
         ProxySystemRadio.IsChecked = s.ProxyMode == ProxyMode.System;
@@ -308,6 +338,7 @@ public partial class SettingsWindow : Window
 
         UpdateResolvedUrlPreview();
         UpdateOcrResolvedUrlPreview();
+        UpdateSttResolvedUrlPreview();
         UpdateCustomProxyPanelState();
     }
 
@@ -520,6 +551,15 @@ public partial class SettingsWindow : Window
             : OcrApiKeyPasswordBox.Password.Trim();
         s.OcrModel = OcrModelComboBox.Text.Trim();
         s.OcrCachedModels = AppSettings.NormalizeCachedModels(_ocrCachedModels);
+
+        s.SttProvider = GetSelectedSttProvider();
+        s.SttBaseUrl = SttBaseUrlTextBox.Text.Trim();
+        s.SttApiKey = ShowSttApiKeyToggle.IsChecked == true
+            ? SttApiKeyVisibleTextBox.Text.Trim()
+            : SttApiKeyPasswordBox.Password.Trim();
+        s.SttModel = SttModelComboBox.Text.Trim();
+        s.SttDiarize = SttDiarizeCheckBox.IsChecked == true;
+        s.SttCachedModels = AppSettings.NormalizeCachedModels(_sttCachedModels);
 
         if (!int.TryParse(TimeoutTextBox.Text.Trim(), out var timeout))
         {
@@ -1025,6 +1065,231 @@ public partial class SettingsWindow : Window
         }
     }
 
+    // --- Dedicated Meeting Audio STT Settings ---
+
+    private void PopulateSttProviderComboBox(SttProvider selected)
+    {
+        if (SttProviderComboBox is null) return;
+        _suppressSttProviderEvent = true;
+        try
+        {
+            SttProviderComboBox.ItemsSource = new[]
+            {
+                L.Get("Settings.SttProviderDeepgram"),
+                L.Get("Settings.SttProviderMistral"),
+                L.Get("Settings.SttProviderXai"),
+                L.Get("Settings.SttProviderOpenRouter"),
+                L.Get("Settings.SttProviderCustom")
+            };
+            SttProviderComboBox.SelectedIndex = selected switch
+            {
+                SttProvider.Mistral => 1,
+                SttProvider.Xai => 2,
+                SttProvider.OpenRouter => 3,
+                SttProvider.Custom => 4,
+                _ => 0
+            };
+        }
+        finally
+        {
+            _suppressSttProviderEvent = false;
+        }
+    }
+
+    private SttProvider GetSelectedSttProvider()
+    {
+        if (SttProviderComboBox is null) return SttProvider.Deepgram;
+        return SttProviderComboBox.SelectedIndex switch
+        {
+            1 => SttProvider.Mistral,
+            2 => SttProvider.Xai,
+            3 => SttProvider.OpenRouter,
+            4 => SttProvider.Custom,
+            _ => SttProvider.Deepgram
+        };
+    }
+
+    private static bool IsKnownDefaultSttBaseUrl(string url)
+    {
+        return string.IsNullOrWhiteSpace(url) ||
+               string.Equals(url, AppSettings.DeepgramBaseUrl, StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(url, AppSettings.MistralBaseUrl, StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(url, AppSettings.XaiBaseUrl, StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(url, AppSettings.OpenRouterBaseUrl, StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(url, AppSettings.DefaultOpenAiBaseUrl, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsKnownDefaultSttModel(string model)
+    {
+        if (string.IsNullOrWhiteSpace(model)) return true;
+        foreach (var p in Enum.GetValues<SttProvider>())
+        {
+            foreach (var rec in AppSettings.GetRecommendedSttModels(p))
+            {
+                if (string.Equals(model, rec, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private void SttProviderComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressSttProviderEvent) return;
+        var provider = GetSelectedSttProvider();
+
+        var url = SttBaseUrlTextBox.Text.Trim();
+        var defaultUrl = AppSettings.GetDefaultSttBaseUrl(provider);
+        if (provider != SttProvider.Custom && IsKnownDefaultSttBaseUrl(url))
+        {
+            SttBaseUrlTextBox.Text = defaultUrl;
+        }
+
+        var model = SttModelComboBox.Text.Trim();
+        if (IsKnownDefaultSttModel(model))
+        {
+            SttModelComboBox.Text = AppSettings.GetDefaultSttModel(provider);
+        }
+
+        RefreshSttModelComboBoxItems(provider);
+        SttTestResultText.Visibility = Visibility.Collapsed;
+        UpdateSttProviderUi();
+        UpdateSttResolvedUrlPreview();
+    }
+
+    private void UpdateSttProviderUi()
+    {
+        if (SttProviderHintText is null) return;
+        var provider = GetSelectedSttProvider();
+        SttProviderHintText.Text = provider switch
+        {
+            SttProvider.Mistral => L.Get("Settings.SttHintMistral"),
+            SttProvider.Xai => L.Get("Settings.SttHintXai"),
+            SttProvider.OpenRouter => L.Get("Settings.SttHintOpenRouter"),
+            SttProvider.Custom => L.Get("Settings.SttHintCustom"),
+            _ => L.Get("Settings.SttHintDeepgram")
+        };
+    }
+
+    private void RefreshSttModelComboBoxItems(SttProvider provider)
+    {
+        if (SttModelComboBox is null) return;
+        var currentText = SttModelComboBox.Text;
+        var items = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var rec in AppSettings.GetRecommendedSttModels(provider))
+        {
+            if (seen.Add(rec))
+            {
+                items.Add(rec);
+            }
+        }
+
+        foreach (var cached in _sttCachedModels)
+        {
+            if (seen.Add(cached))
+            {
+                items.Add(cached);
+            }
+        }
+
+        SttModelComboBox.ItemsSource = items.Count > 0 ? items : null;
+        SttModelComboBox.Text = currentText;
+    }
+
+    private void SttEndpointInput_Changed(object sender, TextChangedEventArgs e)
+    {
+        UpdateSttResolvedUrlPreview();
+    }
+
+    private void SttModelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (SttModelComboBox.SelectedItem is string selected)
+        {
+            SttModelComboBox.Text = selected;
+        }
+
+        UpdateSttResolvedUrlPreview();
+    }
+
+    private void UpdateSttResolvedUrlPreview()
+    {
+        if (SttResolvedUrlPreviewText is null) return;
+        var provider = GetSelectedSttProvider();
+
+        try
+        {
+            var rawBase = string.IsNullOrWhiteSpace(SttBaseUrlTextBox.Text)
+                ? AppSettings.GetDefaultSttBaseUrl(provider)
+                : SttBaseUrlTextBox.Text;
+            var resolved = AudioTranscriptionClient.ResolveTranscriptionUrl(provider, rawBase, L.IsEnglish);
+            SttResolvedUrlPreviewText.Text = L.Format("Settings.ResolvedUrl", resolved);
+            SttResolvedUrlPreviewText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+        }
+        catch (OpenAiClientException ex)
+        {
+            SttResolvedUrlPreviewText.Text = ex.Message;
+            SttResolvedUrlPreviewText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+        }
+    }
+
+    private void ShowSttApiKeyToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (ShowSttApiKeyToggle.IsChecked == true)
+        {
+            SttApiKeyVisibleTextBox.Text = SttApiKeyPasswordBox.Password;
+            SttApiKeyPasswordBox.Visibility = Visibility.Collapsed;
+            SttApiKeyVisibleTextBox.Visibility = Visibility.Visible;
+            ShowSttApiKeyToggle.Content = L.Get("Settings.Hide");
+        }
+        else
+        {
+            SttApiKeyPasswordBox.Password = SttApiKeyVisibleTextBox.Text;
+            SttApiKeyVisibleTextBox.Visibility = Visibility.Collapsed;
+            SttApiKeyPasswordBox.Visibility = Visibility.Visible;
+            ShowSttApiKeyToggle.Content = L.Get("Settings.Show");
+        }
+    }
+
+    private async void TestSttConnectionButton_Click(object sender, RoutedEventArgs e)
+    {
+        _sttTestCts?.Cancel();
+        _sttTestCts?.Dispose();
+        _sttTestCts = new CancellationTokenSource();
+
+        var candidate = BuildSettingsFromControls();
+        TestSttConnectionButton.IsEnabled = false;
+        SttTestResultText.Visibility = Visibility.Visible;
+        SttTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+        SttTestResultText.Text = L.Get("Settings.Testing");
+
+        try
+        {
+            var result = await _sttClient.TestConnectionAndListModelsAsync(candidate, _sttTestCts.Token);
+            SttTestResultText.Text = result.Message;
+            SttTestResultText.SetResourceReference(
+                TextBlock.ForegroundProperty,
+                result.Success ? "SuccessFgBrush" : "ErrorFgBrush");
+
+            if (result.Models.Count > 0)
+            {
+                var currentText = SttModelComboBox.Text.Trim();
+                _sttCachedModels = AppSettings.NormalizeCachedModels(result.Models);
+                SttModelComboBox.ItemsSource = _sttCachedModels;
+                SttModelComboBox.Text = string.IsNullOrWhiteSpace(currentText) ? _sttCachedModels[0] : currentText;
+                UpdateSttResolvedUrlPreview();
+            }
+        }
+        finally
+        {
+            TestSttConnectionButton.IsEnabled = true;
+        }
+    }
+
     private void HotKeyRecorderTextBox_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         e.Handled = true;
@@ -1229,6 +1494,27 @@ public partial class SettingsWindow : Window
 
             candidate.OcrBaseUrl = effectiveOcrUrl;
             candidate.OcrModel = effectiveOcrModel;
+        }
+
+        if (!string.IsNullOrWhiteSpace(candidate.SttBaseUrl) || !string.IsNullOrWhiteSpace(candidate.SttApiKey))
+        {
+            var effectiveSttUrl = candidate.ResolveEffectiveSttBaseUrl();
+            try
+            {
+                _ = AudioTranscriptionClient.ResolveTranscriptionUrl(candidate.SttProvider, effectiveSttUrl, L.IsEnglish);
+            }
+            catch (OpenAiClientException ex)
+            {
+                SelectSection(0);
+                MessageBox.Show(this, ex.Message, L.Get("Settings.ValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            candidate.SttBaseUrl = effectiveSttUrl;
+            if (string.IsNullOrWhiteSpace(candidate.SttModel))
+            {
+                candidate.SttModel = AppSettings.GetDefaultSttModel(candidate.SttProvider);
+            }
         }
 
         if (candidate.ProxyMode == ProxyMode.Custom)
@@ -1438,6 +1724,7 @@ public partial class SettingsWindow : Window
     {
         _testCts?.Cancel();
         _ocrTestCts?.Cancel();
+        _sttTestCts?.Cancel();
         _updateCts?.Cancel();
         DialogResult = false;
     }
@@ -1456,6 +1743,8 @@ public partial class SettingsWindow : Window
         _testCts?.Dispose();
         _ocrTestCts?.Cancel();
         _ocrTestCts?.Dispose();
+        _sttTestCts?.Cancel();
+        _sttTestCts?.Dispose();
         _updateCts?.Cancel();
         _updateCts?.Dispose();
         base.OnClosed(e);

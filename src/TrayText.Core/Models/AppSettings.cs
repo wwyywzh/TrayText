@@ -55,13 +55,29 @@ public enum OcrProvider
     Custom
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum SttProvider
+{
+    Deepgram,
+    Mistral,
+    Xai,
+    OpenRouter,
+    Custom
+}
+
 public sealed class AppSettings
 {
     public const string DefaultOpenAiBaseUrl = "https://api.openai.com/v1";
     public const string MistralBaseUrl = "https://api.mistral.ai/v1";
     public const string OpenRouterBaseUrl = "https://openrouter.ai/api/v1";
+    public const string DeepgramBaseUrl = "https://api.deepgram.com/v1";
+    public const string XaiBaseUrl = "https://api.x.ai/v1";
     public const string DefaultMistralOcrModel = "mistral-ocr-latest";
     public const string DefaultOpenRouterOcrModel = "google/gemini-2.5-flash";
+    public const string DefaultDeepgramSttModel = "nova-3";
+    public const string DefaultMistralSttModel = "voxtral-mini-transcribe-3";
+    public const string DefaultXaiSttModel = "grok-voice-transcribe-2.0";
+    public const string DefaultOpenRouterSttModel = "openai/gpt-transcribe";
     public const int MinHistoryMaxCount = 0;
     public const int MaxHistoryMaxCount = 20;
     public const int DefaultHistoryMaxCount = 20;
@@ -107,6 +123,24 @@ public sealed class AppSettings
     public string OcrModel { get; set; } = string.Empty;
 
     public List<string> OcrCachedModels { get; set; } = [];
+
+    /// <summary>
+    /// 独立的会议语音转写（STT）服务商：内置 Deepgram / Mistral / xAI / OpenRouter / 自定义 OpenAI 兼容接口。
+    /// </summary>
+    public SttProvider SttProvider { get; set; } = SttProvider.Deepgram;
+
+    public string SttBaseUrl { get; set; } = DeepgramBaseUrl;
+
+    [JsonIgnore]
+    public string SttApiKey { get; set; } = string.Empty;
+
+    public string EncryptedSttApiKey { get; set; } = string.Empty;
+
+    public string SttModel { get; set; } = DefaultDeepgramSttModel;
+
+    public List<string> SttCachedModels { get; set; } = [];
+
+    public bool SttDiarize { get; set; } = true;
 
     public int TimeoutSeconds { get; set; } = 90;
 
@@ -396,6 +430,59 @@ public sealed class AppSettings
         return effective;
     }
 
+    public static string GetDefaultSttBaseUrl(SttProvider provider) => provider switch
+    {
+        SttProvider.Deepgram => DeepgramBaseUrl,
+        SttProvider.Mistral => MistralBaseUrl,
+        SttProvider.Xai => XaiBaseUrl,
+        SttProvider.OpenRouter => OpenRouterBaseUrl,
+        _ => DefaultOpenAiBaseUrl
+    };
+
+    public static string GetDefaultSttModel(SttProvider provider) => provider switch
+    {
+        SttProvider.Deepgram => DefaultDeepgramSttModel,
+        SttProvider.Mistral => DefaultMistralSttModel,
+        SttProvider.Xai => DefaultXaiSttModel,
+        SttProvider.OpenRouter => DefaultOpenRouterSttModel,
+        _ => "whisper-1"
+    };
+
+    public static IReadOnlyList<string> GetRecommendedSttModels(SttProvider provider) => provider switch
+    {
+        SttProvider.Deepgram => [DefaultDeepgramSttModel, "nova-2", "whisper-large"],
+        SttProvider.Mistral => [DefaultMistralSttModel, "voxtral-mini-latest"],
+        SttProvider.Xai => [DefaultXaiSttModel, "grok-stt"],
+        SttProvider.OpenRouter => [DefaultOpenRouterSttModel, "openai/whisper-1", "cohere/transcribe-2", "google/chirp-3"],
+        _ => ["whisper-1", "gpt-4o-mini-transcribe", "gpt-4o-transcribe"]
+    };
+
+    public string ResolveEffectiveSttBaseUrl()
+    {
+        return string.IsNullOrWhiteSpace(SttBaseUrl)
+            ? GetDefaultSttBaseUrl(SttProvider)
+            : SttBaseUrl.Trim();
+    }
+
+    public string ResolveEffectiveSttModel()
+    {
+        return string.IsNullOrWhiteSpace(SttModel)
+            ? GetDefaultSttModel(SttProvider)
+            : SttModel.Trim();
+    }
+
+    public bool NeedsSttSetup()
+    {
+        if (string.IsNullOrWhiteSpace(ResolveEffectiveSttBaseUrl()) ||
+            string.IsNullOrWhiteSpace(ResolveEffectiveSttModel()))
+        {
+            return true;
+        }
+
+        // 内置云端服务商需要填写 API Key；Custom 可用于本地 Whisper 服务允许留空
+        return SttProvider != SttProvider.Custom && string.IsNullOrWhiteSpace(SttApiKey);
+    }
+
     public AppSettings Clone()
     {
         return new AppSettings
@@ -414,6 +501,13 @@ public sealed class AppSettings
             EncryptedOcrApiKey = EncryptedOcrApiKey,
             OcrModel = OcrModel,
             OcrCachedModels = NormalizeCachedModels(OcrCachedModels),
+            SttProvider = SttProvider,
+            SttBaseUrl = SttBaseUrl,
+            SttApiKey = SttApiKey,
+            EncryptedSttApiKey = EncryptedSttApiKey,
+            SttModel = SttModel,
+            SttCachedModels = NormalizeCachedModels(SttCachedModels),
+            SttDiarize = SttDiarize,
             TimeoutSeconds = TimeoutSeconds,
             ProxyMode = ProxyMode,
             ProxyProtocol = ProxyProtocol,

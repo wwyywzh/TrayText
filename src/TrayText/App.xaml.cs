@@ -96,14 +96,17 @@ public partial class App : Application
 
         _mainWindow = new MainWindow(settingsService, _historyService, _aiClient, updateService, settings, actions);
         MainWindow = _mainWindow;
+        _ = Task.Run(MeetingAudioRecorder.CleanupOldTempRecordings);
 
         _trayIcon = new TrayIconService();
         _trayIcon.ToggleWindowRequested += (_, _) => _mainWindow.ToggleVisibilityFromTray();
+        _trayIcon.ToggleRecordingRequested += (_, _) => _mainWindow.ToggleMeetingRecordingFromTray();
         _trayIcon.OpenSettingsRequested += (_, _) => _mainWindow.OpenSettingsFromTray();
         _trayIcon.CheckUpdatesRequested += (_, _) => _mainWindow.CheckUpdatesFromTray();
         _trayIcon.ExitRequested += (_, _) => ExitApplication();
 
         _mainWindow.TrayBalloonRequested += (_, args) => _trayIcon.ShowBalloonTip(args.Title, args.Message);
+        _mainWindow.RecordingStateChanged += (_, state) => _trayIcon.SetRecordingState(state);
 
         _singleInstance.StartListening(() =>
         {

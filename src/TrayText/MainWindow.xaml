@@ -111,6 +111,28 @@
 
                 <!-- Right Vector Icon Toolbar -->
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="RecordMeetingButton"
+                            Style="{StaticResource GhostButtonStyle}"
+                            Padding="8,4"
+                            Margin="0,0,4,0"
+                            Click="RecordMeetingButton_Click">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Ellipse x:Name="RecordToolbarDot"
+                                     Width="7" Height="7"
+                                     Fill="#EF4444"
+                                     VerticalAlignment="Center"
+                                     Margin="0,0,5,0"
+                                     Visibility="Collapsed" />
+                            <Viewbox x:Name="RecordToolbarIcon" Width="13.5" Height="13.5" Margin="0,0,5,0">
+                                <Path Data="{StaticResource IconMic}"
+                                      Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                      StrokeThickness="1.9"
+                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                            </Viewbox>
+                            <TextBlock x:Name="RecordMeetingLabel" FontSize="12" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
                     <ToggleButton x:Name="HistoryToggleButton"
                                   Style="{StaticResource GhostToggleButtonStyle}"
                                   Padding="8,4"
@@ -297,78 +319,231 @@
                             </StackPanel>
                         </Grid>
 
-                        <!-- Optional Attached Image Preview & OCR Bar -->
-                        <Border x:Name="ImageAttachmentBorder"
-                                Grid.Row="1"
-                                Visibility="Collapsed"
-                                Background="{DynamicResource CardSubtleBgBrush}"
-                                BorderBrush="{DynamicResource BorderBrushLight}"
-                                BorderThickness="1"
-                                CornerRadius="8"
-                                Padding="8,6"
-                                Margin="0,0,0,8">
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
+                        <!-- Optional Attachments & Live Meeting Recording Strip -->
+                        <StackPanel Grid.Row="1">
+                            <!-- Live Meeting Recording Banner -->
+                            <Border x:Name="RecordingBannerBorder"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource AccentSoftBgBrush}"
+                                    BorderBrush="{DynamicResource AccentSoftBorderBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="10,7"
+                                    Margin="0,0,0,8">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
 
-                                <Border Grid.Column="0"
-                                        Width="54" Height="38"
-                                        CornerRadius="5"
-                                        BorderBrush="{DynamicResource BorderBrushLight}"
-                                        BorderThickness="1"
-                                        Background="{DynamicResource CanvasBgBrush}"
-                                        ClipToBounds="True">
-                                    <Image x:Name="AttachedImageThumb"
-                                           Stretch="UniformToFill"
-                                           RenderOptions.BitmapScalingMode="HighQuality" />
-                                </Border>
+                                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Ellipse x:Name="RecordingStateDot"
+                                                 Width="8.5" Height="8.5"
+                                                 Fill="#EF4444"
+                                                 VerticalAlignment="Center"
+                                                 Margin="0,0,7,0" />
+                                        <TextBlock x:Name="RecordingStatusLabel"
+                                                   FontSize="12"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock x:Name="RecordingTimerText"
+                                                   Text="00:00"
+                                                   FontSize="12.5"
+                                                   FontWeight="Bold"
+                                                   Foreground="{DynamicResource AccentBrush}"
+                                                   VerticalAlignment="Center"
+                                                   Margin="8,0,12,0" />
 
-                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="10,0,8,0">
-                                    <TextBlock x:Name="AttachedImageNameText"
-                                               FontSize="12"
-                                               FontWeight="SemiBold"
-                                               Foreground="{DynamicResource TextPrimaryBrush}"
-                                               TextTrimming="CharacterEllipsis" />
-                                    <TextBlock x:Name="AttachedImageMetaText"
-                                               FontSize="11"
-                                               Foreground="{DynamicResource TextMutedBrush}"
-                                               Margin="0,1,0,0"
-                                               TextTrimming="CharacterEllipsis" />
-                                </StackPanel>
+                                        <TextBlock x:Name="MicLevelLabel" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                        <ProgressBar x:Name="MicLevelBar" Width="38" Height="5" Minimum="0" Maximum="100"
+                                                     Foreground="{DynamicResource AccentBrush}" Background="{DynamicResource BorderBrushLight}"
+                                                     BorderThickness="0" VerticalAlignment="Center" Margin="0,0,8,0" />
 
-                                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                                    <Button x:Name="ExtractImageTextButton"
-                                            Style="{StaticResource PrimaryButtonStyle}"
-                                            Padding="10,5"
-                                            FontSize="12"
-                                            Margin="0,0,4,0"
-                                            Click="ExtractImageTextButton_Click">
-                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                            <Viewbox Width="13" Height="13" Margin="0,0,5,0">
-                                                <Path Data="{StaticResource IconScanText}"
-                                                      Stroke="White"
-                                                      StrokeThickness="2"
-                                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
-                                            </Viewbox>
-                                            <TextBlock x:Name="ExtractImageTextLabel" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
-                                        </StackPanel>
-                                    </Button>
-                                    <Button x:Name="RemoveImageButton"
-                                            Style="{StaticResource GhostButtonStyle}"
-                                            Padding="6,5"
-                                            Click="RemoveImageButton_Click">
-                                        <Viewbox Width="11.5" Height="11.5">
-                                            <Path Data="{StaticResource IconClose}"
-                                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
-                                                  StrokeThickness="2" StrokeStartLineCap="Round" />
+                                        <TextBlock x:Name="SpeakerLevelLabel" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                        <ProgressBar x:Name="SpeakerLevelBar" Width="38" Height="5" Minimum="0" Maximum="100"
+                                                     Foreground="{DynamicResource SuccessFgBrush}" Background="{DynamicResource BorderBrushLight}"
+                                                     BorderThickness="0" VerticalAlignment="Center" />
+                                    </StackPanel>
+
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ToggleButton x:Name="MuteMicToggleButton"
+                                                      Style="{StaticResource GhostToggleButtonStyle}"
+                                                      Padding="8,4" FontSize="11.5" Margin="0,0,4,0"
+                                                      Click="MuteMicToggleButton_Click" />
+                                        <Button x:Name="PauseResumeRecordingButton"
+                                                Style="{StaticResource GhostButtonStyle}"
+                                                Padding="8,4" FontSize="11.5" Margin="0,0,4,0"
+                                                Click="PauseResumeRecordingButton_Click" />
+                                        <Button x:Name="StopRecordingButton"
+                                                Style="{StaticResource PrimaryButtonStyle}"
+                                                Padding="10,4" FontSize="11.5"
+                                                Click="StopRecordingButton_Click" />
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+
+                            <!-- Recorded / Uploaded Audio Attachment Bar -->
+                            <Border x:Name="AudioAttachmentBorder"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource CardSubtleBgBrush}"
+                                    BorderBrush="{DynamicResource BorderBrushLight}"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="8,6"
+                                    Margin="0,0,0,8">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <Border Grid.Column="0"
+                                            Width="38" Height="34"
+                                            CornerRadius="6"
+                                            Background="{DynamicResource AccentSoftBgBrush}"
+                                            BorderBrush="{DynamicResource AccentSoftBorderBrush}"
+                                            BorderThickness="1">
+                                        <Viewbox Width="17" Height="17" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                            <Path Data="{StaticResource IconAudioWave}"
+                                                  Stroke="{DynamicResource AccentBrush}"
+                                                  StrokeThickness="2.2"
+                                                  StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
                                         </Viewbox>
-                                    </Button>
-                                </StackPanel>
-                            </Grid>
-                        </Border>
+                                    </Border>
+
+                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="10,0,8,0">
+                                        <TextBlock x:Name="AttachedAudioNameText"
+                                                   FontSize="12"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                                   TextTrimming="CharacterEllipsis" />
+                                        <TextBlock x:Name="AttachedAudioMetaText"
+                                                   FontSize="11"
+                                                   Foreground="{DynamicResource TextMutedBrush}"
+                                                   Margin="0,1,0,0"
+                                                   TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button x:Name="TranscribeAudioButton"
+                                                Style="{StaticResource PrimaryButtonStyle}"
+                                                Padding="10,5"
+                                                FontSize="12"
+                                                Margin="0,0,4,0"
+                                                Click="TranscribeAudioButton_Click">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Viewbox Width="13" Height="13" Margin="0,0,5,0">
+                                                    <Path Data="{StaticResource IconScanText}"
+                                                          Stroke="White"
+                                                          StrokeThickness="2"
+                                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                                                </Viewbox>
+                                                <TextBlock x:Name="TranscribeAudioLabel" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button x:Name="ExportAudioButton"
+                                                Style="{StaticResource GhostButtonStyle}"
+                                                Padding="8,5"
+                                                Margin="0,0,2,0"
+                                                Click="ExportAudioButton_Click">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Viewbox Width="12.5" Height="12.5" Margin="0,0,4,0">
+                                                    <Path Data="{StaticResource IconDownload}"
+                                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                          StrokeThickness="1.9"
+                                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                                                </Viewbox>
+                                                <TextBlock x:Name="ExportAudioLabel" FontSize="12" VerticalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button x:Name="RemoveAudioButton"
+                                                Style="{StaticResource GhostButtonStyle}"
+                                                Padding="6,5"
+                                                Click="RemoveAudioButton_Click">
+                                            <Viewbox Width="11.5" Height="11.5">
+                                                <Path Data="{StaticResource IconClose}"
+                                                      Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                      StrokeThickness="2" StrokeStartLineCap="Round" />
+                                            </Viewbox>
+                                        </Button>
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+
+                            <!-- Optional Attached Image Preview & OCR Bar -->
+                            <Border x:Name="ImageAttachmentBorder"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource CardSubtleBgBrush}"
+                                    BorderBrush="{DynamicResource BorderBrushLight}"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="8,6"
+                                    Margin="0,0,0,8">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <Border Grid.Column="0"
+                                            Width="54" Height="38"
+                                            CornerRadius="5"
+                                            BorderBrush="{DynamicResource BorderBrushLight}"
+                                            BorderThickness="1"
+                                            Background="{DynamicResource CanvasBgBrush}"
+                                            ClipToBounds="True">
+                                        <Image x:Name="AttachedImageThumb"
+                                               Stretch="UniformToFill"
+                                               RenderOptions.BitmapScalingMode="HighQuality" />
+                                    </Border>
+
+                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="10,0,8,0">
+                                        <TextBlock x:Name="AttachedImageNameText"
+                                                   FontSize="12"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                                   TextTrimming="CharacterEllipsis" />
+                                        <TextBlock x:Name="AttachedImageMetaText"
+                                                   FontSize="11"
+                                                   Foreground="{DynamicResource TextMutedBrush}"
+                                                   Margin="0,1,0,0"
+                                                   TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button x:Name="ExtractImageTextButton"
+                                                Style="{StaticResource PrimaryButtonStyle}"
+                                                Padding="10,5"
+                                                FontSize="12"
+                                                Margin="0,0,4,0"
+                                                Click="ExtractImageTextButton_Click">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Viewbox Width="13" Height="13" Margin="0,0,5,0">
+                                                    <Path Data="{StaticResource IconScanText}"
+                                                          Stroke="White"
+                                                          StrokeThickness="2"
+                                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                                                </Viewbox>
+                                                <TextBlock x:Name="ExtractImageTextLabel" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button x:Name="RemoveImageButton"
+                                                Style="{StaticResource GhostButtonStyle}"
+                                                Padding="6,5"
+                                                Click="RemoveImageButton_Click">
+                                            <Viewbox Width="11.5" Height="11.5">
+                                                <Path Data="{StaticResource IconClose}"
+                                                      Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                      StrokeThickness="2" StrokeStartLineCap="Round" />
+                                            </Viewbox>
+                                        </Button>
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+                        </StackPanel>
 
                         <Grid Grid.Row="2">
                             <TextBox x:Name="InputTextBox"

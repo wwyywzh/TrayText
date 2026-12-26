@@ -46,6 +46,8 @@ public partial class MainWindow : Window
     private readonly GlobalHotKeyManager _hotKeyManager = new();
     private readonly MemoryTrimService _memoryTrimService = new();
     private readonly SpeechService _speechService = new();
+    private readonly MeetingAudioRecorder _audioRecorder = new();
+    private readonly AudioTranscriptionClient _sttClient = new();
     private readonly DispatcherTimer _renderTimer;
     private readonly StringBuilder _answerBuilder = new();
     private readonly StringBuilder _reasoningBuilder = new();
@@ -75,9 +77,13 @@ public partial class MainWindow : Window
     private HistoryEntry? _reclickCandidateEntry;
     private ImageInput? _attachedImage;
     private BitmapSource? _attachedImageThumb;
+    private AudioAttachment? _attachedAudio;
+    private bool _isStoppingRecording;
+    private RecordingState _lastReportedRecordingState = RecordingState.Idle;
     private int _imageLoadGeneration;
 
     public event EventHandler<TrayBalloonArgs>? TrayBalloonRequested;
+    public event EventHandler<RecordingState>? RecordingStateChanged;
 
     public MainWindow(
         SettingsService settingsService,
@@ -98,6 +104,8 @@ public partial class MainWindow : Window
         _actions = actions;
 
         _speechService.SpeakingChanged += OnSpeechStateChanged;
+        _audioRecorder.StatusUpdated += OnRecordingStatusUpdated;
+        _audioRecorder.WarningOccurred += OnRecordingWarningOccurred;
 
         _historyService.Load(_settings.HistoryMaxCount, _settings.PersistHistory);
 
@@ -177,6 +185,11 @@ public partial class MainWindow : Window
         _renderTimer.Stop();
         _speechService.SpeakingChanged -= OnSpeechStateChanged;
         _speechService.Dispose();
+        _audioRecorder.StatusUpdated -= OnRecordingStatusUpdated;
+        _audioRecorder.WarningOccurred -= OnRecordingWarningOccurred;
+        _audioRecorder.Dispose();
+        CleanupTemporaryAudioFile(_attachedAudio);
+        _attachedAudio = null;
         _memoryTrimService.Dispose();
         _hotKeyManager.Dispose();
     }
@@ -217,6 +230,31 @@ public partial class MainWindow : Window
     {
         ShowAndActivate(readClipboard: false);
         OpenSettingsDialog();
+    }
+
+    public async void ToggleMeetingRecordingFromTray()
+    {
+        try
+        {
+            if (_audioRecorder.IsActive)
+            {
+                ShowAndActivate(readClipboard: false);
+                await StopMeetingRecordingAsync();
+            }
+            else
+            {
+                StartMeetingRecording();
+                if (!IsVisible && _audioRecorder.IsActive)
+                {
+                    TrayBalloonRequested?.Invoke(
+                        this,
+                        new TrayBalloonArgs("TrayText", L.Get("Main.RecordingStartedTrayTip")));
+                }
+            }
+        }
+        catch
+        {
+        }
     }
 
     public async void CheckUpdatesFromTray()
@@ -627,6 +665,7 @@ public partial class MainWindow : Window
         SettingsButton.ToolTip = L.Get("Main.SettingsTip");
         ConfigBadgeButton.ToolTip = L.Get("Main.BadgeTip");
         HistoryToggleButton.ToolTip = L.Get("Main.HistoryTip");
+        RecordMeetingButton.ToolTip = L.Get("Main.RecordTip");
 
         InputTitleText.Text = L.Get("Main.InputTitle");
         InputCharCountText.Text = L.Format("Main.CharCount", InputTextBox.Text.Length);
@@ -638,6 +677,19 @@ public partial class MainWindow : Window
         PasteInputButton.ToolTip = L.Get("Main.PasteTip");
         ClearInputLabel.Text = L.Get("Main.Clear");
         UpdateInputPlaceholderText();
+
+        MicLevelLabel.Text = L.Get("Main.MicShort");
+        SpeakerLevelLabel.Text = L.Get("Main.SpeakerShort");
+        StopRecordingButton.Content = L.Get("Main.StopAndSave");
+        RefreshRecordingUi(_audioRecorder.GetSnapshot());
+
+        TranscribeAudioLabel.Text = L.Get("Main.TranscribeAudio");
+        TranscribeAudioButton.ToolTip = L.Format("Main.TranscribeAudioTip", GetActiveSttDisplayLabel());
+        ExportAudioLabel.Text = L.Get("Main.ExportAudio");
+        ExportAudioButton.ToolTip = L.Get("Main.ExportAudioTip");
+        RemoveAudioButton.ToolTip = L.Get("Main.RemoveAudioTip");
+        RefreshAttachedAudioUi();
+
         ExtractImageTextLabel.Text = L.Get("Main.ExtractImageText");
         ExtractImageTextButton.ToolTip = L.Format("Main.ExtractImageTextTip", GetActiveOcrDisplayLabel());
         RemoveImageButton.ToolTip = L.Get("Main.RemoveImageTip");
@@ -728,6 +780,7 @@ public partial class MainWindow : Window
             System.Windows.Shapes.Shape.FillProperty,
             _settings.NeedsInitialSetup() ? "ErrorFgBrush" : "StatusDotOkBrush");
         ExtractImageTextButton.ToolTip = L.Format("Main.ExtractImageTextTip", GetActiveOcrDisplayLabel());
+        TranscribeAudioButton.ToolTip = L.Format("Main.TranscribeAudioTip", GetActiveSttDisplayLabel());
     }
 
     private void RebuildActionButtons()
@@ -788,6 +841,16 @@ public partial class MainWindow : Window
         await RunActionAsync(TextAction.CreateImageOcrAction(L.IsEnglish));
     }
 
+    private async void TranscribeAudioButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_attachedAudio is null || _isStreaming || _isStoppingRecording)
+        {
+            return;
+        }
+
+        await RunActionAsync(TextAction.CreateAudioTranscribeAction(L.IsEnglish));
+    }
+
     private string GetActiveOcrDisplayLabel()
     {
         if (_settings.OcrProvider == OcrProvider.SameAsCurrent)
@@ -807,6 +870,20 @@ public partial class MainWindow : Window
         return string.IsNullOrWhiteSpace(model) ? providerName : $"{providerName} · {model}";
     }
 
+    private string GetActiveSttDisplayLabel()
+    {
+        var providerName = _settings.SttProvider switch
+        {
+            SttProvider.Deepgram => "Deepgram",
+            SttProvider.Mistral => "Mistral",
+            SttProvider.Xai => "xAI",
+            SttProvider.OpenRouter => "OpenRouter",
+            _ => "STT"
+        };
+        var model = _settings.ResolveEffectiveSttModel();
+        return string.IsNullOrWhiteSpace(model) ? providerName : $"{providerName} · {model}";
+    }
+
     private async Task RunActionAsync(TextAction action)
     {
         if (_isStreaming)
@@ -816,7 +893,8 @@ public partial class MainWindow : Window
 
         var inputText = InputTextBox.Text;
         var attachedImage = _attachedImage;
-        if (string.IsNullOrWhiteSpace(inputText) && attachedImage is null)
+        var attachedAudio = _attachedAudio;
+        if (string.IsNullOrWhiteSpace(inputText) && attachedImage is null && attachedAudio is null)
         {
             SetStatus(L.Get("Main.NeedInput"), isError: true);
             InputTextBox.Focus();
@@ -824,7 +902,16 @@ public partial class MainWindow : Window
         }
 
         var isPureOcrAction = action.Id == TextAction.BuiltInOcrActionId && attachedImage is not null;
-        var useDedicatedOcr = attachedImage is not null && _settings.OcrProvider != OcrProvider.SameAsCurrent;
+        var isPureSttAction = action.Id == TextAction.BuiltInSttActionId && attachedAudio is not null;
+        var useDedicatedOcr = attachedImage is not null && !isPureSttAction && _settings.OcrProvider != OcrProvider.SameAsCurrent;
+        var useAudioStt = attachedAudio is not null && !isPureOcrAction;
+
+        if (useAudioStt && _settings.NeedsSttSetup())
+        {
+            SetStatus(L.Get("Main.NeedSttConfig"), isError: true);
+            OpenSettingsDialog(initialSectionIndex: 0);
+            return;
+        }
 
         if (useDedicatedOcr && _settings.NeedsOcrSetup())
         {
@@ -833,7 +920,8 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (!isPureOcrAction || !useDedicatedOcr)
+        var needsMainAi = !isPureSttAction && (!isPureOcrAction || !useDedicatedOcr);
+        if (needsMainAi)
         {
             if (_settings.NeedsInitialSetup())
             {
@@ -850,7 +938,9 @@ public partial class MainWindow : Window
             }
         }
 
-        if (action.Id != TextAction.BuiltInOcrActionId && _settings.LastActionId != action.Id)
+        if (action.Id != TextAction.BuiltInOcrActionId &&
+            action.Id != TextAction.BuiltInSttActionId &&
+            _settings.LastActionId != action.Id)
         {
             _settings.LastActionId = action.Id;
             try
@@ -908,7 +998,44 @@ public partial class MainWindow : Window
         {
             var effectiveHistoryModel = _settings.Model;
 
-            if (isPureOcrAction && useDedicatedOcr)
+            if (isPureSttAction)
+            {
+                effectiveHistoryModel = _settings.ResolveEffectiveSttModel();
+                SetStatus(L.Format("Main.RunningSttStep", GetActiveSttDisplayLabel()), isBusy: true);
+                var slices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(attachedAudio!, _settings.SttProvider, ct);
+                var transcript = await _sttClient.TranscribeSlicesAsync(
+                    _settings,
+                    slices,
+                    progressMsg => Dispatcher.BeginInvoke(() => SetStatus(progressMsg, isBusy: true)),
+                    ct);
+                HandleChunk(new StreamChunk(transcript, string.Empty));
+            }
+            else if (useAudioStt)
+            {
+                // 附带音频 + 文本操作（总结/翻译/润色等）：先用 STT 模型转写为带说话人标记的文字稿，再交由主 AI 模型提炼
+                SetStatus(L.Format("Main.RunningSttStep", GetActiveSttDisplayLabel()), isBusy: true);
+                var slices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(attachedAudio!, _settings.SttProvider, ct);
+                var transcript = await _sttClient.TranscribeSlicesAsync(
+                    _settings,
+                    slices,
+                    progressMsg => Dispatcher.BeginInvoke(() => SetStatus(progressMsg, isBusy: true)),
+                    ct);
+
+                var combinedInput = string.IsNullOrWhiteSpace(inputText)
+                    ? transcript
+                    : $"{inputText.Trim()}\n\n{transcript}";
+                _lastDiffSourceText = transcript;
+
+                SetStatus(L.Format("Main.RunningAction", displayName), isBusy: true);
+                await _aiClient.StreamActionAsync(
+                    _settings,
+                    action,
+                    combinedInput,
+                    image: useDedicatedOcr ? null : attachedImage,
+                    HandleChunk,
+                    ct);
+            }
+            else if (isPureOcrAction && useDedicatedOcr)
             {
                 effectiveHistoryModel = _settings.ResolveEffectiveOcrModel();
                 await _aiClient.StreamImageOcrAsync(
@@ -966,7 +1093,7 @@ public partial class MainWindow : Window
             _renderTimer.Stop();
             FlushOutputToUi();
 
-            // 记录最近 N 次成功操作（N 上限 20）；图片不落盘仅记录轻量标记
+            // 记录最近 N 次成功操作（N 上限 20）；图片和音频不落盘仅记录轻量标记
             string finalAnswer;
             string finalReasoning;
             lock (_answerBuilder)
@@ -975,7 +1102,10 @@ public partial class MainWindow : Window
                 finalReasoning = _reasoningBuilder.ToString();
             }
 
-            var historyInputText = BuildHistoryInputSummary(inputText, attachedImage);
+            var historyInputText = BuildHistoryInputSummary(
+                inputText,
+                isPureSttAction ? null : attachedImage,
+                isPureOcrAction ? null : attachedAudio);
 
             var historySaveResult = new HistoryOperationResult(true);
             if (!string.IsNullOrWhiteSpace(finalAnswer) && _settings.HistoryMaxCount > 0)
@@ -1037,15 +1167,26 @@ public partial class MainWindow : Window
         }
     }
 
-    private static string BuildHistoryInputSummary(string inputText, ImageInput? attachedImage)
+    private static string BuildHistoryInputSummary(string inputText, ImageInput? attachedImage, AudioAttachment? attachedAudio = null)
     {
-        if (attachedImage is null)
+        var tags = new List<string>(2);
+        if (attachedAudio is not null)
+        {
+            tags.Add($"[{L.Get("Main.HistoryAudioTag")}: {attachedAudio.DisplayName}]");
+        }
+
+        if (attachedImage is not null)
+        {
+            tags.Add($"[{L.Get("Main.HistoryImageTag")}: {attachedImage.DisplayName}]");
+        }
+
+        if (tags.Count == 0)
         {
             return inputText;
         }
 
-        var tag = $"[{L.Get("Main.HistoryImageTag")}: {attachedImage.DisplayName}]";
-        return string.IsNullOrWhiteSpace(inputText) ? tag : $"{tag}\n{inputText}";
+        var prefix = string.Join(" ", tags);
+        return string.IsNullOrWhiteSpace(inputText) ? prefix : $"{prefix}\n{inputText}";
     }
 
     private void ShowVisionWarning(string detailMessage)
@@ -1116,6 +1257,9 @@ public partial class MainWindow : Window
         ClearInputButton.IsEnabled = !streaming;
         ExtractImageTextButton.IsEnabled = !streaming && _attachedImage is not null;
         RemoveImageButton.IsEnabled = !streaming;
+        TranscribeAudioButton.IsEnabled = !streaming && _attachedAudio is not null && !_isStoppingRecording;
+        ExportAudioButton.IsEnabled = !streaming && _attachedAudio is not null && !_isStoppingRecording;
+        RemoveAudioButton.IsEnabled = !streaming && !_isStoppingRecording;
         SetStatus(status, isError, isBusy: streaming);
         RebuildActionButtons();
     }
@@ -1606,10 +1750,380 @@ public partial class MainWindow : Window
 
     private void UpdateInputPlaceholderText()
     {
-        InputPlaceholderText.Text = _attachedImage is not null
-            ? L.Get("Main.InputPlaceholderWithImage")
-            : L.Get("Main.InputPlaceholder");
+        if (_attachedAudio is not null)
+        {
+            InputPlaceholderText.Text = L.Get("Main.InputPlaceholderWithAudio");
+        }
+        else if (_attachedImage is not null)
+        {
+            InputPlaceholderText.Text = L.Get("Main.InputPlaceholderWithImage");
+        }
+        else
+        {
+            InputPlaceholderText.Text = L.Get("Main.InputPlaceholder");
+        }
+
         InputPlaceholderText.Visibility = InputTextBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    // --- Meeting Audio Recording & Attachment Logic ---
+
+    private async void RecordMeetingButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isStoppingRecording)
+        {
+            return;
+        }
+
+        if (_audioRecorder.IsActive)
+        {
+            await StopMeetingRecordingAsync();
+        }
+        else
+        {
+            StartMeetingRecording();
+        }
+    }
+
+    private void StartMeetingRecording()
+    {
+        if (_isStoppingRecording || _audioRecorder.IsActive)
+        {
+            return;
+        }
+
+        if (!_audioRecorder.TryStart(out var error))
+        {
+            SetStatus(L.Format("Main.RecordingStartFailed", error ?? string.Empty), isError: true);
+            return;
+        }
+
+        RefreshRecordingUi(_audioRecorder.GetSnapshot());
+        SetStatus(L.Get("Main.RecordingLive"));
+    }
+
+    private void MuteMicToggleButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_audioRecorder.IsActive)
+        {
+            return;
+        }
+
+        _audioRecorder.MicMuted = MuteMicToggleButton.IsChecked == true;
+        RefreshRecordingUi(_audioRecorder.GetSnapshot());
+    }
+
+    private void PauseResumeRecordingButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_audioRecorder.IsActive || _isStoppingRecording)
+        {
+            return;
+        }
+
+        _audioRecorder.TogglePause();
+        RefreshRecordingUi(_audioRecorder.GetSnapshot());
+    }
+
+    private async void StopRecordingButton_Click(object sender, RoutedEventArgs e)
+    {
+        await StopMeetingRecordingAsync();
+    }
+
+    private async Task StopMeetingRecordingAsync()
+    {
+        if (_isStoppingRecording || !_audioRecorder.IsActive)
+        {
+            return;
+        }
+
+        _isStoppingRecording = true;
+        RecordMeetingButton.IsEnabled = false;
+        PauseResumeRecordingButton.IsEnabled = false;
+        StopRecordingButton.IsEnabled = false;
+        MuteMicToggleButton.IsEnabled = false;
+        SetStatus(L.Get("Main.EncodingAudio"), isBusy: true);
+
+        try
+        {
+            var attachment = await _audioRecorder.StopAsync();
+            if (_isExiting)
+            {
+                CleanupTemporaryAudioFile(attachment);
+                return;
+            }
+
+            if (attachment is null)
+            {
+                SetStatus(L.Get("Main.RecordingTooShort"), isError: true);
+                return;
+            }
+
+            SetAttachedAudio(attachment);
+            SetStatus(L.Format(
+                "Main.RecordingSaved",
+                FormatDuration(attachment.Duration),
+                ImageAttachmentService.FormatFileSize(attachment.ByteLength)));
+        }
+        catch (Exception ex)
+        {
+            SetStatus(L.Format("Main.Failed", ex.Message), isError: true);
+        }
+        finally
+        {
+            _isStoppingRecording = false;
+            RecordMeetingButton.IsEnabled = true;
+            PauseResumeRecordingButton.IsEnabled = true;
+            StopRecordingButton.IsEnabled = true;
+            MuteMicToggleButton.IsEnabled = true;
+            RefreshRecordingUi(_audioRecorder.GetSnapshot());
+            RefreshAttachedAudioUi();
+        }
+    }
+
+    private void OnRecordingStatusUpdated(object? sender, RecordingStatusSnapshot snapshot)
+    {
+        if (_isExiting)
+        {
+            return;
+        }
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!_isExiting)
+            {
+                RefreshRecordingUi(snapshot);
+            }
+        });
+    }
+
+    private void OnRecordingWarningOccurred(object? sender, string message)
+    {
+        if (_isExiting || string.IsNullOrWhiteSpace(message))
+        {
+            return;
+        }
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!_isExiting && !_isStreaming)
+            {
+                SetStatus(message);
+            }
+        });
+    }
+
+    private static readonly SolidColorBrush RecordingLiveDotBrush = CreateFrozenBrush(0xEF, 0x44, 0x44);
+    private static readonly SolidColorBrush RecordingPausedDotBrush = CreateFrozenBrush(0xF5, 0x9E, 0x0B);
+
+    private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
+    }
+
+    private void RefreshRecordingUi(RecordingStatusSnapshot snapshot)
+    {
+        var isActive = snapshot.State is RecordingState.Recording or RecordingState.Paused;
+        var isPaused = snapshot.State == RecordingState.Paused;
+        var dotBrush = isPaused ? RecordingPausedDotBrush : RecordingLiveDotBrush;
+
+        RecordToolbarDot.Visibility = isActive ? Visibility.Visible : Visibility.Collapsed;
+        RecordToolbarDot.Fill = dotBrush;
+        RecordToolbarIcon.Visibility = isActive ? Visibility.Collapsed : Visibility.Visible;
+        RecordMeetingLabel.Text = isActive
+            ? $"{L.Get("Main.RecordStop")} {FormatDuration(snapshot.Elapsed)}"
+            : L.Get("Main.Record");
+
+        RecordingBannerBorder.Visibility = isActive ? Visibility.Visible : Visibility.Collapsed;
+        if (isActive)
+        {
+            RecordingStateDot.Fill = dotBrush;
+            RecordingStatusLabel.Text = isPaused
+                ? L.Get("Main.RecordingPaused")
+                : L.Get("Main.RecordingLive");
+            RecordingTimerText.Text = FormatDuration(snapshot.Elapsed);
+            MicLevelBar.Value = Math.Clamp(snapshot.MicLevel * 100.0, 0, 100);
+            SpeakerLevelBar.Value = Math.Clamp(snapshot.SpeakerLevel * 100.0, 0, 100);
+
+            MuteMicToggleButton.IsChecked = snapshot.MicMuted;
+            MuteMicToggleButton.Content = snapshot.MicMuted
+                ? L.Get("Main.MicMuted")
+                : L.Get("Main.MicMute");
+            PauseResumeRecordingButton.Content = isPaused
+                ? L.Get("Main.Resume")
+                : L.Get("Main.Pause");
+        }
+
+        if (_lastReportedRecordingState != snapshot.State)
+        {
+            _lastReportedRecordingState = snapshot.State;
+            RecordingStateChanged?.Invoke(this, snapshot.State);
+        }
+    }
+
+    private void SetAttachedAudio(AudioAttachment audio)
+    {
+        if (_attachedAudio is not null &&
+            !string.Equals(_attachedAudio.FilePath, audio.FilePath, StringComparison.OrdinalIgnoreCase))
+        {
+            CleanupTemporaryAudioFile(_attachedAudio);
+        }
+
+        _attachedAudio = audio;
+        RefreshAttachedAudioUi();
+        UpdateInputPlaceholderText();
+    }
+
+    private void ClearAttachedAudio()
+    {
+        if (_attachedAudio is null)
+        {
+            return;
+        }
+
+        CleanupTemporaryAudioFile(_attachedAudio);
+        _attachedAudio = null;
+        RefreshAttachedAudioUi();
+        UpdateInputPlaceholderText();
+    }
+
+    private static void CleanupTemporaryAudioFile(AudioAttachment? audio)
+    {
+        if (audio is null || !audio.IsTemporaryRecording || string.IsNullOrWhiteSpace(audio.FilePath))
+        {
+            return;
+        }
+
+        try
+        {
+            if (File.Exists(audio.FilePath))
+            {
+                File.Delete(audio.FilePath);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private void RefreshAttachedAudioUi()
+    {
+        if (_attachedAudio is null)
+        {
+            AudioAttachmentBorder.Visibility = Visibility.Collapsed;
+            AttachedAudioNameText.Text = string.Empty;
+            AttachedAudioMetaText.Text = string.Empty;
+            TranscribeAudioButton.IsEnabled = false;
+            ExportAudioButton.IsEnabled = false;
+            return;
+        }
+
+        AttachedAudioNameText.Text = _attachedAudio.DisplayName;
+        var channelTag = _attachedAudio.Channels >= 2
+            ? L.Get("Main.AudioStereoTag")
+            : L.Get("Main.AudioMonoTag");
+        var durationText = _attachedAudio.Duration > TimeSpan.Zero
+            ? FormatDuration(_attachedAudio.Duration) + " · "
+            : string.Empty;
+        AttachedAudioMetaText.Text = $"{durationText}{channelTag} · {_attachedAudio.Format.ToUpperInvariant()} · {ImageAttachmentService.FormatFileSize(_attachedAudio.ByteLength)}";
+
+        TranscribeAudioButton.IsEnabled = !_isStreaming && !_isStoppingRecording;
+        ExportAudioButton.IsEnabled = !_isStreaming && !_isStoppingRecording;
+        RemoveAudioButton.IsEnabled = !_isStreaming && !_isStoppingRecording;
+        AudioAttachmentBorder.Visibility = Visibility.Visible;
+    }
+
+    private async void ExportAudioButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_attachedAudio is null || _isStreaming || _isStoppingRecording)
+        {
+            return;
+        }
+
+        var audio = _attachedAudio;
+        var dlg = new SaveFileDialog
+        {
+            Title = L.Get("Main.AudioExportTitle"),
+            Filter = L.Get("Main.AudioExportFilter"),
+            FileName = $"TrayText-Meeting-{DateTime.Now:yyyyMMdd-HHmm}.m4a",
+            AddExtension = true,
+            OverwritePrompt = true
+        };
+
+        if (dlg.ShowDialog(this) != true)
+        {
+            return;
+        }
+
+        var mode = dlg.FilterIndex switch
+        {
+            2 => AudioExportMode.SplitStereoM4a,
+            3 => AudioExportMode.LosslessWav,
+            _ => AudioExportMode.BalancedMonoM4a
+        };
+
+        ExportAudioButton.IsEnabled = false;
+        SetStatus(L.Get("Main.EncodingAudio"), isBusy: true);
+        try
+        {
+            await MeetingAudioRecorder.ExportAudioAsync(audio.FilePath, dlg.FileName, mode);
+            SetStatus(L.Format("Main.AudioExported", Path.GetFileName(dlg.FileName)));
+        }
+        catch (Exception ex)
+        {
+            SetStatus(L.Format("Main.AudioExportFailed", ex.Message), isError: true);
+        }
+        finally
+        {
+            RefreshAttachedAudioUi();
+        }
+    }
+
+    private void RemoveAudioButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isStreaming || _isStoppingRecording)
+        {
+            return;
+        }
+
+        ClearAttachedAudio();
+        SetStatus(L.Get("Main.Ready"));
+        InputTextBox.Focus();
+    }
+
+    private async Task LoadAndAttachAudioFileAsync(string filePath)
+    {
+        SetStatus(L.Get("Main.EncodingAudio"), isBusy: true);
+        var loaded = await MeetingAudioRecorder.LoadExternalAudioFileAsync(filePath);
+        if (_isExiting || _isStreaming)
+        {
+            return;
+        }
+
+        if (loaded is null)
+        {
+            SetStatus(L.Get("Main.Failed"), isError: true);
+            return;
+        }
+
+        SetAttachedAudio(loaded);
+        SetStatus(L.Format(
+            "Main.AudioAttachedStatus",
+            loaded.DisplayName,
+            ImageAttachmentService.FormatFileSize(loaded.ByteLength)));
+    }
+
+    private static string FormatDuration(TimeSpan duration)
+    {
+        if (duration < TimeSpan.Zero)
+        {
+            duration = TimeSpan.Zero;
+        }
+
+        return duration.TotalHours >= 1
+            ? $"{(int)duration.TotalHours:D2}:{duration.Minutes:D2}:{duration.Seconds:D2}"
+            : $"{duration.Minutes:D2}:{duration.Seconds:D2}";
     }
 
     internal void SetAttachedImage(ImageInput image, BitmapSource? thumbnail)
@@ -1733,7 +2247,7 @@ public partial class MainWindow : Window
 
     private void InputCard_PreviewDragOver(object sender, DragEventArgs e)
     {
-        if (!_isStreaming && TryGetDroppedImageFile(e.Data, out _))
+        if (!_isStreaming && (TryGetDroppedImageFile(e.Data, out _) || TryGetDroppedAudioFile(e.Data, out _)))
         {
             e.Effects = DragDropEffects.Copy;
             e.Handled = true;
@@ -1742,7 +2256,19 @@ public partial class MainWindow : Window
 
     private async void InputCard_PreviewDrop(object sender, DragEventArgs e)
     {
-        if (!_isStreaming && TryGetDroppedImageFile(e.Data, out var filePath) && filePath is not null)
+        if (_isStreaming)
+        {
+            return;
+        }
+
+        if (TryGetDroppedAudioFile(e.Data, out var audioPath) && audioPath is not null)
+        {
+            e.Handled = true;
+            await LoadAndAttachAudioFileAsync(audioPath);
+            return;
+        }
+
+        if (TryGetDroppedImageFile(e.Data, out var filePath) && filePath is not null)
         {
             e.Handled = true;
             await LoadAndAttachImageFileAsync(filePath);
@@ -1762,6 +2288,29 @@ public partial class MainWindow : Window
             foreach (var f in files)
             {
                 if (ImageAttachmentService.IsSupportedImageFile(f) && File.Exists(f))
+                {
+                    filePath = f;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryGetDroppedAudioFile(IDataObject data, out string? filePath)
+    {
+        filePath = null;
+        if (!data.GetDataPresent(DataFormats.FileDrop))
+        {
+            return false;
+        }
+
+        if (data.GetData(DataFormats.FileDrop) is string[] files)
+        {
+            foreach (var f in files)
+            {
+                if (MeetingAudioRecorder.IsSupportedAudioFile(f) && File.Exists(f))
                 {
                     filePath = f;
                     return true;
@@ -1802,6 +2351,10 @@ public partial class MainWindow : Window
 
         InputTextBox.Clear();
         ClearAttachedImage();
+        if (!_isStoppingRecording)
+        {
+            ClearAttachedAudio();
+        }
         InputTextBox.Focus();
     }
 

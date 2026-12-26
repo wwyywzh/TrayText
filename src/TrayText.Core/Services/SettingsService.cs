@@ -41,12 +41,14 @@ public sealed class SettingsService
             var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
             settings.ApiKey = CredentialProtector.Unprotect(settings.EncryptedApiKey);
             settings.OcrApiKey = CredentialProtector.Unprotect(settings.EncryptedOcrApiKey);
+            settings.SttApiKey = CredentialProtector.Unprotect(settings.EncryptedSttApiKey);
             settings.ProxyPassword = CredentialProtector.Unprotect(settings.EncryptedProxyPassword);
             settings.TimeoutSeconds = Math.Clamp(settings.TimeoutSeconds, 10, 600);
             settings.ProxyPort = Math.Clamp(settings.ProxyPort, 1, 65535);
             settings.HistoryMaxCount = AppSettings.ClampHistoryMaxCount(settings.HistoryMaxCount);
             settings.CachedModels = AppSettings.NormalizeCachedModels(settings.CachedModels);
             settings.OcrCachedModels = AppSettings.NormalizeCachedModels(settings.OcrCachedModels);
+            settings.SttCachedModels = AppSettings.NormalizeCachedModels(settings.SttCachedModels);
             if (settings.Profiles is not null)
             {
                 foreach (var p in settings.Profiles)
@@ -73,10 +75,12 @@ public sealed class SettingsService
         toSave.HistoryMaxCount = AppSettings.ClampHistoryMaxCount(toSave.HistoryMaxCount);
         toSave.CachedModels = AppSettings.NormalizeCachedModels(toSave.CachedModels);
         toSave.OcrCachedModels = AppSettings.NormalizeCachedModels(toSave.OcrCachedModels);
+        toSave.SttCachedModels = AppSettings.NormalizeCachedModels(toSave.SttCachedModels);
         toSave.EnsureProfilesInitialized();
         toSave.SyncTopLevelToActiveProfile();
         toSave.EncryptedApiKey = CredentialProtector.Protect(toSave.ApiKey);
         toSave.EncryptedOcrApiKey = CredentialProtector.Protect(toSave.OcrApiKey);
+        toSave.EncryptedSttApiKey = CredentialProtector.Protect(toSave.SttApiKey);
         toSave.EncryptedProxyPassword = CredentialProtector.Protect(toSave.ProxyPassword);
         foreach (var p in toSave.Profiles)
         {

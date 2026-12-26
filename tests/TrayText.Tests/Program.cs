@@ -1992,6 +1992,298 @@ internal static class Program
             }
         });
 
+        // 21. Meeting Audio Dual-Channel Joiner, STT DPAPI Settings & Multi-Provider STT Client (Deepgram/Mistral/xAI/OpenRouter)
+        await RunTest("Meeting Audio Joiner, STT DPAPI Settings & Multi-Provider STT Client", async () =>
+        {
+            // A. AudioStreamJoiner silence-aligned dual-channel pairing & stereo 16-bit interleaving
+            var joiner = new AudioStreamJoiner(maxLag: 4);
+            var spkChunk = new float[1600];
+            Array.Fill(spkChunk, 0.5f);
+            var micChunk = new float[1600];
+            Array.Fill(micChunk, -0.25f);
+
+            var emitted = new List<(float[] Mic, float[] Spk)>();
+            for (var i = 0; i < 6; i++)
+            {
+                joiner.PushSpeaker(spkChunk);
+                while (joiner.TryPopPair(micReady: true, speakerReady: true, out var m, out var s))
+                {
+                    emitted.Add((m, s));
+                }
+            }
+            AssertTrue(emitted.Count >= 2, "Pushing >maxLag speaker chunks must emit silence-padded mic pairs");
+            AssertTrue(emitted[0].Mic.All(v => v == 0f), "Auto-padded mic frame must be silence");
+            AssertTrue(Math.Abs(emitted[0].Spk[0] - 0.5f) < 0.001f, "Speaker frame must be preserved");
+
+            joiner.PushMic(micChunk);
+            AssertTrue(joiner.TryPopPair(micReady: true, speakerReady: true, out var pairedMic, out var pairedSpk),
+                "Matching mic chunk must pair immediately with queued speaker chunk");
+            var stereo = AudioStreamJoiner.InterleaveStereo16(pairedMic, pairedSpk);
+            AssertEqual(1600 * 4, stereo.Length, "1600 stereo 16-bit frames must be 6400 bytes");
+            var leftSample = BitConverter.ToInt16(stereo, 0);
+            var rightSample = BitConverter.ToInt16(stereo, 2);
+            AssertTrue(leftSample < -7000 && leftSample > -9000, $"Left channel (mic -0.25) out of range: {leftSample}");
+            AssertTrue(rightSample > 15000 && rightSample < 17500, $"Right channel (spk +0.5) out of range: {rightSample}");
+            AssertTrue(AudioStreamJoiner.ComputePeakLevel(spkChunk) > 0.49f, "ComputePeakLevel should report ~0.5");
+
+            var drained = joiner.DrainRemaining();
+            AssertTrue(drained.Count > 0, "DrainRemaining should flush queued trailing frames");
+
+            // B. STT URL Resolution across all providers
+            AssertEqual("https://api.deepgram.com/v1/listen",
+                AudioTranscriptionClient.ResolveTranscriptionUrl(SttProvider.Deepgram, AppSettings.DeepgramBaseUrl, isEnglish: true));
+            AssertEqual("https://api.deepgram.com/v1/projects",
+                AudioTranscriptionClient.ResolveModelsUrl(SttProvider.Deepgram, AppSettings.DeepgramBaseUrl, isEnglish: true));
+            AssertEqual("https://api.mistral.ai/v1/audio/transcriptions",
+                AudioTranscriptionClient.ResolveTranscriptionUrl(SttProvider.Mistral, AppSettings.MistralBaseUrl, isEnglish: true));
+            AssertEqual("https://api.x.ai/v1/stt",
+                AudioTranscriptionClient.ResolveTranscriptionUrl(SttProvider.Xai, AppSettings.XaiBaseUrl, isEnglish: true));
+            AssertEqual("https://openrouter.ai/api/v1/audio/transcriptions",
+                AudioTranscriptionClient.ResolveTranscriptionUrl(SttProvider.OpenRouter, AppSettings.OpenRouterBaseUrl, isEnglish: true));
+            AssertEqual("https://openrouter.ai/api/v1/audio/transcriptions/models",
+                AudioTranscriptionClient.ResolveModelsUrl(SttProvider.OpenRouter, AppSettings.OpenRouterBaseUrl, isEnglish: true));
+
+            // C. STT DPAPI Settings persistence & Clone
+            var tempCfg = Path.Combine(Path.GetTempPath(), "TrayTextSttCfg_" + Guid.NewGuid().ToString("N")[..8]);
+            try
+            {
+                var svc = new SettingsService(tempCfg);
+                var toSave = new AppSettings
+                {
+                    BaseUrl = "https://api.openai.com/v1",
+                    Model = "gpt-5",
+                    SttProvider = SttProvider.Xai,
+                    SttBaseUrl = AppSettings.XaiBaseUrl,
+                    SttApiKey = "xai-top-secret-stt-key",
+                    SttModel = "grok-voice-transcribe-2.0",
+                    SttDiarize = true,
+                    SttCachedModels = ["grok-voice-transcribe-2.0", "grok-stt"]
+                };
+                svc.SaveSettings(toSave);
+                var rawJson = File.ReadAllText(svc.SettingsFilePath);
+                AssertTrue(!rawJson.Contains("xai-top-secret-stt-key", StringComparison.Ordinal),
+                    "SttApiKey must not be saved in plaintext");
+
+                var loaded = svc.LoadSettings();
+                AssertEqual(SttProvider.Xai, loaded.SttProvider);
+                AssertEqual("xai-top-secret-stt-key", loaded.SttApiKey);
+                AssertEqual("grok-voice-transcribe-2.0", loaded.SttModel);
+                AssertTrue(loaded.SttDiarize, "SttDiarize should persist");
+                AssertEqual(2, loaded.SttCachedModels.Count);
+
+                var cloned = loaded.Clone();
+                AssertEqual("xai-top-secret-stt-key", cloned.SttApiKey);
+                AssertEqual(SttProvider.Xai, cloned.SttProvider);
+            }
+            finally
+            {
+                if (Directory.Exists(tempCfg)) Directory.Delete(tempCfg, true);
+            }
+
+            // D. End-to-end mock server verification for Deepgram, Mistral, xAI, and OpenRouter
+            var port = GetFreePort();
+            using var server = new HttpListener();
+            server.Prefixes.Add($"http://127.0.0.1:{port}/");
+            server.Start();
+
+            string? dgAuth = null;
+            string? dgQuery = null;
+            int dgBodyLen = 0;
+            string? mistralAuth = null;
+            string? mistralBody = null;
+            string? xaiAuth = null;
+            string? xaiBody = null;
+            string? orAuth = null;
+            string? orReferer = null;
+            string? orBody = null;
+
+            using var cts = new CancellationTokenSource();
+            var serverTask = Task.Run(async () =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    HttpListenerContext ctx;
+                    try { ctx = await server.GetContextAsync(); }
+                    catch { break; }
+
+                    var path = ctx.Request.Url!.AbsolutePath;
+                    if (path.EndsWith("/listen", StringComparison.OrdinalIgnoreCase))
+                    {
+                        dgAuth = ctx.Request.Headers["Authorization"];
+                        dgQuery = ctx.Request.Url.Query;
+                        using var ms = new MemoryStream();
+                        await ctx.Request.InputStream.CopyToAsync(ms);
+                        dgBodyLen = (int)ms.Length;
+
+                        var resp = """
+                        {
+                          "results": {
+                            "utterances": [
+                              { "start": 1.0, "end": 3.5, "channel": 0, "speaker": 0, "transcript": "Hello team, let us review Q3." },
+                              { "start": 4.0, "end": 7.2, "channel": 1, "speaker": 0, "transcript": "Sounds good, revenue grew 20%." }
+                            ]
+                          }
+                        }
+                        """;
+                        var bytes = Encoding.UTF8.GetBytes(resp);
+                        ctx.Response.ContentType = "application/json";
+                        await ctx.Response.OutputStream.WriteAsync(bytes);
+                        ctx.Response.Close();
+                    }
+                    else if (path.EndsWith("/stt", StringComparison.OrdinalIgnoreCase))
+                    {
+                        xaiAuth = ctx.Request.Headers["Authorization"];
+                        using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                        xaiBody = await sr.ReadToEndAsync();
+
+                        var resp = """{"text":"xAI Grok voice transcript ok"}""";
+                        var bytes = Encoding.UTF8.GetBytes(resp);
+                        ctx.Response.ContentType = "application/json";
+                        await ctx.Response.OutputStream.WriteAsync(bytes);
+                        ctx.Response.Close();
+                    }
+                    else if (path.EndsWith("/audio/transcriptions/models", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var resp = """{"data":[{"id":"openai/gpt-transcribe"},{"id":"google/chirp-3"}]}""";
+                        var bytes = Encoding.UTF8.GetBytes(resp);
+                        ctx.Response.ContentType = "application/json";
+                        await ctx.Response.OutputStream.WriteAsync(bytes);
+                        ctx.Response.Close();
+                    }
+                    else if (path.EndsWith("/audio/transcriptions", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var ctHeader = ctx.Request.ContentType ?? string.Empty;
+                        if (ctHeader.Contains("application/json", StringComparison.OrdinalIgnoreCase))
+                        {
+                            orAuth = ctx.Request.Headers["Authorization"];
+                            orReferer = ctx.Request.Headers["HTTP-Referer"];
+                            using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                            orBody = await sr.ReadToEndAsync();
+
+                            var resp = """{"text":"OpenRouter audio transcript ok"}""";
+                            var bytes = Encoding.UTF8.GetBytes(resp);
+                            ctx.Response.ContentType = "application/json";
+                            await ctx.Response.OutputStream.WriteAsync(bytes);
+                            ctx.Response.Close();
+                        }
+                        else
+                        {
+                            mistralAuth = ctx.Request.Headers["Authorization"];
+                            using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                            mistralBody = await sr.ReadToEndAsync();
+
+                            var resp = """
+                            {
+                              "segments": [
+                                { "start": 0.0, "end": 2.5, "speaker_id": "speaker_0", "text": "Mistral Voxtral segment one." }
+                              ]
+                            }
+                            """;
+                            var bytes = Encoding.UTF8.GetBytes(resp);
+                            ctx.Response.ContentType = "application/json";
+                            await ctx.Response.OutputStream.WriteAsync(bytes);
+                            ctx.Response.Close();
+                        }
+                    }
+                    else
+                    {
+                        ctx.Response.StatusCode = 404;
+                        ctx.Response.Close();
+                    }
+                }
+            });
+
+            try
+            {
+                var sttClient = new AudioTranscriptionClient();
+                var fakeM4a = new AudioChunkSlice([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70], "meeting.m4a", "m4a", "audio/mp4", 2, TimeSpan.FromMinutes(10));
+
+                // 1. Deepgram multichannel + diarize + Token auth + offset-adjusted timestamps
+                var dgSettings = new AppSettings
+                {
+                    ProxyMode = ProxyMode.Direct,
+                    UiLanguage = "en-US",
+                    SttProvider = SttProvider.Deepgram,
+                    SttBaseUrl = $"http://127.0.0.1:{port}/v1",
+                    SttApiKey = "dg-test-key",
+                    SttModel = "nova-3",
+                    SttDiarize = true
+                };
+                var dgText = await sttClient.TranscribeSlicesAsync(dgSettings, [fakeM4a], null, CancellationToken.None);
+                AssertEqual("Token dg-test-key", dgAuth, "Deepgram must use Authorization: Token <key>");
+                AssertTrue(dgQuery is not null && dgQuery.Contains("multichannel=true") && dgQuery.Contains("diarize=true"),
+                    "Deepgram query must enable multichannel=true and diarize=true");
+                AssertEqual(8, dgBodyLen, "Deepgram must receive raw binary audio bytes");
+                AssertTrue(dgText.Contains("[10:01] [Me]: Hello team, let us review Q3."), "Deepgram ch0 must map to [Me] with 10m offset: " + dgText);
+                AssertTrue(dgText.Contains("[10:04] [Remote 1]: Sounds good, revenue grew 20%."), "Deepgram ch1 must map to [Remote 1]: " + dgText);
+
+                // 2. Mistral multipart + diarize
+                var mistralSettings = new AppSettings
+                {
+                    ProxyMode = ProxyMode.Direct,
+                    UiLanguage = "en-US",
+                    SttProvider = SttProvider.Mistral,
+                    SttBaseUrl = $"http://127.0.0.1:{port}/v1",
+                    SttApiKey = "mistral-stt-key",
+                    SttModel = "voxtral-mini-latest",
+                    SttDiarize = true
+                };
+                var mistralText = await sttClient.TranscribeSlicesAsync(mistralSettings, [fakeM4a with { Offset = TimeSpan.Zero }], null, CancellationToken.None);
+                AssertEqual("Bearer mistral-stt-key", mistralAuth);
+                AssertTrue(mistralBody is not null && mistralBody.Contains("voxtral-mini-latest") && mistralBody.Contains("name=\"diarize\""),
+                    "Mistral multipart must include model and diarize");
+                AssertTrue(mistralText.Contains("Mistral Voxtral segment one."), "Mistral transcript mismatch: " + mistralText);
+
+                // 3. xAI multipart where file part MUST come strictly AFTER model & diarize fields
+                var xaiSettings = new AppSettings
+                {
+                    ProxyMode = ProxyMode.Direct,
+                    UiLanguage = "en-US",
+                    SttProvider = SttProvider.Xai,
+                    SttBaseUrl = $"http://127.0.0.1:{port}/v1",
+                    SttApiKey = "xai-stt-key",
+                    SttModel = "grok-voice-transcribe-2.0",
+                    SttDiarize = true
+                };
+                var xaiText = await sttClient.TranscribeSlicesAsync(xaiSettings, [fakeM4a with { Offset = TimeSpan.Zero }], null, CancellationToken.None);
+                AssertEqual("Bearer xai-stt-key", xaiAuth);
+                AssertTrue(xaiBody is not null, "xAI body must be captured");
+                var modelIdx = xaiBody!.IndexOf("name=\"model\"", StringComparison.Ordinal);
+                var diarizeIdx = xaiBody.IndexOf("name=\"diarize\"", StringComparison.Ordinal);
+                var fileIdx = xaiBody.IndexOf("name=\"file\"", StringComparison.Ordinal);
+                AssertTrue(modelIdx >= 0 && diarizeIdx >= 0 && fileIdx > modelIdx && fileIdx > diarizeIdx,
+                    $"xAI multipart must place file field last (model={modelIdx}, diarize={diarizeIdx}, file={fileIdx})");
+                AssertEqual("xAI Grok voice transcript ok", xaiText);
+
+                // 4. OpenRouter JSON Base64 input_audio + /audio/transcriptions/models discovery
+                var orSettings = new AppSettings
+                {
+                    ProxyMode = ProxyMode.Direct,
+                    UiLanguage = "en-US",
+                    SttProvider = SttProvider.OpenRouter,
+                    SttBaseUrl = $"http://127.0.0.1:{port}/api/v1",
+                    SttApiKey = "or-stt-key",
+                    SttModel = "openai/gpt-transcribe"
+                };
+                var orText = await sttClient.TranscribeSlicesAsync(orSettings, [fakeM4a with { Offset = TimeSpan.Zero }], null, CancellationToken.None);
+                AssertEqual("Bearer or-stt-key", orAuth);
+                AssertTrue(!string.IsNullOrWhiteSpace(orReferer), "OpenRouter request should include HTTP-Referer");
+                AssertTrue(orBody is not null && orBody.Contains("\"input_audio\"") && orBody.Contains("\"format\":\"m4a\""),
+                    "OpenRouter payload must send JSON input_audio with format=m4a");
+                AssertEqual("OpenRouter audio transcript ok", orText);
+
+                var orModels = await sttClient.TestConnectionAndListModelsAsync(orSettings, CancellationToken.None);
+                AssertTrue(orModels.Success && orModels.Models.Contains("openai/gpt-transcribe") && orModels.Models.Contains("google/chirp-3"),
+                    "OpenRouter STT models test should return discovered STT models");
+            }
+            finally
+            {
+                cts.Cancel();
+                server.Stop();
+                try { await serverTask.WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
+            }
+        });
+
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
         return failed == 0 ? 0 : 1;
     }
