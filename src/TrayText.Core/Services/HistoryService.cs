@@ -271,16 +271,16 @@ public sealed class HistoryService : IDisposable
                 lock (_sync)
                 {
                     _entries.RemoveAll(e => string.Equals(e.Id, id, StringComparison.Ordinal));
-                    _desiredPersistEnabled = persistHistory;
                     if (_revision == baseRevision)
                     {
+                        _desiredPersistEnabled = persistHistory;
                         _revision++;
                         _persistedRevision = _revision;
                         _lastPersistedEnabled = persistHistory;
                     }
                     else
                     {
-                        // 写盘期间发生并发新增/修改：不要把 _persistedRevision 盲目推进到最新，立即按当前最新状态补写一次
+                        // 写盘期间发生并发新增/修改：保留最新 _desiredPersistEnabled，并立即按当前最新状态补写一次
                         _revision++;
                         followUpRev = _revision;
                         followUpPersist = _desiredPersistEnabled;

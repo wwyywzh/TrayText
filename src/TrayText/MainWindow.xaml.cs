@@ -1044,7 +1044,7 @@ public partial class MainWindow : Window
                 && _settings.SttDiarize
                 && _settings.SttLocalChannelSplit
                 && _settings.SttProvider != SttProvider.Deepgram
-                && attachedAudio is { Channels: >= 2 };
+                && attachedAudio is { IsTemporaryRecording: true, Channels: 2 };
 
             if (isPureSttAction)
             {
@@ -1071,9 +1071,37 @@ public partial class MainWindow : Window
                     progressMsg => Dispatcher.BeginInvoke(() => SetStatus(progressMsg, isBusy: true)),
                     ct);
 
-                var combinedInput = string.IsNullOrWhiteSpace(inputText)
-                    ? transcript
-                    : $"{inputText.Trim()}\n\n{transcript}";
+                var extraParts = new List<string>();
+                if (!string.IsNullOrWhiteSpace(inputText))
+                {
+                    extraParts.Add(inputText.Trim());
+                }
+
+                if (attachedImage is not null && useDedicatedOcr)
+                {
+                    SetStatus(L.Format("Main.RunningOcrStep", GetActiveOcrDisplayLabel()), isBusy: true);
+                    var ocrText = new StringBuilder();
+                    await _aiClient.StreamImageOcrAsync(
+                        _settings,
+                        attachedImage,
+                        string.Empty,
+                        chunk =>
+                        {
+                            if (!string.IsNullOrEmpty(chunk.AnswerDelta))
+                            {
+                                ocrText.Append(chunk.AnswerDelta);
+                            }
+                        },
+                        ct);
+                    var extracted = ocrText.ToString().Trim();
+                    if (!string.IsNullOrWhiteSpace(extracted))
+                    {
+                        extraParts.Add(extracted);
+                    }
+                }
+
+                extraParts.Add(transcript);
+                var combinedInput = string.Join("\n\n", extraParts);
                 _lastDiffSourceText = transcript;
 
                 SetStatus(L.Format("Main.RunningAction", displayName), isBusy: true);
@@ -2108,9 +2136,11 @@ public partial class MainWindow : Window
         }
 
         AttachedAudioNameText.Text = _attachedAudio.DisplayName;
-        var channelTag = _attachedAudio.Channels >= 2
+        var channelTag = _attachedAudio.IsTemporaryRecording && _attachedAudio.Channels == 2
             ? L.Get("Main.AudioStereoTag")
-            : L.Get("Main.AudioMonoTag");
+            : _attachedAudio.Channels >= 2
+                ? L.Get("Main.AudioExternalStereoTag")
+                : L.Get("Main.AudioMonoTag");
         var durationText = _attachedAudio.Duration > TimeSpan.Zero
             ? FormatDuration(_attachedAudio.Duration) + " · "
             : string.Empty;
@@ -2350,7 +2380,9 @@ public partial class MainWindow : Window
 
     private void InputCard_PreviewDragOver(object sender, DragEventArgs e)
     {
-        if (!_isStreaming && (TryGetDroppedImageFile(e.Data, out _) || TryGetDroppedAudioFile(e.Data, out _)))
+        if (!_isStreaming &&
+            (TryGetDroppedImageFile(e.Data, out _) ||
+             (!_audioRecorder.IsActive && !_isStoppingRecording && TryGetDroppedAudioFile(e.Data, out _))))
         {
             e.Effects = DragDropEffects.Copy;
             e.Handled = true;

@@ -1002,6 +1002,8 @@ internal static class Program
 
                     var buildMethod = typeof(SettingsWindow).GetMethod("BuildSettingsFromControls", BindingFlags.NonPublic | BindingFlags.Instance)!;
                     var built = (AppSettings)buildMethod.Invoke(ppWin, null)!;
+                    AssertEqual(string.Empty, built.EncryptedOcrApiKey, "BuildSettingsFromControls must clear stale EncryptedOcrApiKey");
+                    AssertEqual(string.Empty, built.EncryptedSttApiKey, "BuildSettingsFromControls must clear stale EncryptedSttApiKey");
                     ppSvc.SaveSettings(built);
 
                     var verified = ppSvc.LoadSettings();
@@ -2876,6 +2878,187 @@ internal static class Program
                 AssertTrue(cleaned.Any(u => u.Text == "好的"), "Short backchannel must be preserved");
                 AssertTrue(cleaned.Any(u => u.Start == TimeSpan.FromSeconds(15.0)), "Later genuine repetition must be preserved");
                 AssertTrue(cleaned.Any(u => u.Text == "我这边已经把新版本打包好了"), "Genuine simultaneous double-talk must be preserved");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        });
+
+        // 25. Review-2 Hardening: External Stereo Guard, Untimestamped Bleed Safety, Strict /models JSON, Targeted 400 Retry & Ciphertext Cleanup
+        await RunTest("Review-2 Hardening: External Stereo, Untimestamped Bleed, Strict /models & Targeted Retry", async () =>
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), "TrayTextRev2_" + Guid.NewGuid().ToString("N")[..8]);
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                // A. External stereo audio must have UseMultiChannel=false; TrayText recording must have UseMultiChannel=true
+                var wavPath = Path.Combine(tempDir, "ext-stereo.wav");
+                using (var writer = new NAudio.Wave.WaveFileWriter(wavPath, new NAudio.Wave.WaveFormat(16000, 16, 2)))
+                {
+                    var bytes = new byte[16000 * 4];
+                    writer.Write(bytes, 0, bytes.Length);
+                }
+                var extStereo = new AudioAttachment(wavPath, "ext-stereo.wav", TimeSpan.FromSeconds(1), new FileInfo(wavPath).Length, 2, IsTemporaryRecording: false);
+                var extSlices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(extStereo, SttProvider.Deepgram, CancellationToken.None);
+                AssertEqual(1, extSlices.Count);
+                AssertEqual(false, extSlices[0].UseMultiChannel, "External stereo file must NOT enable Deepgram multichannel=true");
+
+                var recStereo = extStereo with { IsTemporaryRecording = true };
+                var recSlices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(recStereo, SttProvider.Deepgram, CancellationToken.None);
+                AssertEqual(true, recSlices[0].UseMultiChannel, "TrayText dual-channel recording MUST enable Deepgram multichannel=true");
+
+                // B. 5.1 surround audio (6ch) must never be split with FL/FR only and must safely downmix without throwing
+                var surroundPath = Path.Combine(tempDir, "surround-6ch.wav");
+                using (var writer = new NAudio.Wave.WaveFileWriter(surroundPath, new NAudio.Wave.WaveFormat(16000, 16, 6)))
+                {
+                    var bytes = new byte[1600 * 12];
+                    writer.Write(bytes, 0, bytes.Length);
+                }
+                var surroundAtt = new AudioAttachment(surroundPath, "surround-6ch.wav", TimeSpan.FromMilliseconds(100), new FileInfo(surroundPath).Length, 6, IsTemporaryRecording: false);
+                var surroundSlices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(surroundAtt, SttProvider.Mistral, CancellationToken.None, splitStereoChannels: true);
+                AssertEqual(1, surroundSlices.Count, "6ch surround must bypass 2ch stereo splitter");
+                AssertEqual(AudioChannelRole.Mixed, surroundSlices[0].ChannelRole);
+
+                // C. Untimestamped long blocks (e.g. OpenRouter flat text) must NEVER be dropped by SuppressCrossChannelBleed
+                var untimestamped = new List<AudioTranscriptionClient.TranscriptUtterance>
+                {
+                    new(TimeSpan.Zero, TimeSpan.FromSeconds(1), AudioChannelRole.RemoteSpeaker, "对方",
+                        "我们今天主要讨论架构设计评审、接口规范、测试计划、发布排期和性能优化方案，大家先把各自负责模块的进度同步一下。", HasTimestamp: false),
+                    new(TimeSpan.Zero, TimeSpan.FromSeconds(1), AudioChannelRole.LocalMic, "我",
+                        "我们今天讨论接口规范和测试计划。", HasTimestamp: false)
+                };
+                var keptUntimestamped = AudioTranscriptionClient.SuppressCrossChannelBleed(untimestamped);
+                AssertEqual(2, keptUntimestamped.Count, "Untimestamped long blocks must NOT be dropped by cross-channel bleed filter");
+
+                // D. Unsorted timestamped utterances passed directly to SuppressCrossChannelBleed still filter bleed accurately
+                var unsorted = new List<AudioTranscriptionClient.TranscriptUtterance>
+                {
+                    new(TimeSpan.FromSeconds(20.0), TimeSpan.FromSeconds(24.0), AudioChannelRole.RemoteSpeaker, "对方 1", "这是后面一段正常的远端发言内容"),
+                    new(TimeSpan.FromSeconds(5.2), TimeSpan.FromSeconds(8.0), AudioChannelRole.LocalMic, "我", "请大家明天上午十点准时参加评审会议"),
+                    new(TimeSpan.FromSeconds(5.0), TimeSpan.FromSeconds(8.1), AudioChannelRole.RemoteSpeaker, "对方 1", "请大家明天上午十点准时参加评审会议。")
+                };
+                var cleanedUnsorted = AudioTranscriptionClient.SuppressCrossChannelBleed(unsorted);
+                AssertEqual(2, cleanedUnsorted.Count, "Unsorted timestamped bleed must still be suppressed");
+
+                // E. Strict STT /models JSON validation + targeted 400/422 retry guard
+                var port = GetFreePort();
+                using var server = new HttpListener();
+                server.Prefixes.Add($"http://127.0.0.1:{port}/");
+                server.Start();
+                using var serverCts = new CancellationTokenSource();
+                var badModelRequestCount = 0;
+                var diarizeFallbackCount = 0;
+
+                var serverTask = Task.Run(async () =>
+                {
+                    while (!serverCts.IsCancellationRequested)
+                    {
+                        HttpListenerContext ctx;
+                        try { ctx = await server.GetContextAsync(); }
+                        catch { break; }
+
+                        var path = ctx.Request.Url!.AbsolutePath;
+                        if (path.EndsWith("/models", StringComparison.OrdinalIgnoreCase))
+                        {
+                            // Valid JSON but NOT a model list (no data/models array)
+                            var b = Encoding.UTF8.GetBytes("{\"status\":\"ok\",\"message\":\"hello\"}");
+                            ctx.Response.StatusCode = 200;
+                            ctx.Response.ContentType = "application/json";
+                            await ctx.Response.OutputStream.WriteAsync(b);
+                            ctx.Response.Close();
+                        }
+                        else if (path.StartsWith("/badmodel/", StringComparison.OrdinalIgnoreCase))
+                        {
+                            Interlocked.Increment(ref badModelRequestCount);
+                            var b = Encoding.UTF8.GetBytes("{\"error\":{\"message\":\"Model 'nonexistent-model' not found\"}}");
+                            ctx.Response.StatusCode = 400;
+                            ctx.Response.ContentType = "application/json";
+                            await ctx.Response.OutputStream.WriteAsync(b);
+                            ctx.Response.Close();
+                        }
+                        else if (path.StartsWith("/nodiarize/", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var attempt = Interlocked.Increment(ref diarizeFallbackCount);
+                            if (attempt == 1)
+                            {
+                                var b = Encoding.UTF8.GetBytes("{\"error\":{\"message\":\"Parameter 'diarize' is not supported for this model\"}}");
+                                ctx.Response.StatusCode = 400;
+                                ctx.Response.ContentType = "application/json";
+                                await ctx.Response.OutputStream.WriteAsync(b);
+                                ctx.Response.Close();
+                            }
+                            else
+                            {
+                                var b = Encoding.UTF8.GetBytes("{\"text\":\"Fallback succeeded cleanly\"}");
+                                ctx.Response.StatusCode = 200;
+                                ctx.Response.ContentType = "application/json";
+                                await ctx.Response.OutputStream.WriteAsync(b);
+                                ctx.Response.Close();
+                            }
+                        }
+                        else
+                        {
+                            ctx.Response.StatusCode = 404;
+                            ctx.Response.Close();
+                        }
+                    }
+                });
+
+                try
+                {
+                    var sttClient = new AudioTranscriptionClient();
+                    var modelsSettings = new AppSettings
+                    {
+                        ProxyMode = ProxyMode.Direct,
+                        UiLanguage = "en-US",
+                        SttProvider = SttProvider.Mistral,
+                        SttBaseUrl = $"http://127.0.0.1:{port}/v1",
+                        SttApiKey = "k"
+                    };
+                    var testRes = await sttClient.TestConnectionAndListModelsAsync(modelsSettings, CancellationToken.None);
+                    AssertTrue(!testRes.Success, "STT /models test must reject unrelated 200 JSON like {\"status\":\"ok\"}");
+
+                    var dummySlice = new AudioChunkSlice([1, 2, 3, 4], "a.wav", "wav", "audio/wav", 1, TimeSpan.Zero);
+
+                    // Unrelated 400 (model not found) must NOT blindly re-upload 3 times!
+                    var badModelSettings = new AppSettings
+                    {
+                        ProxyMode = ProxyMode.Direct,
+                        UiLanguage = "en-US",
+                        SttProvider = SttProvider.Mistral,
+                        SttBaseUrl = $"http://127.0.0.1:{port}/badmodel/v1",
+                        SttApiKey = "k",
+                        SttModel = "nonexistent-model",
+                        SttDiarize = true
+                    };
+                    var threwBadModel = false;
+                    try { _ = await sttClient.TranscribeSingleSliceAsync(badModelSettings, dummySlice, CancellationToken.None); }
+                    catch (OpenAiClientException) { threwBadModel = true; }
+                    AssertTrue(threwBadModel, "Invalid model 400 must throw");
+                    AssertEqual(1, badModelRequestCount, "Unrelated 400 must NOT re-upload audio multiple times");
+
+                    // Explicit unsupported 'diarize' 400 SHOULD downgrade once and succeed
+                    var noDiarizeSettings = new AppSettings
+                    {
+                        ProxyMode = ProxyMode.Direct,
+                        UiLanguage = "en-US",
+                        SttProvider = SttProvider.Mistral,
+                        SttBaseUrl = $"http://127.0.0.1:{port}/nodiarize/v1",
+                        SttApiKey = "k",
+                        SttModel = "voxtral-mini-transcribe-3",
+                        SttDiarize = true
+                    };
+                    var fallbackText = await sttClient.TranscribeSingleSliceAsync(noDiarizeSettings, dummySlice, CancellationToken.None);
+                    AssertEqual("Fallback succeeded cleanly", fallbackText);
+                    AssertEqual(2, diarizeFallbackCount, "Explicit unsupported diarize error should retry once without diarize");
+                }
+                finally
+                {
+                    serverCts.Cancel();
+                    server.Stop();
+                    try { await serverTask.WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
+                }
             }
             finally
             {

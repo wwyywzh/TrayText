@@ -568,14 +568,16 @@ public partial class SettingsWindow : Window
             if (provider == OcrProvider.SameAsCurrent) continue;
             if (HasMeaningfulOcrConfig(provider, cfg))
             {
-                s.OcrProviderConfigs[provider.ToString()] = cfg.Clone();
+                var copy = cfg.Clone();
+                copy.EncryptedApiKey = string.Empty;
+                s.OcrProviderConfigs[provider.ToString()] = copy;
             }
         }
+        s.EncryptedOcrApiKey = string.Empty;
         if (_currentOcrProvider == OcrProvider.SameAsCurrent)
         {
             s.OcrBaseUrl = string.Empty;
             s.OcrApiKey = string.Empty;
-            s.EncryptedOcrApiKey = string.Empty;
             s.OcrModel = string.Empty;
             s.OcrCachedModels = [];
         }
@@ -597,7 +599,9 @@ public partial class SettingsWindow : Window
         {
             if (HasMeaningfulSttConfig(provider, cfg))
             {
-                s.SttProviderConfigs[provider.ToString()] = cfg.Clone();
+                var copy = cfg.Clone();
+                copy.EncryptedApiKey = string.Empty;
+                s.SttProviderConfigs[provider.ToString()] = copy;
             }
         }
         var activeStt = _editableSttConfigs.TryGetValue(_currentSttProvider, out var sttCfg)
@@ -605,6 +609,7 @@ public partial class SettingsWindow : Window
             : new ProviderEndpointConfig();
         s.SttBaseUrl = activeStt.BaseUrl;
         s.SttApiKey = activeStt.ApiKey;
+        s.EncryptedSttApiKey = string.Empty;
         s.SttModel = activeStt.Model;
         s.SttDiarize = SttDiarizeCheckBox.IsChecked == true;
         s.SttLocalChannelSplit = SttLocalChannelSplitCheckBox.IsChecked == true;
@@ -857,7 +862,8 @@ public partial class SettingsWindow : Window
     {
         _testCts?.Cancel();
         _testCts?.Dispose();
-        _testCts = new CancellationTokenSource();
+        var currentCts = new CancellationTokenSource();
+        _testCts = currentCts;
 
         var candidate = BuildSettingsFromControls();
         TestConnectionButton.IsEnabled = false;
@@ -867,7 +873,12 @@ public partial class SettingsWindow : Window
 
         try
         {
-            var result = await _aiClient.TestConnectionAndListModelsAsync(candidate, _testCts.Token);
+            var result = await _aiClient.TestConnectionAndListModelsAsync(candidate, currentCts.Token);
+            if (!ReferenceEquals(_testCts, currentCts))
+            {
+                return;
+            }
+
             TestResultText.Text = result.Message;
             TestResultText.SetResourceReference(
                 TextBlock.ForegroundProperty,
@@ -883,12 +894,18 @@ public partial class SettingsWindow : Window
         }
         catch (Exception ex)
         {
-            TestResultText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
-            TestResultText.Text = ex.Message;
+            if (ReferenceEquals(_testCts, currentCts))
+            {
+                TestResultText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+                TestResultText.Text = ex.Message;
+            }
         }
         finally
         {
-            TestConnectionButton.IsEnabled = true;
+            if (ReferenceEquals(_testCts, currentCts))
+            {
+                TestConnectionButton.IsEnabled = true;
+            }
         }
     }
 
@@ -1132,7 +1149,8 @@ public partial class SettingsWindow : Window
     {
         _ocrTestCts?.Cancel();
         _ocrTestCts?.Dispose();
-        _ocrTestCts = new CancellationTokenSource();
+        var currentCts = new CancellationTokenSource();
+        _ocrTestCts = currentCts;
 
         var candidate = BuildSettingsFromControls();
         var testedProvider = candidate.OcrProvider;
@@ -1143,11 +1161,19 @@ public partial class SettingsWindow : Window
 
         try
         {
-            var result = await _aiClient.TestOcrConnectionAndListModelsAsync(candidate, _ocrTestCts.Token);
-            OcrTestResultText.Text = result.Message;
-            OcrTestResultText.SetResourceReference(
-                TextBlock.ForegroundProperty,
-                result.Success ? "SuccessFgBrush" : "ErrorFgBrush");
+            var result = await _aiClient.TestOcrConnectionAndListModelsAsync(candidate, currentCts.Token);
+            if (!ReferenceEquals(_ocrTestCts, currentCts))
+            {
+                return;
+            }
+
+            if (_currentOcrProvider == testedProvider)
+            {
+                OcrTestResultText.Text = result.Message;
+                OcrTestResultText.SetResourceReference(
+                    TextBlock.ForegroundProperty,
+                    result.Success ? "SuccessFgBrush" : "ErrorFgBrush");
+            }
 
             if (result.Models.Count > 0)
             {
@@ -1179,12 +1205,18 @@ public partial class SettingsWindow : Window
         }
         catch (Exception ex)
         {
-            OcrTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
-            OcrTestResultText.Text = ex.Message;
+            if (ReferenceEquals(_ocrTestCts, currentCts) && _currentOcrProvider == testedProvider)
+            {
+                OcrTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+                OcrTestResultText.Text = ex.Message;
+            }
         }
         finally
         {
-            TestOcrConnectionButton.IsEnabled = true;
+            if (ReferenceEquals(_ocrTestCts, currentCts))
+            {
+                TestOcrConnectionButton.IsEnabled = true;
+            }
         }
     }
 
@@ -1409,7 +1441,8 @@ public partial class SettingsWindow : Window
     {
         _sttTestCts?.Cancel();
         _sttTestCts?.Dispose();
-        _sttTestCts = new CancellationTokenSource();
+        var currentCts = new CancellationTokenSource();
+        _sttTestCts = currentCts;
 
         var candidate = BuildSettingsFromControls();
         var testedProvider = candidate.SttProvider;
@@ -1420,11 +1453,19 @@ public partial class SettingsWindow : Window
 
         try
         {
-            var result = await _sttClient.TestConnectionAndListModelsAsync(candidate, _sttTestCts.Token);
-            SttTestResultText.Text = result.Message;
-            SttTestResultText.SetResourceReference(
-                TextBlock.ForegroundProperty,
-                result.Success ? "SuccessFgBrush" : "ErrorFgBrush");
+            var result = await _sttClient.TestConnectionAndListModelsAsync(candidate, currentCts.Token);
+            if (!ReferenceEquals(_sttTestCts, currentCts))
+            {
+                return;
+            }
+
+            if (_currentSttProvider == testedProvider)
+            {
+                SttTestResultText.Text = result.Message;
+                SttTestResultText.SetResourceReference(
+                    TextBlock.ForegroundProperty,
+                    result.Success ? "SuccessFgBrush" : "ErrorFgBrush");
+            }
 
             if (result.Models.Count > 0)
             {
@@ -1456,12 +1497,18 @@ public partial class SettingsWindow : Window
         }
         catch (Exception ex)
         {
-            SttTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
-            SttTestResultText.Text = ex.Message;
+            if (ReferenceEquals(_sttTestCts, currentCts) && _currentSttProvider == testedProvider)
+            {
+                SttTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+                SttTestResultText.Text = ex.Message;
+            }
         }
         finally
         {
-            TestSttConnectionButton.IsEnabled = true;
+            if (ReferenceEquals(_sttTestCts, currentCts))
+            {
+                TestSttConnectionButton.IsEnabled = true;
+            }
         }
     }
 

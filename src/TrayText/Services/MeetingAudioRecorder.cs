@@ -553,12 +553,9 @@ public sealed class MeetingAudioRecorder : IDisposable
                     }
                     else
                     {
-                        // BalancedMonoM4a：将双声道（左=我，右=对方）均衡混合为单声道，耳机两耳均衡可听
+                        // BalancedMonoM4a：将多声道均衡混合为单声道，耳机两耳均衡可听（兼容 2ch 与 5.1/7.1）
                         var sp = reader.ToSampleProvider();
-                        IWaveProvider monoProvider = sp.WaveFormat.Channels >= 2
-                            ? new StereoToMonoSampleProvider(sp) { LeftVolume = 0.7f, RightVolume = 0.7f }.ToWaveProvider16()
-                            : sp.ToWaveProvider16();
-
+                        IWaveProvider monoProvider = CreateMonoSampleProvider(sp).ToWaveProvider16();
                         MediaFoundationEncoder.EncodeToAac(monoProvider, writeTarget, 48_000);
                     }
                 }
@@ -582,7 +579,7 @@ public sealed class MeetingAudioRecorder : IDisposable
 
     /// <summary>
     /// 为语音转写准备音频切片：
-    /// - 当 splitStereoChannels=true 且音频为双声道时，在本地将立体声拆分为左（我）/右（对方）两路 16kHz 单声道切片，并自动跳过静默声道；
+    /// - 当 splitStereoChannels=true 且音频严格为双声道（2ch）时，在本地将立体声拆分为左（我）/右（对方）两路 16kHz 单声道切片，并自动跳过静默声道；
     /// - 否则常规大小直接单文件上传，超长录音自动重采样至 16kHz 并切分为多个有序片段。
     /// </summary>
     public static Task<List<AudioChunkSlice>> PrepareTranscriptionSlicesAsync(
@@ -599,7 +596,10 @@ public sealed class MeetingAudioRecorder : IDisposable
                 throw new FileNotFoundException("Audio file not found.", audio.FilePath);
             }
 
-            if (splitStereoChannels && audio.Channels >= 2)
+            // 仅 TrayText 自身录制的 2 声道会议音频代表物理分轨（左=我 / 右=对方）；外部普通立体声/环绕声不开启 Deepgram multichannel
+            var isDualRoleMeetingAudio = audio.IsTemporaryRecording && audio.Channels == 2;
+
+            if (splitStereoChannels && audio.Channels == 2)
             {
                 var splitSlices = PrepareSplitStereoSlices(audio.FilePath, provider, cancellationToken);
                 if (splitSlices is { Count: > 0 })
@@ -624,7 +624,8 @@ public sealed class MeetingAudioRecorder : IDisposable
                         MimeType: audio.MimeType,
                         Channels: audio.Channels,
                         Offset: TimeSpan.Zero,
-                        ChannelRole: AudioChannelRole.Mixed)
+                        ChannelRole: AudioChannelRole.Mixed,
+                        UseMultiChannel: isDualRoleMeetingAudio)
                 ];
             }
 
@@ -636,10 +637,10 @@ public sealed class MeetingAudioRecorder : IDisposable
             var slices = new List<AudioChunkSlice>();
             var segmentSeconds = provider == SttProvider.OpenRouter ? 300 : 480; // OpenRouter 5分钟/段，其余 8分钟/段
             var sampleProvider = reader.ToSampleProvider();
-            var targetChannels = provider == SttProvider.Deepgram ? Math.Min(2, sampleProvider.WaveFormat.Channels) : 1;
-            ISampleProvider channelAdjusted = targetChannels == 1 && sampleProvider.WaveFormat.Channels >= 2
-                ? new StereoToMonoSampleProvider(sampleProvider) { LeftVolume = 0.7f, RightVolume = 0.7f }
-                : sampleProvider;
+            var keepStereoForDeepgram = provider == SttProvider.Deepgram && isDualRoleMeetingAudio && sampleProvider.WaveFormat.Channels == 2;
+            ISampleProvider channelAdjusted = keepStereoForDeepgram
+                ? sampleProvider
+                : CreateMonoSampleProvider(sampleProvider);
             ISampleProvider resampled = channelAdjusted.WaveFormat.SampleRate != TargetSampleRate
                 ? new WdlResamplingSampleProvider(channelAdjusted, TargetSampleRate)
                 : channelAdjusted;
@@ -700,7 +701,8 @@ public sealed class MeetingAudioRecorder : IDisposable
                         MimeType: isM4a ? "audio/mp4" : "audio/wav",
                         Channels: wf.Channels,
                         Offset: sliceStartOffset,
-                        ChannelRole: AudioChannelRole.Mixed));
+                        ChannelRole: AudioChannelRole.Mixed,
+                        UseMultiChannel: keepStereoForDeepgram));
                 }
                 finally
                 {
@@ -718,6 +720,56 @@ public sealed class MeetingAudioRecorder : IDisposable
         }, cancellationToken);
     }
 
+    private static ISampleProvider CreateMonoSampleProvider(ISampleProvider source)
+    {
+        var ch = source.WaveFormat.Channels;
+        if (ch <= 1) return source;
+        if (ch == 2) return new StereoToMonoSampleProvider(source) { LeftVolume = 0.7f, RightVolume = 0.7f };
+        return new MultiChannelToMonoSampleProvider(source);
+    }
+
+    private sealed class MultiChannelToMonoSampleProvider : ISampleProvider
+    {
+        private readonly ISampleProvider _source;
+        private readonly int _channels;
+        private float[] _sourceBuffer = [];
+
+        public MultiChannelToMonoSampleProvider(ISampleProvider source)
+        {
+            _source = source;
+            _channels = source.WaveFormat.Channels;
+            WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(source.WaveFormat.SampleRate, 1);
+        }
+
+        public WaveFormat WaveFormat { get; }
+
+        public int Read(float[] buffer, int offset, int count)
+        {
+            var needed = count * _channels;
+            if (_sourceBuffer.Length < needed)
+            {
+                _sourceBuffer = new float[needed];
+            }
+
+            var read = _source.Read(_sourceBuffer, 0, needed);
+            var frames = read / _channels;
+            var scale = 1.0f / _channels;
+            for (var f = 0; f < frames; f++)
+            {
+                var baseIdx = f * _channels;
+                var sum = 0f;
+                for (var c = 0; c < _channels; c++)
+                {
+                    sum += _sourceBuffer[baseIdx + c];
+                }
+
+                buffer[offset + f] = Math.Clamp(sum * scale, -1f, 1f);
+            }
+
+            return frames;
+        }
+    }
+
     private static List<AudioChunkSlice>? PrepareSplitStereoSlices(
         string filePath,
         SttProvider provider,
@@ -728,7 +780,7 @@ public sealed class MeetingAudioRecorder : IDisposable
             ?? throw new InvalidOperationException("Unable to decode audio file for channel splitting.");
 
         var sourceChannels = reader.WaveFormat.Channels;
-        if (sourceChannels < 2)
+        if (sourceChannels != 2)
         {
             return null;
         }
@@ -904,6 +956,21 @@ public sealed class MeetingAudioRecorder : IDisposable
             capture.DataAvailable += OnSpeakerDataAvailable;
             capture.RecordingStopped += OnSpeakerRecordingStopped;
 
+            bool shouldStart;
+            lock (_sync)
+            {
+                shouldStart = !_disposed && _sessionGeneration == expectedGeneration && _state != RecordingState.Idle;
+            }
+
+            if (!shouldStart)
+            {
+                DisposeDetachedCapture(new DetachedCapture(capture, device, IsSpeaker: true));
+                return;
+            }
+
+            // 先在锁外启动新采集器（回调已有 ReferenceEquals 守卫不会写入脏数据），再进锁发布，彻底消除 StopAsync 与 StartRecording 的竞态
+            capture.StartRecording();
+
             DetachedCapture oldCapture;
             bool installed;
             lock (_sync)
@@ -932,9 +999,7 @@ public sealed class MeetingAudioRecorder : IDisposable
                 return;
             }
 
-            // 先在锁外释放旧采集器，再启动新采集器
             DisposeDetachedCapture(oldCapture);
-            capture.StartRecording();
         }
         catch (Exception ex)
         {
@@ -1016,6 +1081,20 @@ public sealed class MeetingAudioRecorder : IDisposable
             capture.DataAvailable += OnMicDataAvailable;
             capture.RecordingStopped += OnMicRecordingStopped;
 
+            bool shouldStart;
+            lock (_sync)
+            {
+                shouldStart = !_disposed && _sessionGeneration == expectedGeneration && _state != RecordingState.Idle;
+            }
+
+            if (!shouldStart)
+            {
+                DisposeDetachedCapture(new DetachedCapture(capture, device, IsSpeaker: false));
+                return;
+            }
+
+            capture.StartRecording();
+
             DetachedCapture oldCapture;
             bool installed;
             lock (_sync)
@@ -1044,7 +1123,6 @@ public sealed class MeetingAudioRecorder : IDisposable
             }
 
             DisposeDetachedCapture(oldCapture);
-            capture.StartRecording();
         }
         catch (Exception ex)
         {

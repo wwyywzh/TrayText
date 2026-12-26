@@ -52,4 +52,5 @@ public sealed record AudioChunkSlice(
     string MimeType,
     int Channels,
     TimeSpan Offset,
-    AudioChannelRole ChannelRole = AudioChannelRole.Mixed);
+    AudioChannelRole ChannelRole = AudioChannelRole.Mixed,
+    bool? UseMultiChannel = null);

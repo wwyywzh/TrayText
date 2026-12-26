@@ -255,7 +255,16 @@ public sealed class AudioTranscriptionClient
                     return new ConnectionTestResult(true, msg, models);
                 }
 
-                var parsed = ParseModelListWithRecommendations(root, provider);
+                if (!TryParseModelListWithRecommendations(root, provider, out var parsed))
+                {
+                    return new ConnectionTestResult(
+                        false,
+                        en
+                            ? "Unexpected JSON response from STT /models endpoint (missing 'data' or 'models' array). Please verify the Base URL."
+                            : "语音转写 /models 接口返回的 JSON 格式不兼容（缺少 data 或 models 数组），请核对 Base URL。",
+                        []);
+                }
+
                 var message = parsed.Count > 0
                     ? (en ? $"Connected. Found {parsed.Count} STT model(s)." : $"连接成功，已获取到 {parsed.Count} 个可用转写模型。")
                     : (en ? "Connected, but no models were returned." : "连接成功，但接口未返回模型列表。");
@@ -408,7 +417,7 @@ public sealed class AudioTranscriptionClient
         CancellationToken ct)
     {
         var en = settings.IsEnglishUi;
-        var multiChannel = slice.Channels >= 2;
+        var multiChannel = slice.UseMultiChannel ?? (slice.Channels == 2);
         var query = new List<string>
         {
             $"model={Uri.EscapeDataString(model)}",
@@ -542,13 +551,13 @@ public sealed class AudioTranscriptionClient
             {
                 if (resp.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)
                 {
-                    if (tryDiarize)
+                    if (tryDiarize && IsUnsupportedSttParamError(body, "diarize"))
                     {
                         tryDiarize = false;
                         continue;
                     }
 
-                    if (tryTimestamps)
+                    if (tryTimestamps && IsUnsupportedSttParamError(body, "timestamp_granularities", "timestamp"))
                     {
                         tryTimestamps = false;
                         continue;
@@ -605,7 +614,9 @@ public sealed class AudioTranscriptionClient
                     continue;
                 }
 
-                if (tryDiarize && resp.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)
+                if (tryDiarize &&
+                    resp.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity &&
+                    IsUnsupportedSttParamError(body, "diarize"))
                 {
                     tryDiarize = false;
                     continue;
@@ -649,7 +660,9 @@ public sealed class AudioTranscriptionClient
             var body = await resp.Content.ReadAsStringAsync(ct);
             if (!resp.IsSuccessStatusCode)
             {
-                if (tryVerbose && resp.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)
+                if (tryVerbose &&
+                    resp.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity &&
+                    IsUnsupportedSttParamError(body, "response_format", "verbose_json"))
                 {
                     tryVerbose = false;
                     continue;
@@ -660,6 +673,40 @@ public sealed class AudioTranscriptionClient
 
             return ParseGenericUtterances(body, slice.Offset, en, slice.ChannelRole);
         }
+    }
+
+    private static bool IsUnsupportedSttParamError(string responseBody, params string[] paramNames)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        var mentionsParam = false;
+        foreach (var p in paramNames)
+        {
+            if (responseBody.Contains(p, StringComparison.OrdinalIgnoreCase))
+            {
+                mentionsParam = true;
+                break;
+            }
+        }
+
+        if (!mentionsParam)
+        {
+            return false;
+        }
+
+        return responseBody.Contains("unsupported", StringComparison.OrdinalIgnoreCase) ||
+               responseBody.Contains("not supported", StringComparison.OrdinalIgnoreCase) ||
+               responseBody.Contains("unknown", StringComparison.OrdinalIgnoreCase) ||
+               responseBody.Contains("unrecognized", StringComparison.OrdinalIgnoreCase) ||
+               responseBody.Contains("invalid", StringComparison.OrdinalIgnoreCase) ||
+               responseBody.Contains("extra", StringComparison.OrdinalIgnoreCase) ||
+               responseBody.Contains("not permitted", StringComparison.OrdinalIgnoreCase) ||
+               responseBody.Contains("not allowed", StringComparison.OrdinalIgnoreCase) ||
+               responseBody.Contains("cannot be used", StringComparison.OrdinalIgnoreCase) ||
+               responseBody.Contains("unexpected", StringComparison.OrdinalIgnoreCase);
     }
 
     public static string ParseDeepgramTranscript(string json, TimeSpan offset, bool multiChannel, bool isEnglish)
@@ -972,6 +1019,7 @@ public sealed class AudioTranscriptionClient
     /// <summary>
     /// 跨声道串音去重：当本地麦克风（我）与远端扬声器（对方）在相近时间窗口出现高度重合文本时，
     /// 自动剔除麦克风中录到的扬声器回声串音，保留短句应答（如「好的」「嗯」）与真实发言。
+    /// 仅对带分句时间戳的发言生效，避免无时间戳长段落（如 OpenRouter 整段输出）被整块误删。
     /// </summary>
     public static List<TranscriptUtterance> SuppressCrossChannelBleed(IReadOnlyList<TranscriptUtterance> utterances)
     {
@@ -981,14 +1029,14 @@ public sealed class AudioTranscriptionClient
         }
 
         var remoteEntries = new List<(TranscriptUtterance Utterance, List<BleedToken> Tokens)>();
-        var hasMic = false;
+        var hasTimestampedMic = false;
         foreach (var u in utterances)
         {
-            if (u.ChannelRole == AudioChannelRole.LocalMic)
+            if (u.ChannelRole == AudioChannelRole.LocalMic && u.HasTimestamp)
             {
-                hasMic = true;
+                hasTimestampedMic = true;
             }
-            else if (u.ChannelRole == AudioChannelRole.RemoteSpeaker)
+            else if (u.ChannelRole == AudioChannelRole.RemoteSpeaker && u.HasTimestamp)
             {
                 var tokens = TokenizeForBleed(u.Text);
                 if (tokens.Count > 0)
@@ -998,10 +1046,13 @@ public sealed class AudioTranscriptionClient
             }
         }
 
-        if (!hasMic || remoteEntries.Count == 0)
+        if (!hasTimestampedMic || remoteEntries.Count == 0)
         {
             return utterances.ToList();
         }
+
+        // 内部按时间轴排序，避免外部调用未预排序时影响有序重合度计算
+        remoteEntries.Sort((a, b) => a.Utterance.Start.CompareTo(b.Utterance.Start));
 
         var result = new List<TranscriptUtterance>(utterances.Count);
         var overlapWindow = TimeSpan.FromSeconds(1.0);
@@ -1009,7 +1060,7 @@ public sealed class AudioTranscriptionClient
 
         foreach (var u in utterances)
         {
-            if (u.ChannelRole != AudioChannelRole.LocalMic)
+            if (u.ChannelRole != AudioChannelRole.LocalMic || !u.HasTimestamp)
             {
                 result.Add(u);
                 continue;
@@ -1027,22 +1078,9 @@ public sealed class AudioTranscriptionClient
             var overlappingRemoteTokens = new List<BleedToken>();
             foreach (var (r, rTokens) in remoteEntries)
             {
-                bool overlaps;
-                if (u.HasTimestamp && r.HasTimestamp)
-                {
-                    overlaps = u.Start <= r.End + overlapWindow &&
+                var overlaps = u.Start <= r.End + overlapWindow &&
                                r.Start <= u.End + overlapWindow &&
                                u.Start >= r.Start - preSpeechTolerance;
-                }
-                else if (!u.HasTimestamp && !r.HasTimestamp)
-                {
-                    overlaps = Math.Abs((u.Start - r.Start).TotalSeconds) <= 1.0;
-                }
-                else
-                {
-                    overlaps = false;
-                }
-
                 if (overlaps)
                 {
                     overlappingRemoteTokens.AddRange(rTokens);
@@ -1319,8 +1357,15 @@ public sealed class AudioTranscriptionClient
         return null;
     }
 
-    private static List<string> ParseModelListWithRecommendations(JsonNode? root, SttProvider provider)
+    private static bool TryParseModelListWithRecommendations(JsonNode? root, SttProvider provider, out List<string> models)
     {
+        models = [];
+        var arr = root?["data"] as JsonArray ?? root?["models"] as JsonArray ?? root as JsonArray;
+        if (arr is null)
+        {
+            return false;
+        }
+
         var merged = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -1329,41 +1374,38 @@ public sealed class AudioTranscriptionClient
             if (seen.Add(rec)) merged.Add(rec);
         }
 
-        var arr = root?["data"] as JsonArray ?? root?["models"] as JsonArray ?? root as JsonArray;
-        if (arr is not null)
+        var audioFirst = new List<string>();
+        var others = new List<string>();
+        foreach (var item in arr)
         {
-            var audioFirst = new List<string>();
-            var others = new List<string>();
-            foreach (var item in arr)
+            var id = item?["id"]?.GetValue<string>() ?? item?["name"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(id)) continue;
+            var trimmed = id.Trim();
+            if (IsLikelyAudioSttModel(trimmed))
             {
-                var id = item?["id"]?.GetValue<string>() ?? item?["name"]?.GetValue<string>();
-                if (string.IsNullOrWhiteSpace(id)) continue;
-                var trimmed = id.Trim();
-                if (IsLikelyAudioSttModel(trimmed))
-                {
-                    audioFirst.Add(trimmed);
-                }
-                else
-                {
-                    others.Add(trimmed);
-                }
+                audioFirst.Add(trimmed);
             }
-
-            audioFirst.Sort(StringComparer.OrdinalIgnoreCase);
-            others.Sort(StringComparer.OrdinalIgnoreCase);
-            foreach (var m in audioFirst)
+            else
             {
-                if (seen.Add(m)) merged.Add(m);
-            }
-
-            // OpenRouter /models 包含大量纯文本模型，但 /audio/transcriptions/models 已是纯 STT 模型
-            foreach (var m in others)
-            {
-                if (seen.Add(m)) merged.Add(m);
+                others.Add(trimmed);
             }
         }
 
-        return merged;
+        audioFirst.Sort(StringComparer.OrdinalIgnoreCase);
+        others.Sort(StringComparer.OrdinalIgnoreCase);
+        foreach (var m in audioFirst)
+        {
+            if (seen.Add(m)) merged.Add(m);
+        }
+
+        // OpenRouter /models 包含大量纯文本模型，但 /audio/transcriptions/models 已是纯 STT 模型
+        foreach (var m in others)
+        {
+            if (seen.Add(m)) merged.Add(m);
+        }
+
+        models = merged;
+        return true;
     }
 
     private static bool IsLikelyAudioSttModel(string id)
