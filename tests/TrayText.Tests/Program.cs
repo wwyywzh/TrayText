@@ -927,6 +927,96 @@ internal static class Program
                     visionTask.Wait(TimeSpan.FromSeconds(3));
                 }
 
+                // Per-Provider OCR & STT SettingsWindow UI switching (PasswordBox + VisibleTextBox + disk persistence)
+                {
+                    var ppDir = Path.Combine(tempDir, "per-provider-ui");
+                    var ppSvc = new SettingsService(ppDir);
+                    var seed = new AppSettings
+                    {
+                        BaseUrl = "https://api.openai.com/v1",
+                        ApiKey = "main-key",
+                        Model = "gpt-4o-mini",
+                        OcrProvider = OcrProvider.Mistral,
+                        OcrBaseUrl = AppSettings.MistralBaseUrl,
+                        OcrApiKey = "ocr-mistral-ui-111",
+                        OcrModel = "mistral-ocr-latest",
+                        SttProvider = SttProvider.Deepgram,
+                        SttBaseUrl = AppSettings.DeepgramBaseUrl,
+                        SttApiKey = "stt-deepgram-ui-111",
+                        SttModel = "nova-3"
+                    };
+                    ppSvc.SaveSettings(seed);
+                    var ppLoaded = ppSvc.LoadSettings();
+
+                    var ppWin = new SettingsWindow(ppLoaded, actions, ai, updSvc, histSvc, "1.0.10");
+                    var ocrCombo = (ComboBox)ppWin.FindName("OcrProviderComboBox");
+                    var ocrPwd = (PasswordBox)ppWin.FindName("OcrApiKeyPasswordBox");
+                    var ocrVis = (TextBox)ppWin.FindName("OcrApiKeyVisibleTextBox");
+                    var ocrUrl = (TextBox)ppWin.FindName("OcrBaseUrlTextBox");
+                    var sttCombo = (ComboBox)ppWin.FindName("SttProviderComboBox");
+                    var sttPwd = (PasswordBox)ppWin.FindName("SttApiKeyPasswordBox");
+                    var sttVis = (TextBox)ppWin.FindName("SttApiKeyVisibleTextBox");
+                    var sttUrl = (TextBox)ppWin.FindName("SttBaseUrlTextBox");
+
+                    AssertEqual(1, ocrCombo.SelectedIndex);
+                    AssertEqual("ocr-mistral-ui-111", ocrPwd.Password);
+                    AssertEqual("ocr-mistral-ui-111", ocrVis.Text);
+
+                    // Switch OCR -> OpenRouter (index 2): unconfigured -> empty API key
+                    ocrCombo.SelectedIndex = 2;
+                    AssertEqual(string.Empty, ocrPwd.Password, "Unconfigured OpenRouter OCR must show empty PasswordBox");
+                    AssertEqual(string.Empty, ocrVis.Text, "Unconfigured OpenRouter OCR must show empty visible TextBox");
+                    AssertEqual(AppSettings.OpenRouterBaseUrl, ocrUrl.Text);
+                    ocrPwd.Password = "ocr-openrouter-ui-222";
+
+                    // Switch OCR -> SameAsCurrent (0) -> Mistral (1) -> OpenRouter (2) -> Custom (3)
+                    ocrCombo.SelectedIndex = 0;
+                    ocrCombo.SelectedIndex = 1;
+                    AssertEqual("ocr-mistral-ui-111", ocrPwd.Password, "Mistral OCR key must restore after switching via SameAsCurrent");
+                    ocrCombo.SelectedIndex = 2;
+                    AssertEqual("ocr-openrouter-ui-222", ocrPwd.Password, "OpenRouter OCR key must restore on switch");
+                    ocrCombo.SelectedIndex = 3;
+                    AssertEqual(string.Empty, ocrPwd.Password, "Unconfigured Custom OCR must show empty key");
+                    ocrUrl.Text = "https://ocr.internal.example/v1";
+                    ocrPwd.Password = "ocr-custom-ui-333";
+
+                    // STT switching: Deepgram (0) -> Mistral (1) -> Xai (2) -> OpenRouter (3) -> back
+                    AssertEqual(0, sttCombo.SelectedIndex);
+                    AssertEqual("stt-deepgram-ui-111", sttPwd.Password);
+                    sttCombo.SelectedIndex = 1;
+                    AssertEqual(string.Empty, sttPwd.Password, "Unconfigured Mistral STT must show empty key");
+                    AssertEqual(AppSettings.MistralBaseUrl, sttUrl.Text);
+                    sttPwd.Password = "stt-mistral-ui-222";
+                    sttCombo.SelectedIndex = 2;
+                    AssertEqual(string.Empty, sttPwd.Password, "Unconfigured xAI STT must show empty key");
+                    sttPwd.Password = "stt-xai-ui-333";
+                    sttCombo.SelectedIndex = 3;
+                    AssertEqual(string.Empty, sttPwd.Password, "Unconfigured OpenRouter STT must show empty key");
+                    sttPwd.Password = "stt-openrouter-ui-444";
+                    sttCombo.SelectedIndex = 0;
+                    AssertEqual("stt-deepgram-ui-111", sttPwd.Password, "Deepgram STT key must restore on switch");
+                    sttCombo.SelectedIndex = 1;
+                    AssertEqual("stt-mistral-ui-222", sttPwd.Password, "Mistral STT key must restore on switch");
+                    sttCombo.SelectedIndex = 2;
+                    AssertEqual("stt-xai-ui-333", sttPwd.Password, "xAI STT key must restore on switch");
+
+                    var buildMethod = typeof(SettingsWindow).GetMethod("BuildSettingsFromControls", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                    var built = (AppSettings)buildMethod.Invoke(ppWin, null)!;
+                    ppSvc.SaveSettings(built);
+
+                    var verified = ppSvc.LoadSettings();
+                    AssertEqual("ocr-mistral-ui-111", verified.GetOcrProviderConfig(OcrProvider.Mistral).ApiKey);
+                    AssertEqual("ocr-openrouter-ui-222", verified.GetOcrProviderConfig(OcrProvider.OpenRouter).ApiKey);
+                    AssertEqual("ocr-custom-ui-333", verified.GetOcrProviderConfig(OcrProvider.Custom).ApiKey);
+                    AssertEqual("stt-deepgram-ui-111", verified.GetSttProviderConfig(SttProvider.Deepgram).ApiKey);
+                    AssertEqual("stt-mistral-ui-222", verified.GetSttProviderConfig(SttProvider.Mistral).ApiKey);
+                    AssertEqual("stt-xai-ui-333", verified.GetSttProviderConfig(SttProvider.Xai).ApiKey);
+                    AssertEqual("stt-openrouter-ui-444", verified.GetSttProviderConfig(SttProvider.OpenRouter).ApiKey);
+                    AssertEqual(string.Empty, verified.GetSttProviderConfig(SttProvider.Custom).ApiKey);
+
+                    ppWin.Close();
+                }
+
                 mainWin.PrepareForExit();
                 mainWin.Close();
                 histSvc.Dispose();
@@ -2450,6 +2540,106 @@ internal static class Program
             {
                 if (Directory.Exists(expDir)) Directory.Delete(expDir, true);
             }
+        });
+
+        // 23. Per-Provider OCR & STT Independent Config Persistence, DPAPI Encryption & Legacy Migration
+        await RunTest("Per-Provider OCR & STT Config Persistence, DPAPI & Legacy Migration", () =>
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), "TrayTextPerProvider_" + Guid.NewGuid().ToString("N")[..8]);
+            try
+            {
+                var settingsSvc = new SettingsService(tempDir);
+
+                // A. Legacy flat settings.json without OcrProviderConfigs / SttProviderConfigs migrates cleanly
+                var legacySettings = new AppSettings
+                {
+                    BaseUrl = "https://api.openai.com/v1",
+                    ApiKey = "main-ai-secret-000",
+                    Model = "gpt-4o-mini",
+                    OcrProvider = OcrProvider.Mistral,
+                    OcrBaseUrl = AppSettings.MistralBaseUrl,
+                    OcrApiKey = "ocr-legacy-mistral-key",
+                    OcrModel = "mistral-ocr-latest",
+                    OcrCachedModels = ["mistral-ocr-latest", "pixtral-large-latest"],
+                    SttProvider = SttProvider.Deepgram,
+                    SttBaseUrl = AppSettings.DeepgramBaseUrl,
+                    SttApiKey = "stt-legacy-deepgram-key",
+                    SttModel = "nova-3",
+                    SttCachedModels = ["nova-3", "nova-2"]
+                };
+                settingsSvc.SaveSettings(legacySettings);
+                var migrated = settingsSvc.LoadSettings();
+                AssertEqual("ocr-legacy-mistral-key", migrated.GetOcrProviderConfig(OcrProvider.Mistral).ApiKey,
+                    "Legacy Mistral OCR key must migrate into OcrProviderConfigs");
+                AssertEqual(string.Empty, migrated.GetOcrProviderConfig(OcrProvider.OpenRouter).ApiKey,
+                    "Unconfigured OpenRouter OCR must return empty API key");
+                AssertEqual("stt-legacy-deepgram-key", migrated.GetSttProviderConfig(SttProvider.Deepgram).ApiKey,
+                    "Legacy Deepgram STT key must migrate into SttProviderConfigs");
+                AssertEqual(string.Empty, migrated.GetSttProviderConfig(SttProvider.Mistral).ApiKey,
+                    "Unconfigured Mistral STT must return empty API key");
+
+                // B. Programmatic multi-provider switching + SaveSettings DPAPI encryption
+                migrated.SwitchOcrProvider(OcrProvider.OpenRouter);
+                AssertEqual(string.Empty, migrated.OcrApiKey, "Switching to unconfigured OpenRouter OCR clears top-level key");
+                migrated.OcrApiKey = "ocr-openrouter-secret-222";
+                migrated.OcrModel = "google/gemini-2.5-flash";
+                migrated.OcrCachedModels = ["google/gemini-2.5-flash", "openai/gpt-4o-mini"];
+
+                migrated.SwitchSttProvider(SttProvider.Mistral);
+                AssertEqual(string.Empty, migrated.SttApiKey, "Switching to unconfigured Mistral STT clears top-level key");
+                migrated.SttApiKey = "stt-mistral-secret-333";
+                migrated.SttModel = "voxtral-mini-transcribe-3";
+                migrated.SwitchSttProvider(SttProvider.Xai);
+                AssertEqual(string.Empty, migrated.SttApiKey, "Switching to unconfigured xAI STT clears top-level key");
+                migrated.SttApiKey = "stt-xai-secret-444";
+                migrated.SttModel = "grok-voice-transcribe-2.0";
+
+                settingsSvc.SaveSettings(migrated);
+
+                var diskJson = File.ReadAllText(settingsSvc.SettingsFilePath);
+                AssertTrue(!diskJson.Contains("ocr-legacy-mistral-key", StringComparison.Ordinal), "Mistral OCR key must not be plaintext on disk");
+                AssertTrue(!diskJson.Contains("ocr-openrouter-secret-222", StringComparison.Ordinal), "OpenRouter OCR key must not be plaintext on disk");
+                AssertTrue(!diskJson.Contains("stt-legacy-deepgram-key", StringComparison.Ordinal), "Deepgram STT key must not be plaintext on disk");
+                AssertTrue(!diskJson.Contains("stt-mistral-secret-333", StringComparison.Ordinal), "Mistral STT key must not be plaintext on disk");
+                AssertTrue(!diskJson.Contains("stt-xai-secret-444", StringComparison.Ordinal), "xAI STT key must not be plaintext on disk");
+
+                var reloaded = settingsSvc.LoadSettings();
+                AssertEqual("ocr-legacy-mistral-key", reloaded.GetOcrProviderConfig(OcrProvider.Mistral).ApiKey);
+                AssertEqual("ocr-openrouter-secret-222", reloaded.GetOcrProviderConfig(OcrProvider.OpenRouter).ApiKey);
+                AssertEqual(string.Empty, reloaded.GetOcrProviderConfig(OcrProvider.Custom).ApiKey);
+                AssertEqual("stt-legacy-deepgram-key", reloaded.GetSttProviderConfig(SttProvider.Deepgram).ApiKey);
+                AssertEqual("stt-mistral-secret-333", reloaded.GetSttProviderConfig(SttProvider.Mistral).ApiKey);
+                AssertEqual("stt-xai-secret-444", reloaded.GetSttProviderConfig(SttProvider.Xai).ApiKey);
+                AssertEqual(string.Empty, reloaded.GetSttProviderConfig(SttProvider.OpenRouter).ApiKey);
+
+                // Clone must deep-copy provider dictionaries
+                var cloned = reloaded.Clone();
+                cloned.OcrProviderConfigs["Mistral"].ApiKey = "mutated";
+                AssertEqual("ocr-legacy-mistral-key", reloaded.OcrProviderConfigs["Mistral"].ApiKey,
+                    "Clone must deep-copy OcrProviderConfigs");
+
+                // C. Clearing one provider's key removes/empties only that provider without touching others
+                reloaded.SwitchSttProvider(SttProvider.Mistral);
+                AssertEqual("stt-mistral-secret-333", reloaded.SttApiKey);
+                reloaded.SttApiKey = string.Empty;
+                reloaded.SttModel = AppSettings.GetDefaultSttModel(SttProvider.Mistral);
+                reloaded.SttBaseUrl = AppSettings.GetDefaultSttBaseUrl(SttProvider.Mistral);
+                reloaded.SttCachedModels = [];
+                reloaded.SwitchSttProvider(SttProvider.Deepgram);
+                AssertEqual("stt-legacy-deepgram-key", reloaded.SttApiKey, "Clearing Mistral must not affect Deepgram");
+                settingsSvc.SaveSettings(reloaded);
+
+                var afterClear = settingsSvc.LoadSettings();
+                AssertEqual(string.Empty, afterClear.GetSttProviderConfig(SttProvider.Mistral).ApiKey,
+                    "Cleared Mistral STT key must stay empty after reload");
+                AssertEqual("stt-legacy-deepgram-key", afterClear.GetSttProviderConfig(SttProvider.Deepgram).ApiKey);
+                AssertEqual("stt-xai-secret-444", afterClear.GetSttProviderConfig(SttProvider.Xai).ApiKey);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+            return Task.CompletedTask;
         });
 
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

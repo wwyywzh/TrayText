@@ -58,7 +58,20 @@ public sealed class SettingsService
                     p.CachedModels = AppSettings.NormalizeCachedModels(p.CachedModels);
                 }
             }
+            settings.OcrProviderConfigs = AppSettings.NormalizeProviderConfigMap(settings.OcrProviderConfigs);
+            foreach (var cfg in settings.OcrProviderConfigs.Values)
+            {
+                cfg.ApiKey = CredentialProtector.Unprotect(cfg.EncryptedApiKey);
+                cfg.CachedModels = AppSettings.NormalizeCachedModels(cfg.CachedModels);
+            }
+            settings.SttProviderConfigs = AppSettings.NormalizeProviderConfigMap(settings.SttProviderConfigs);
+            foreach (var cfg in settings.SttProviderConfigs.Values)
+            {
+                cfg.ApiKey = CredentialProtector.Unprotect(cfg.EncryptedApiKey);
+                cfg.CachedModels = AppSettings.NormalizeCachedModels(cfg.CachedModels);
+            }
             settings.EnsureProfilesInitialized();
+            settings.EnsureProviderConfigsInitialized();
             return settings;
         }
         catch (Exception ex)
@@ -69,6 +82,7 @@ public sealed class SettingsService
                 : $"{ex.Message} (backup: {Path.GetFileName(backupPath)})";
             var fallback = new AppSettings();
             fallback.EnsureProfilesInitialized();
+            fallback.EnsureProviderConfigsInitialized();
             return fallback;
         }
     }
@@ -128,6 +142,9 @@ public sealed class SettingsService
         toSave.SttCachedModels = AppSettings.NormalizeCachedModels(toSave.SttCachedModels);
         toSave.EnsureProfilesInitialized();
         toSave.SyncTopLevelToActiveProfile();
+        toSave.EnsureProviderConfigsInitialized();
+        toSave.SyncActiveOcrToProviderMap();
+        toSave.SyncActiveSttToProviderMap();
         toSave.EncryptedApiKey = CredentialProtector.Protect(toSave.ApiKey);
         toSave.EncryptedOcrApiKey = CredentialProtector.Protect(toSave.OcrApiKey);
         toSave.EncryptedSttApiKey = CredentialProtector.Protect(toSave.SttApiKey);
@@ -136,6 +153,16 @@ public sealed class SettingsService
         {
             p.CachedModels = AppSettings.NormalizeCachedModels(p.CachedModels);
             p.EncryptedApiKey = CredentialProtector.Protect(p.ApiKey);
+        }
+        foreach (var cfg in toSave.OcrProviderConfigs.Values)
+        {
+            cfg.CachedModels = AppSettings.NormalizeCachedModels(cfg.CachedModels);
+            cfg.EncryptedApiKey = CredentialProtector.Protect(cfg.ApiKey);
+        }
+        foreach (var cfg in toSave.SttProviderConfigs.Values)
+        {
+            cfg.CachedModels = AppSettings.NormalizeCachedModels(cfg.CachedModels);
+            cfg.EncryptedApiKey = CredentialProtector.Protect(cfg.ApiKey);
         }
 
         var json = JsonSerializer.Serialize(toSave, JsonOptions);

@@ -65,6 +65,32 @@ public enum SttProvider
     Custom
 }
 
+public sealed class ProviderEndpointConfig
+{
+    public string BaseUrl { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public string ApiKey { get; set; } = string.Empty;
+
+    public string EncryptedApiKey { get; set; } = string.Empty;
+
+    public string Model { get; set; } = string.Empty;
+
+    public List<string> CachedModels { get; set; } = [];
+
+    public ProviderEndpointConfig Clone()
+    {
+        return new ProviderEndpointConfig
+        {
+            BaseUrl = BaseUrl,
+            ApiKey = ApiKey,
+            EncryptedApiKey = EncryptedApiKey,
+            Model = Model,
+            CachedModels = AppSettings.NormalizeCachedModels(CachedModels)
+        };
+    }
+}
+
 public sealed class AppSettings
 {
     public const string DefaultOpenAiBaseUrl = "https://api.openai.com/v1";
@@ -125,6 +151,11 @@ public sealed class AppSettings
     public List<string> OcrCachedModels { get; set; } = [];
 
     /// <summary>
+    /// 按 OCR 服务商（Mistral / OpenRouter / Custom）独立保存的配置与加密 API Key。
+    /// </summary>
+    public Dictionary<string, ProviderEndpointConfig> OcrProviderConfigs { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// 独立的会议语音转写（STT）服务商：内置 Deepgram / Mistral / xAI / OpenRouter / 自定义 OpenAI 兼容接口。
     /// </summary>
     public SttProvider SttProvider { get; set; } = SttProvider.Deepgram;
@@ -139,6 +170,11 @@ public sealed class AppSettings
     public string SttModel { get; set; } = DefaultDeepgramSttModel;
 
     public List<string> SttCachedModels { get; set; } = [];
+
+    /// <summary>
+    /// 按 STT 服务商（Deepgram / Mistral / Xai / OpenRouter / Custom）独立保存的配置与加密 API Key。
+    /// </summary>
+    public Dictionary<string, ProviderEndpointConfig> SttProviderConfigs { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     public bool SttDiarize { get; set; } = true;
 
@@ -483,6 +519,273 @@ public sealed class AppSettings
         return SttProvider != SttProvider.Custom && string.IsNullOrWhiteSpace(SttApiKey);
     }
 
+    public static Dictionary<string, ProviderEndpointConfig> NormalizeProviderConfigMap(
+        Dictionary<string, ProviderEndpointConfig>? map)
+    {
+        var normalized = new Dictionary<string, ProviderEndpointConfig>(StringComparer.OrdinalIgnoreCase);
+        if (map is null)
+        {
+            return normalized;
+        }
+
+        foreach (var (rawKey, cfg) in map)
+        {
+            var key = (rawKey ?? string.Empty).Trim();
+            if (key.Length == 0 || cfg is null)
+            {
+                continue;
+            }
+
+            var clone = cfg.Clone();
+            normalized[key] = clone;
+        }
+
+        return normalized;
+    }
+
+    public void EnsureProviderConfigsInitialized()
+    {
+        OcrProviderConfigs = NormalizeProviderConfigMap(OcrProviderConfigs);
+        SttProviderConfigs = NormalizeProviderConfigMap(SttProviderConfigs);
+
+        if (OcrProvider != OcrProvider.SameAsCurrent)
+        {
+            var ocrKey = OcrProvider.ToString();
+            if (!OcrProviderConfigs.ContainsKey(ocrKey) &&
+                HasAnyOcrValues(OcrProvider, OcrBaseUrl, OcrApiKey, EncryptedOcrApiKey, OcrModel, OcrCachedModels))
+            {
+                OcrProviderConfigs[ocrKey] = new ProviderEndpointConfig
+                {
+                    BaseUrl = OcrBaseUrl,
+                    ApiKey = OcrApiKey,
+                    EncryptedApiKey = EncryptedOcrApiKey,
+                    Model = OcrModel,
+                    CachedModels = NormalizeCachedModels(OcrCachedModels)
+                };
+            }
+        }
+
+        var sttKey = SttProvider.ToString();
+        if (!SttProviderConfigs.ContainsKey(sttKey) &&
+            HasAnySttValues(SttProvider, SttBaseUrl, SttApiKey, EncryptedSttApiKey, SttModel, SttCachedModels))
+        {
+            SttProviderConfigs[sttKey] = new ProviderEndpointConfig
+            {
+                BaseUrl = SttBaseUrl,
+                ApiKey = SttApiKey,
+                EncryptedApiKey = EncryptedSttApiKey,
+                Model = SttModel,
+                CachedModels = NormalizeCachedModels(SttCachedModels)
+            };
+        }
+    }
+
+    private static bool HasAnyOcrValues(
+        OcrProvider provider,
+        string baseUrl,
+        string apiKey,
+        string encryptedApiKey,
+        string model,
+        IEnumerable<string>? cachedModels)
+    {
+        if (!string.IsNullOrWhiteSpace(apiKey) || !string.IsNullOrWhiteSpace(encryptedApiKey))
+        {
+            return true;
+        }
+
+        if (cachedModels is not null && cachedModels.Any(m => !string.IsNullOrWhiteSpace(m)))
+        {
+            return true;
+        }
+
+        var trimmedUrl = (baseUrl ?? string.Empty).Trim();
+        var defaultUrl = GetDefaultOcrBaseUrl(provider);
+        if (trimmedUrl.Length > 0 && !string.Equals(trimmedUrl, defaultUrl, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var trimmedModel = (model ?? string.Empty).Trim();
+        var defaultModel = GetDefaultOcrModel(provider);
+        return trimmedModel.Length > 0 && !string.Equals(trimmedModel, defaultModel, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool HasAnySttValues(
+        SttProvider provider,
+        string baseUrl,
+        string apiKey,
+        string encryptedApiKey,
+        string model,
+        IEnumerable<string>? cachedModels)
+    {
+        if (!string.IsNullOrWhiteSpace(apiKey) || !string.IsNullOrWhiteSpace(encryptedApiKey))
+        {
+            return true;
+        }
+
+        if (cachedModels is not null && cachedModels.Any(m => !string.IsNullOrWhiteSpace(m)))
+        {
+            return true;
+        }
+
+        var trimmedUrl = (baseUrl ?? string.Empty).Trim();
+        var defaultUrl = GetDefaultSttBaseUrl(provider);
+        if (trimmedUrl.Length > 0 && !string.Equals(trimmedUrl, defaultUrl, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var trimmedModel = (model ?? string.Empty).Trim();
+        var defaultModel = GetDefaultSttModel(provider);
+        return trimmedModel.Length > 0 && !string.Equals(trimmedModel, defaultModel, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public ProviderEndpointConfig GetOcrProviderConfig(OcrProvider provider)
+    {
+        if (provider == OcrProvider.SameAsCurrent)
+        {
+            return new ProviderEndpointConfig();
+        }
+
+        OcrProviderConfigs ??= new(StringComparer.OrdinalIgnoreCase);
+        if (OcrProviderConfigs.TryGetValue(provider.ToString(), out var saved) && saved is not null)
+        {
+            var copy = saved.Clone();
+            if (string.IsNullOrWhiteSpace(copy.BaseUrl))
+            {
+                copy.BaseUrl = GetDefaultOcrBaseUrl(provider);
+            }
+
+            if (string.IsNullOrWhiteSpace(copy.Model))
+            {
+                copy.Model = GetDefaultOcrModel(provider);
+            }
+
+            return copy;
+        }
+
+        return new ProviderEndpointConfig
+        {
+            BaseUrl = GetDefaultOcrBaseUrl(provider),
+            ApiKey = string.Empty,
+            EncryptedApiKey = string.Empty,
+            Model = GetDefaultOcrModel(provider),
+            CachedModels = []
+        };
+    }
+
+    public void SyncActiveOcrToProviderMap()
+    {
+        OcrProviderConfigs = NormalizeProviderConfigMap(OcrProviderConfigs);
+        if (OcrProvider == OcrProvider.SameAsCurrent)
+        {
+            return;
+        }
+
+        var key = OcrProvider.ToString();
+        if (HasAnyOcrValues(OcrProvider, OcrBaseUrl, OcrApiKey, EncryptedOcrApiKey, OcrModel, OcrCachedModels))
+        {
+            OcrProviderConfigs[key] = new ProviderEndpointConfig
+            {
+                BaseUrl = OcrBaseUrl,
+                ApiKey = OcrApiKey,
+                EncryptedApiKey = EncryptedOcrApiKey,
+                Model = OcrModel,
+                CachedModels = NormalizeCachedModels(OcrCachedModels)
+            };
+        }
+        else
+        {
+            OcrProviderConfigs.Remove(key);
+        }
+    }
+
+    public void SwitchOcrProvider(OcrProvider target)
+    {
+        EnsureProviderConfigsInitialized();
+        SyncActiveOcrToProviderMap();
+        OcrProvider = target;
+        if (target == OcrProvider.SameAsCurrent)
+        {
+            OcrBaseUrl = string.Empty;
+            OcrApiKey = string.Empty;
+            EncryptedOcrApiKey = string.Empty;
+            OcrModel = string.Empty;
+            OcrCachedModels = [];
+            return;
+        }
+
+        var cfg = GetOcrProviderConfig(target);
+        OcrBaseUrl = cfg.BaseUrl;
+        OcrApiKey = cfg.ApiKey;
+        EncryptedOcrApiKey = cfg.EncryptedApiKey;
+        OcrModel = cfg.Model;
+        OcrCachedModels = NormalizeCachedModels(cfg.CachedModels);
+    }
+
+    public ProviderEndpointConfig GetSttProviderConfig(SttProvider provider)
+    {
+        SttProviderConfigs ??= new(StringComparer.OrdinalIgnoreCase);
+        if (SttProviderConfigs.TryGetValue(provider.ToString(), out var saved) && saved is not null)
+        {
+            var copy = saved.Clone();
+            if (string.IsNullOrWhiteSpace(copy.BaseUrl))
+            {
+                copy.BaseUrl = GetDefaultSttBaseUrl(provider);
+            }
+
+            if (string.IsNullOrWhiteSpace(copy.Model))
+            {
+                copy.Model = GetDefaultSttModel(provider);
+            }
+
+            return copy;
+        }
+
+        return new ProviderEndpointConfig
+        {
+            BaseUrl = GetDefaultSttBaseUrl(provider),
+            ApiKey = string.Empty,
+            EncryptedApiKey = string.Empty,
+            Model = GetDefaultSttModel(provider),
+            CachedModels = []
+        };
+    }
+
+    public void SyncActiveSttToProviderMap()
+    {
+        SttProviderConfigs = NormalizeProviderConfigMap(SttProviderConfigs);
+        var key = SttProvider.ToString();
+        if (HasAnySttValues(SttProvider, SttBaseUrl, SttApiKey, EncryptedSttApiKey, SttModel, SttCachedModels))
+        {
+            SttProviderConfigs[key] = new ProviderEndpointConfig
+            {
+                BaseUrl = SttBaseUrl,
+                ApiKey = SttApiKey,
+                EncryptedApiKey = EncryptedSttApiKey,
+                Model = SttModel,
+                CachedModels = NormalizeCachedModels(SttCachedModels)
+            };
+        }
+        else
+        {
+            SttProviderConfigs.Remove(key);
+        }
+    }
+
+    public void SwitchSttProvider(SttProvider target)
+    {
+        EnsureProviderConfigsInitialized();
+        SyncActiveSttToProviderMap();
+        SttProvider = target;
+        var cfg = GetSttProviderConfig(target);
+        SttBaseUrl = cfg.BaseUrl;
+        SttApiKey = cfg.ApiKey;
+        EncryptedSttApiKey = cfg.EncryptedApiKey;
+        SttModel = cfg.Model;
+        SttCachedModels = NormalizeCachedModels(cfg.CachedModels);
+    }
+
     public AppSettings Clone()
     {
         return new AppSettings
@@ -501,12 +804,14 @@ public sealed class AppSettings
             EncryptedOcrApiKey = EncryptedOcrApiKey,
             OcrModel = OcrModel,
             OcrCachedModels = NormalizeCachedModels(OcrCachedModels),
+            OcrProviderConfigs = NormalizeProviderConfigMap(OcrProviderConfigs),
             SttProvider = SttProvider,
             SttBaseUrl = SttBaseUrl,
             SttApiKey = SttApiKey,
             EncryptedSttApiKey = EncryptedSttApiKey,
             SttModel = SttModel,
             SttCachedModels = NormalizeCachedModels(SttCachedModels),
+            SttProviderConfigs = NormalizeProviderConfigMap(SttProviderConfigs),
             SttDiarize = SttDiarize,
             TimeoutSeconds = TimeoutSeconds,
             ProxyMode = ProxyMode,

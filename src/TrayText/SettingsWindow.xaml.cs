@@ -38,7 +38,11 @@ public partial class SettingsWindow : Window
     private List<ApiProfile> _editableProfiles = [];
     private string _activeProfileId = string.Empty;
     private List<string> _cachedModels = [];
+    private Dictionary<OcrProvider, ProviderEndpointConfig> _editableOcrConfigs = new();
+    private OcrProvider _currentOcrProvider = OcrProvider.SameAsCurrent;
     private List<string> _ocrCachedModels = [];
+    private Dictionary<SttProvider, ProviderEndpointConfig> _editableSttConfigs = new();
+    private SttProvider _currentSttProvider = SttProvider.Deepgram;
     private List<string> _sttCachedModels = [];
 
     public AppSettings UpdatedSettings { get; private set; }
@@ -247,6 +251,7 @@ public partial class SettingsWindow : Window
     private void LoadSettingsIntoControls(AppSettings s)
     {
         s.EnsureProfilesInitialized();
+        s.EnsureProviderConfigsInitialized();
         _editableProfiles = s.Profiles.Select(p => p.Clone()).ToList();
         _activeProfileId = s.ActiveProfileId;
         var active = _editableProfiles.FirstOrDefault(p => string.Equals(p.Id, _activeProfileId, StringComparison.OrdinalIgnoreCase))
@@ -257,32 +262,39 @@ public partial class SettingsWindow : Window
         LoadProfileIntoFields(active);
         TimeoutTextBox.Text = s.TimeoutSeconds.ToString();
 
-        _ocrCachedModels = AppSettings.NormalizeCachedModels(s.OcrCachedModels);
+        _editableOcrConfigs = new Dictionary<OcrProvider, ProviderEndpointConfig>();
+        foreach (var provider in Enum.GetValues<OcrProvider>())
+        {
+            if (provider == OcrProvider.SameAsCurrent) continue;
+            if (s.OcrProviderConfigs.TryGetValue(provider.ToString(), out var savedOcr) && savedOcr is not null)
+            {
+                _editableOcrConfigs[provider] = savedOcr.Clone();
+            }
+        }
+        if (s.OcrProvider != OcrProvider.SameAsCurrent && !_editableOcrConfigs.ContainsKey(s.OcrProvider))
+        {
+            _editableOcrConfigs[s.OcrProvider] = s.GetOcrProviderConfig(s.OcrProvider);
+        }
+        _currentOcrProvider = s.OcrProvider;
         PopulateOcrProviderComboBox(s.OcrProvider);
-        OcrBaseUrlTextBox.Text = string.IsNullOrWhiteSpace(s.OcrBaseUrl)
-            ? AppSettings.GetDefaultOcrBaseUrl(s.OcrProvider)
-            : s.OcrBaseUrl;
-        OcrApiKeyPasswordBox.Password = s.OcrApiKey;
-        OcrApiKeyVisibleTextBox.Text = s.OcrApiKey;
-        RefreshOcrModelComboBoxItems(s.OcrProvider);
-        OcrModelComboBox.Text = string.IsNullOrWhiteSpace(s.OcrModel)
-            ? AppSettings.GetDefaultOcrModel(s.OcrProvider)
-            : s.OcrModel;
-        UpdateOcrProviderUi();
+        LoadOcrProviderIntoFields(s.OcrProvider);
 
-        _sttCachedModels = AppSettings.NormalizeCachedModels(s.SttCachedModels);
+        _editableSttConfigs = new Dictionary<SttProvider, ProviderEndpointConfig>();
+        foreach (var provider in Enum.GetValues<SttProvider>())
+        {
+            if (s.SttProviderConfigs.TryGetValue(provider.ToString(), out var savedStt) && savedStt is not null)
+            {
+                _editableSttConfigs[provider] = savedStt.Clone();
+            }
+        }
+        if (!_editableSttConfigs.ContainsKey(s.SttProvider))
+        {
+            _editableSttConfigs[s.SttProvider] = s.GetSttProviderConfig(s.SttProvider);
+        }
+        _currentSttProvider = s.SttProvider;
         PopulateSttProviderComboBox(s.SttProvider);
-        SttBaseUrlTextBox.Text = string.IsNullOrWhiteSpace(s.SttBaseUrl)
-            ? AppSettings.GetDefaultSttBaseUrl(s.SttProvider)
-            : s.SttBaseUrl;
-        SttApiKeyPasswordBox.Password = s.SttApiKey;
-        SttApiKeyVisibleTextBox.Text = s.SttApiKey;
-        RefreshSttModelComboBoxItems(s.SttProvider);
-        SttModelComboBox.Text = string.IsNullOrWhiteSpace(s.SttModel)
-            ? AppSettings.GetDefaultSttModel(s.SttProvider)
-            : s.SttModel;
+        LoadSttProviderIntoFields(s.SttProvider);
         SttDiarizeCheckBox.IsChecked = s.SttDiarize;
-        UpdateSttProviderUi();
 
         ProxyDirectRadio.IsChecked = s.ProxyMode == ProxyMode.Direct;
         ProxySystemRadio.IsChecked = s.ProxyMode == ProxyMode.System;
@@ -544,22 +556,54 @@ public partial class SettingsWindow : Window
         s.ApplyProfileToTopLevel(active);
         s.ColorTheme = GetSelectedColorTheme();
 
-        s.OcrProvider = GetSelectedOcrProvider();
-        s.OcrBaseUrl = OcrBaseUrlTextBox.Text.Trim();
-        s.OcrApiKey = ShowOcrApiKeyToggle.IsChecked == true
-            ? OcrApiKeyVisibleTextBox.Text.Trim()
-            : OcrApiKeyPasswordBox.Password.Trim();
-        s.OcrModel = OcrModelComboBox.Text.Trim();
-        s.OcrCachedModels = AppSettings.NormalizeCachedModels(_ocrCachedModels);
+        SaveFieldsIntoCurrentOcrProvider();
+        s.OcrProvider = _currentOcrProvider;
+        s.OcrProviderConfigs = new Dictionary<string, ProviderEndpointConfig>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (provider, cfg) in _editableOcrConfigs)
+        {
+            if (provider == OcrProvider.SameAsCurrent) continue;
+            if (HasMeaningfulOcrConfig(provider, cfg))
+            {
+                s.OcrProviderConfigs[provider.ToString()] = cfg.Clone();
+            }
+        }
+        if (_currentOcrProvider == OcrProvider.SameAsCurrent)
+        {
+            s.OcrBaseUrl = string.Empty;
+            s.OcrApiKey = string.Empty;
+            s.EncryptedOcrApiKey = string.Empty;
+            s.OcrModel = string.Empty;
+            s.OcrCachedModels = [];
+        }
+        else
+        {
+            var activeOcr = _editableOcrConfigs.TryGetValue(_currentOcrProvider, out var ocrCfg)
+                ? ocrCfg.Clone()
+                : new ProviderEndpointConfig();
+            s.OcrBaseUrl = activeOcr.BaseUrl;
+            s.OcrApiKey = activeOcr.ApiKey;
+            s.OcrModel = activeOcr.Model;
+            s.OcrCachedModels = AppSettings.NormalizeCachedModels(activeOcr.CachedModels);
+        }
 
-        s.SttProvider = GetSelectedSttProvider();
-        s.SttBaseUrl = SttBaseUrlTextBox.Text.Trim();
-        s.SttApiKey = ShowSttApiKeyToggle.IsChecked == true
-            ? SttApiKeyVisibleTextBox.Text.Trim()
-            : SttApiKeyPasswordBox.Password.Trim();
-        s.SttModel = SttModelComboBox.Text.Trim();
+        SaveFieldsIntoCurrentSttProvider();
+        s.SttProvider = _currentSttProvider;
+        s.SttProviderConfigs = new Dictionary<string, ProviderEndpointConfig>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (provider, cfg) in _editableSttConfigs)
+        {
+            if (HasMeaningfulSttConfig(provider, cfg))
+            {
+                s.SttProviderConfigs[provider.ToString()] = cfg.Clone();
+            }
+        }
+        var activeStt = _editableSttConfigs.TryGetValue(_currentSttProvider, out var sttCfg)
+            ? sttCfg.Clone()
+            : new ProviderEndpointConfig();
+        s.SttBaseUrl = activeStt.BaseUrl;
+        s.SttApiKey = activeStt.ApiKey;
+        s.SttModel = activeStt.Model;
         s.SttDiarize = SttDiarizeCheckBox.IsChecked == true;
-        s.SttCachedModels = AppSettings.NormalizeCachedModels(_sttCachedModels);
+        s.SttCachedModels = AppSettings.NormalizeCachedModels(activeStt.CachedModels);
 
         if (!int.TryParse(TimeoutTextBox.Text.Trim(), out var timeout))
         {
@@ -883,50 +927,93 @@ public partial class SettingsWindow : Window
         };
     }
 
+    private static bool HasMeaningfulOcrConfig(OcrProvider provider, ProviderEndpointConfig cfg)
+    {
+        if (provider == OcrProvider.SameAsCurrent) return false;
+        if (!string.IsNullOrWhiteSpace(cfg.ApiKey)) return true;
+        if (cfg.CachedModels.Count > 0) return true;
+        var url = (cfg.BaseUrl ?? string.Empty).Trim();
+        if (url.Length > 0 && !string.Equals(url, AppSettings.GetDefaultOcrBaseUrl(provider), StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        var model = (cfg.Model ?? string.Empty).Trim();
+        return model.Length > 0 && !string.Equals(model, AppSettings.GetDefaultOcrModel(provider), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void SaveFieldsIntoCurrentOcrProvider()
+    {
+        if (_currentOcrProvider == OcrProvider.SameAsCurrent || OcrBaseUrlTextBox is null)
+        {
+            return;
+        }
+
+        var apiKey = ShowOcrApiKeyToggle.IsChecked == true
+            ? OcrApiKeyVisibleTextBox.Text.Trim()
+            : OcrApiKeyPasswordBox.Password.Trim();
+        var cfg = new ProviderEndpointConfig
+        {
+            BaseUrl = OcrBaseUrlTextBox.Text.Trim(),
+            ApiKey = apiKey,
+            Model = OcrModelComboBox.Text.Trim(),
+            CachedModels = AppSettings.NormalizeCachedModels(_ocrCachedModels)
+        };
+
+        if (HasMeaningfulOcrConfig(_currentOcrProvider, cfg))
+        {
+            _editableOcrConfigs[_currentOcrProvider] = cfg;
+        }
+        else
+        {
+            _editableOcrConfigs.Remove(_currentOcrProvider);
+        }
+    }
+
+    private void LoadOcrProviderIntoFields(OcrProvider provider)
+    {
+        if (OcrBaseUrlTextBox is null) return;
+        if (provider == OcrProvider.SameAsCurrent)
+        {
+            _ocrCachedModels = [];
+            OcrBaseUrlTextBox.Text = string.Empty;
+            OcrApiKeyPasswordBox.Password = string.Empty;
+            OcrApiKeyVisibleTextBox.Text = string.Empty;
+            OcrModelComboBox.Text = string.Empty;
+            RefreshOcrModelComboBoxItems(provider);
+            UpdateOcrProviderUi();
+            UpdateOcrResolvedUrlPreview();
+            return;
+        }
+
+        _editableOcrConfigs.TryGetValue(provider, out var saved);
+        var baseUrl = !string.IsNullOrWhiteSpace(saved?.BaseUrl)
+            ? saved.BaseUrl
+            : AppSettings.GetDefaultOcrBaseUrl(provider);
+        var apiKey = saved?.ApiKey ?? string.Empty;
+        var model = !string.IsNullOrWhiteSpace(saved?.Model)
+            ? saved.Model
+            : AppSettings.GetDefaultOcrModel(provider);
+        _ocrCachedModels = AppSettings.NormalizeCachedModels(saved?.CachedModels);
+
+        OcrBaseUrlTextBox.Text = baseUrl;
+        OcrApiKeyPasswordBox.Password = apiKey;
+        OcrApiKeyVisibleTextBox.Text = apiKey;
+        OcrModelComboBox.Text = model;
+        RefreshOcrModelComboBoxItems(provider);
+        UpdateOcrProviderUi();
+        UpdateOcrResolvedUrlPreview();
+    }
+
     private void OcrProviderComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressOcrProviderEvent) return;
-        var provider = GetSelectedOcrProvider();
+        var nextProvider = GetSelectedOcrProvider();
+        if (nextProvider == _currentOcrProvider) return;
 
-        if (provider == OcrProvider.Mistral)
-        {
-            var url = OcrBaseUrlTextBox.Text.Trim();
-            if (string.IsNullOrWhiteSpace(url) ||
-                string.Equals(url, AppSettings.OpenRouterBaseUrl, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(url, AppSettings.DefaultOpenAiBaseUrl, StringComparison.OrdinalIgnoreCase))
-            {
-                OcrBaseUrlTextBox.Text = AppSettings.MistralBaseUrl;
-            }
-
-            var model = OcrModelComboBox.Text.Trim();
-            if (string.IsNullOrWhiteSpace(model) || model.Contains('/'))
-            {
-                OcrModelComboBox.Text = AppSettings.DefaultMistralOcrModel;
-            }
-        }
-        else if (provider == OcrProvider.OpenRouter)
-        {
-            var url = OcrBaseUrlTextBox.Text.Trim();
-            if (string.IsNullOrWhiteSpace(url) ||
-                string.Equals(url, AppSettings.MistralBaseUrl, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(url, AppSettings.DefaultOpenAiBaseUrl, StringComparison.OrdinalIgnoreCase))
-            {
-                OcrBaseUrlTextBox.Text = AppSettings.OpenRouterBaseUrl;
-            }
-
-            var model = OcrModelComboBox.Text.Trim();
-            if (string.IsNullOrWhiteSpace(model) ||
-                model.StartsWith("mistral-ocr", StringComparison.OrdinalIgnoreCase) ||
-                model.StartsWith("pixtral", StringComparison.OrdinalIgnoreCase))
-            {
-                OcrModelComboBox.Text = AppSettings.DefaultOpenRouterOcrModel;
-            }
-        }
-
-        RefreshOcrModelComboBoxItems(provider);
+        SaveFieldsIntoCurrentOcrProvider();
+        _currentOcrProvider = nextProvider;
+        LoadOcrProviderIntoFields(nextProvider);
         OcrTestResultText.Visibility = Visibility.Collapsed;
-        UpdateOcrProviderUi();
-        UpdateOcrResolvedUrlPreview();
     }
 
     private void UpdateOcrProviderUi()
@@ -1042,6 +1129,7 @@ public partial class SettingsWindow : Window
         _ocrTestCts = new CancellationTokenSource();
 
         var candidate = BuildSettingsFromControls();
+        var testedProvider = candidate.OcrProvider;
         TestOcrConnectionButton.IsEnabled = false;
         OcrTestResultText.Visibility = Visibility.Visible;
         OcrTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
@@ -1057,11 +1145,30 @@ public partial class SettingsWindow : Window
 
             if (result.Models.Count > 0)
             {
-                var currentText = OcrModelComboBox.Text.Trim();
-                _ocrCachedModels = AppSettings.NormalizeCachedModels(result.Models);
-                OcrModelComboBox.ItemsSource = _ocrCachedModels;
-                OcrModelComboBox.Text = string.IsNullOrWhiteSpace(currentText) ? _ocrCachedModels[0] : currentText;
-                UpdateOcrResolvedUrlPreview();
+                var normalized = AppSettings.NormalizeCachedModels(result.Models);
+                if (_currentOcrProvider == testedProvider)
+                {
+                    var currentText = OcrModelComboBox.Text.Trim();
+                    _ocrCachedModels = normalized;
+                    OcrModelComboBox.ItemsSource = _ocrCachedModels;
+                    OcrModelComboBox.Text = string.IsNullOrWhiteSpace(currentText) ? _ocrCachedModels[0] : currentText;
+                    SaveFieldsIntoCurrentOcrProvider();
+                    UpdateOcrResolvedUrlPreview();
+                }
+                else if (testedProvider != OcrProvider.SameAsCurrent)
+                {
+                    if (!_editableOcrConfigs.TryGetValue(testedProvider, out var targetCfg))
+                    {
+                        targetCfg = new ProviderEndpointConfig
+                        {
+                            BaseUrl = candidate.OcrBaseUrl,
+                            ApiKey = candidate.OcrApiKey,
+                            Model = candidate.OcrModel
+                        };
+                        _editableOcrConfigs[testedProvider] = targetCfg;
+                    }
+                    targetCfg.CachedModels = normalized;
+                }
             }
         }
         catch (Exception ex)
@@ -1119,55 +1226,75 @@ public partial class SettingsWindow : Window
         };
     }
 
-    private static bool IsKnownDefaultSttBaseUrl(string url)
+    private static bool HasMeaningfulSttConfig(SttProvider provider, ProviderEndpointConfig cfg)
     {
-        return string.IsNullOrWhiteSpace(url) ||
-               string.Equals(url, AppSettings.DeepgramBaseUrl, StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(url, AppSettings.MistralBaseUrl, StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(url, AppSettings.XaiBaseUrl, StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(url, AppSettings.OpenRouterBaseUrl, StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(url, AppSettings.DefaultOpenAiBaseUrl, StringComparison.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(cfg.ApiKey)) return true;
+        if (cfg.CachedModels.Count > 0) return true;
+        var url = (cfg.BaseUrl ?? string.Empty).Trim();
+        if (url.Length > 0 && !string.Equals(url, AppSettings.GetDefaultSttBaseUrl(provider), StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        var model = (cfg.Model ?? string.Empty).Trim();
+        return model.Length > 0 && !string.Equals(model, AppSettings.GetDefaultSttModel(provider), StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsKnownDefaultSttModel(string model)
+    private void SaveFieldsIntoCurrentSttProvider()
     {
-        if (string.IsNullOrWhiteSpace(model)) return true;
-        foreach (var p in Enum.GetValues<SttProvider>())
+        if (SttBaseUrlTextBox is null) return;
+        var apiKey = ShowSttApiKeyToggle.IsChecked == true
+            ? SttApiKeyVisibleTextBox.Text.Trim()
+            : SttApiKeyPasswordBox.Password.Trim();
+        var cfg = new ProviderEndpointConfig
         {
-            foreach (var rec in AppSettings.GetRecommendedSttModels(p))
-            {
-                if (string.Equals(model, rec, StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-        }
+            BaseUrl = SttBaseUrlTextBox.Text.Trim(),
+            ApiKey = apiKey,
+            Model = SttModelComboBox.Text.Trim(),
+            CachedModels = AppSettings.NormalizeCachedModels(_sttCachedModels)
+        };
 
-        return false;
+        if (HasMeaningfulSttConfig(_currentSttProvider, cfg))
+        {
+            _editableSttConfigs[_currentSttProvider] = cfg;
+        }
+        else
+        {
+            _editableSttConfigs.Remove(_currentSttProvider);
+        }
+    }
+
+    private void LoadSttProviderIntoFields(SttProvider provider)
+    {
+        if (SttBaseUrlTextBox is null) return;
+        _editableSttConfigs.TryGetValue(provider, out var saved);
+        var baseUrl = !string.IsNullOrWhiteSpace(saved?.BaseUrl)
+            ? saved.BaseUrl
+            : AppSettings.GetDefaultSttBaseUrl(provider);
+        var apiKey = saved?.ApiKey ?? string.Empty;
+        var model = !string.IsNullOrWhiteSpace(saved?.Model)
+            ? saved.Model
+            : AppSettings.GetDefaultSttModel(provider);
+        _sttCachedModels = AppSettings.NormalizeCachedModels(saved?.CachedModels);
+
+        SttBaseUrlTextBox.Text = baseUrl;
+        SttApiKeyPasswordBox.Password = apiKey;
+        SttApiKeyVisibleTextBox.Text = apiKey;
+        SttModelComboBox.Text = model;
+        RefreshSttModelComboBoxItems(provider);
+        UpdateSttProviderUi();
+        UpdateSttResolvedUrlPreview();
     }
 
     private void SttProviderComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressSttProviderEvent) return;
-        var provider = GetSelectedSttProvider();
+        var nextProvider = GetSelectedSttProvider();
+        if (nextProvider == _currentSttProvider) return;
 
-        var url = SttBaseUrlTextBox.Text.Trim();
-        var defaultUrl = AppSettings.GetDefaultSttBaseUrl(provider);
-        if (provider != SttProvider.Custom && IsKnownDefaultSttBaseUrl(url))
-        {
-            SttBaseUrlTextBox.Text = defaultUrl;
-        }
-
-        var model = SttModelComboBox.Text.Trim();
-        if (IsKnownDefaultSttModel(model))
-        {
-            SttModelComboBox.Text = AppSettings.GetDefaultSttModel(provider);
-        }
-
-        RefreshSttModelComboBoxItems(provider);
+        SaveFieldsIntoCurrentSttProvider();
+        _currentSttProvider = nextProvider;
+        LoadSttProviderIntoFields(nextProvider);
         SttTestResultText.Visibility = Visibility.Collapsed;
-        UpdateSttProviderUi();
-        UpdateSttResolvedUrlPreview();
     }
 
     private void UpdateSttProviderUi()
@@ -1272,6 +1399,7 @@ public partial class SettingsWindow : Window
         _sttTestCts = new CancellationTokenSource();
 
         var candidate = BuildSettingsFromControls();
+        var testedProvider = candidate.SttProvider;
         TestSttConnectionButton.IsEnabled = false;
         SttTestResultText.Visibility = Visibility.Visible;
         SttTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
@@ -1287,11 +1415,30 @@ public partial class SettingsWindow : Window
 
             if (result.Models.Count > 0)
             {
-                var currentText = SttModelComboBox.Text.Trim();
-                _sttCachedModels = AppSettings.NormalizeCachedModels(result.Models);
-                SttModelComboBox.ItemsSource = _sttCachedModels;
-                SttModelComboBox.Text = string.IsNullOrWhiteSpace(currentText) ? _sttCachedModels[0] : currentText;
-                UpdateSttResolvedUrlPreview();
+                var normalized = AppSettings.NormalizeCachedModels(result.Models);
+                if (_currentSttProvider == testedProvider)
+                {
+                    var currentText = SttModelComboBox.Text.Trim();
+                    _sttCachedModels = normalized;
+                    SttModelComboBox.ItemsSource = _sttCachedModels;
+                    SttModelComboBox.Text = string.IsNullOrWhiteSpace(currentText) ? _sttCachedModels[0] : currentText;
+                    SaveFieldsIntoCurrentSttProvider();
+                    UpdateSttResolvedUrlPreview();
+                }
+                else
+                {
+                    if (!_editableSttConfigs.TryGetValue(testedProvider, out var targetCfg))
+                    {
+                        targetCfg = new ProviderEndpointConfig
+                        {
+                            BaseUrl = candidate.SttBaseUrl,
+                            ApiKey = candidate.SttApiKey,
+                            Model = candidate.SttModel
+                        };
+                        _editableSttConfigs[testedProvider] = targetCfg;
+                    }
+                    targetCfg.CachedModels = normalized;
+                }
             }
         }
         catch (Exception ex)
@@ -1509,6 +1656,7 @@ public partial class SettingsWindow : Window
 
             candidate.OcrBaseUrl = effectiveOcrUrl;
             candidate.OcrModel = effectiveOcrModel;
+            candidate.SyncActiveOcrToProviderMap();
         }
 
         if (!string.IsNullOrWhiteSpace(candidate.SttBaseUrl) || !string.IsNullOrWhiteSpace(candidate.SttApiKey))
@@ -1530,6 +1678,7 @@ public partial class SettingsWindow : Window
             {
                 candidate.SttModel = AppSettings.GetDefaultSttModel(candidate.SttProvider);
             }
+            candidate.SyncActiveSttToProviderMap();
         }
 
         if (candidate.ProxyMode == ProxyMode.Custom)
