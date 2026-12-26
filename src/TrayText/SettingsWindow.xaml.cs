@@ -1001,15 +1001,119 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private void ViewUpdateButton_Click(object sender, RoutedEventArgs e)
+    private bool _isUpdatingInPlace;
+
+    private async void ViewUpdateButton_Click(object sender, RoutedEventArgs e)
     {
-        if (DiscoveredUpdate is null) return;
-        var candidate = BuildSettingsFromControls();
-        var dialog = new UpdateWindow(candidate, _updateService, DiscoveredUpdate)
+        if (_isUpdatingInPlace)
         {
-            Owner = this
-        };
-        dialog.ShowDialog();
+            _updateCts?.Cancel();
+            return;
+        }
+
+        if (DiscoveredUpdate is null) return;
+
+        var preferStandalone = UpdateService.DetectIsStandaloneBuild();
+        var asset = UpdateService.SelectPreferredAsset(DiscoveredUpdate.Assets, preferStandalone);
+        if (asset is null)
+        {
+            UpdateStatusText.Visibility = Visibility.Visible;
+            UpdateStatusText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+            UpdateStatusText.Text = L.Get("Update.Failed");
+            return;
+        }
+
+        _isUpdatingInPlace = true;
+        _updateCts?.Cancel();
+        _updateCts?.Dispose();
+        _updateCts = new CancellationTokenSource();
+        var ct = _updateCts.Token;
+
+        var candidate = BuildSettingsFromControls();
+        var currentExePath = Environment.ProcessPath ?? string.Empty;
+        var stagingDir = InPlaceUpdateService.GetStagingDirectory(currentExePath);
+
+        CheckUpdatesButton.IsEnabled = false;
+        SaveDialogButton.IsEnabled = false;
+        ViewUpdateButton.Content = L.Get("Update.CancelDownload");
+        UpdateProgressBar.Visibility = Visibility.Visible;
+        UpdateProgressBar.IsIndeterminate = asset.Size <= 0;
+        UpdateProgressBar.Value = 0;
+        UpdateStatusText.Visibility = Visibility.Visible;
+        UpdateStatusText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+        UpdateStatusText.Text = L.Get("Update.Downloading");
+
+        var progress = new Progress<double>(pct =>
+        {
+            if (!_isUpdatingInPlace || ct.IsCancellationRequested) return;
+            UpdateProgressBar.IsIndeterminate = false;
+            UpdateProgressBar.Value = pct;
+            UpdateStatusText.Text = L.Format("Update.DownloadingProgress", pct);
+        });
+
+        var handoffStarted = false;
+        try
+        {
+            var plan = await InPlaceUpdateService.StageAsync(
+                candidate, _updateService, DiscoveredUpdate, asset,
+                currentExePath, stagingDir, progress, ct);
+
+            if (ct.IsCancellationRequested)
+            {
+                UpdateStatusText.Text = L.Get("Update.Cancelled");
+                return;
+            }
+
+            if (!plan.Success || plan.StagedExePath is null)
+            {
+                UpdateStatusText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+                UpdateStatusText.Text = plan.Message ?? L.Get("Update.Failed");
+                return;
+            }
+
+            handoffStarted = true;
+            UpdateProgressBar.IsIndeterminate = true;
+            UpdateStatusText.SetResourceReference(TextBlock.ForegroundProperty, "SuccessFgBrush");
+            UpdateStatusText.Text = L.Get("Update.Restarting");
+            ViewUpdateButton.IsEnabled = false;
+            CancelDialogButton.IsEnabled = false;
+
+            var (ok, message) = InPlaceUpdateService.ApplyUpdate(plan, Environment.ProcessId, L.IsEnglish);
+            if (!ok)
+            {
+                handoffStarted = false;
+                InPlaceUpdateService.CleanupStagingDirectory(plan.StagingDirectory);
+                UpdateStatusText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+                UpdateStatusText.Text = message ?? L.Get("Update.Failed");
+                return;
+            }
+
+            await Task.Delay(150);
+            if (Application.Current is App app)
+            {
+                app.ExitApplication();
+            }
+            else
+            {
+                Application.Current?.Shutdown(0);
+            }
+        }
+        finally
+        {
+            if (!handoffStarted)
+            {
+                _isUpdatingInPlace = false;
+                UpdateProgressBar.Visibility = Visibility.Collapsed;
+                CheckUpdatesButton.IsEnabled = true;
+                SaveDialogButton.IsEnabled = true;
+                ViewUpdateButton.IsEnabled = true;
+                CancelDialogButton.IsEnabled = true;
+                if (DiscoveredUpdate is not null)
+                {
+                    ViewUpdateButton.Content = L.Format("Settings.ViewUpdate", DiscoveredUpdate.LatestVersion);
+                }
+            }
+        }
     }
 
     private void CancelButton_Click(object sender, RoutedEventArgs e)

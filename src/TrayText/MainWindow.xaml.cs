@@ -54,7 +54,9 @@ public partial class MainWindow : Window
     private List<TextAction> _actions;
     private CancellationTokenSource? _activeCts;
     private CancellationTokenSource? _updateCheckCts;
+    private CancellationTokenSource? _updateDownloadCts;
     private UpdateCheckResult? _availableUpdate;
+    private bool _isUpdatingInPlace;
     private TextAction? _lastOutputAction;
     private string? _lastOutputActionNameOverride;
     private IntPtr _previousForegroundHwnd;
@@ -170,6 +172,8 @@ public partial class MainWindow : Window
         _activeCts?.Dispose();
         _updateCheckCts?.Cancel();
         _updateCheckCts?.Dispose();
+        _updateDownloadCts?.Cancel();
+        _updateDownloadCts?.Dispose();
         _renderTimer.Stop();
         _speechService.SpeakingChanged -= OnSpeechStateChanged;
         _speechService.Dispose();
@@ -393,7 +397,7 @@ public partial class MainWindow : Window
         if (result.Success && result.HasUpdate)
         {
             ApplyAvailableUpdate(result);
-            OpenUpdateWindow(result);
+            await StartInlineUpdateAsync(result);
         }
     }
 
@@ -405,21 +409,111 @@ public partial class MainWindow : Window
         UpdateBadgeButton.Visibility = Visibility.Visible;
     }
 
-    private void UpdateBadgeButton_Click(object sender, RoutedEventArgs e)
+    private async void UpdateBadgeButton_Click(object sender, RoutedEventArgs e)
     {
         if (_availableUpdate is not null)
         {
-            OpenUpdateWindow(_availableUpdate);
+            await StartInlineUpdateAsync(_availableUpdate);
         }
     }
 
-    private void OpenUpdateWindow(UpdateCheckResult release)
+    private void CancelUpdateButton_Click(object sender, RoutedEventArgs e)
     {
-        var dialog = new UpdateWindow(_settings, _updateService, release)
+        _updateDownloadCts?.Cancel();
+    }
+
+    private async Task StartInlineUpdateAsync(UpdateCheckResult release)
+    {
+        if (_isUpdatingInPlace)
         {
-            Owner = this
-        };
-        dialog.ShowDialog();
+            return;
+        }
+
+        var preferStandalone = UpdateService.DetectIsStandaloneBuild();
+        var asset = UpdateService.SelectPreferredAsset(release.Assets, preferStandalone);
+        if (asset is null)
+        {
+            SetStatus(L.Get("Update.Failed"), isError: true);
+            return;
+        }
+
+        _isUpdatingInPlace = true;
+        _updateDownloadCts?.Cancel();
+        _updateDownloadCts?.Dispose();
+        _updateDownloadCts = new CancellationTokenSource();
+        var ct = _updateDownloadCts.Token;
+
+        var currentExePath = Environment.ProcessPath ?? string.Empty;
+        var stagingDir = InPlaceUpdateService.GetStagingDirectory(currentExePath);
+
+        UpdateBadgeButton.IsEnabled = false;
+        CancelUpdateButton.Content = L.Get("Update.CancelDownload");
+        CancelUpdateButton.IsEnabled = true;
+        UpdateProgressBar.IsIndeterminate = asset.Size <= 0;
+        UpdateProgressBar.Value = 0;
+        UpdateProgressText.Text = L.Get("Update.Downloading");
+        UpdateProgressBanner.Visibility = Visibility.Visible;
+
+        var progress = new Progress<double>(pct =>
+        {
+            if (!_isUpdatingInPlace || ct.IsCancellationRequested) return;
+            UpdateProgressBar.IsIndeterminate = false;
+            UpdateProgressBar.Value = pct;
+            UpdateProgressText.Text = L.Format("Update.DownloadingProgress", pct);
+        });
+
+        var handoffStarted = false;
+        try
+        {
+            var plan = await InPlaceUpdateService.StageAsync(
+                _settings, _updateService, release, asset,
+                currentExePath, stagingDir, progress, ct);
+
+            if (ct.IsCancellationRequested)
+            {
+                SetStatus(L.Get("Update.Cancelled"));
+                return;
+            }
+
+            if (!plan.Success || plan.StagedExePath is null)
+            {
+                SetStatus(plan.Message ?? L.Get("Update.Failed"), isError: true);
+                return;
+            }
+
+            handoffStarted = true;
+            UpdateProgressBar.IsIndeterminate = true;
+            UpdateProgressText.Text = L.Get("Update.Restarting");
+            CancelUpdateButton.IsEnabled = false;
+
+            var (ok, message) = InPlaceUpdateService.ApplyUpdate(plan, Environment.ProcessId, L.IsEnglish);
+            if (!ok)
+            {
+                handoffStarted = false;
+                InPlaceUpdateService.CleanupStagingDirectory(plan.StagingDirectory);
+                SetStatus(message ?? L.Get("Update.Failed"), isError: true);
+                return;
+            }
+
+            await Task.Delay(150);
+            if (Application.Current is App app)
+            {
+                app.ExitApplication();
+            }
+            else
+            {
+                Application.Current?.Shutdown(0);
+            }
+        }
+        finally
+        {
+            if (!handoffStarted)
+            {
+                _isUpdatingInPlace = false;
+                UpdateProgressBanner.Visibility = Visibility.Collapsed;
+                UpdateBadgeButton.IsEnabled = true;
+            }
+        }
     }
 
     private void OpenInitialSetupDialog()

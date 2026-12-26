@@ -719,6 +719,15 @@
                                        TextWrapping="Wrap"
                                        Margin="0,10,0,0"
                                        Visibility="Collapsed" />
+
+                            <ProgressBar x:Name="UpdateProgressBar"
+                                         Height="6"
+                                         Minimum="0" Maximum="100"
+                                         Foreground="{DynamicResource AccentBrush}"
+                                         Background="{DynamicResource BorderBrushLight}"
+                                         BorderThickness="0"
+                                         Margin="0,10,0,0"
+                                         Visibility="Collapsed" />
                         </StackPanel>
                     </Border>
                 </StackPanel>
