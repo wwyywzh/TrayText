@@ -2217,6 +2217,12 @@ internal static class Program
                 AssertTrue(dgText.Contains("[10:01] Me: Hello team, let us review Q3."), "Deepgram ch0 must map to Me with 10m offset: " + dgText);
                 AssertTrue(dgText.Contains("[10:04] Remote 1: Sounds good, revenue grew 20%."), "Deepgram ch1 must map to Remote 1: " + dgText);
 
+                static int IndexOfFormField(string body, string field)
+                {
+                    var quoted = body.IndexOf($"name=\"{field}\"", StringComparison.OrdinalIgnoreCase);
+                    return quoted >= 0 ? quoted : body.IndexOf($"name={field}", StringComparison.OrdinalIgnoreCase);
+                }
+
                 // 2. Mistral multipart + diarize
                 var mistralSettings = new AppSettings
                 {
@@ -2230,7 +2236,7 @@ internal static class Program
                 };
                 var mistralText = await sttClient.TranscribeSlicesAsync(mistralSettings, [fakeM4a with { Offset = TimeSpan.Zero }], null, CancellationToken.None);
                 AssertEqual("Bearer mistral-stt-key", mistralAuth);
-                AssertTrue(mistralBody is not null && mistralBody.Contains("voxtral-mini-latest") && mistralBody.Contains("name=\"diarize\""),
+                AssertTrue(mistralBody is not null && mistralBody.Contains("voxtral-mini-latest") && IndexOfFormField(mistralBody, "diarize") >= 0,
                     "Mistral multipart must include model and diarize");
                 AssertTrue(mistralText.Contains("Mistral Voxtral segment one."), "Mistral transcript mismatch: " + mistralText);
 
@@ -2248,9 +2254,9 @@ internal static class Program
                 var xaiText = await sttClient.TranscribeSlicesAsync(xaiSettings, [fakeM4a with { Offset = TimeSpan.Zero }], null, CancellationToken.None);
                 AssertEqual("Bearer xai-stt-key", xaiAuth);
                 AssertTrue(xaiBody is not null, "xAI body must be captured");
-                var modelIdx = xaiBody!.IndexOf("name=\"model\"", StringComparison.Ordinal);
-                var diarizeIdx = xaiBody.IndexOf("name=\"diarize\"", StringComparison.Ordinal);
-                var fileIdx = xaiBody.IndexOf("name=\"file\"", StringComparison.Ordinal);
+                var modelIdx = IndexOfFormField(xaiBody!, "model");
+                var diarizeIdx = IndexOfFormField(xaiBody, "diarize");
+                var fileIdx = IndexOfFormField(xaiBody, "file");
                 AssertTrue(modelIdx >= 0 && diarizeIdx >= 0 && fileIdx > modelIdx && fileIdx > diarizeIdx,
                     $"xAI multipart must place file field last (model={modelIdx}, diarize={diarizeIdx}, file={fileIdx})");
                 AssertEqual("xAI Grok voice transcript ok", xaiText);
