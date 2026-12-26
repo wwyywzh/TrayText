@@ -1,10 +1,42 @@
 using System.Net;
+using System.Reflection;
 using TrayText.Core.Models;
 
 namespace TrayText.Core.Services;
 
 public static class ProxyHttpClientFactory
 {
+    public static string AppUserAgent { get; } = BuildAppUserAgent();
+
+    private static string BuildAppUserAgent()
+    {
+        try
+        {
+            var asm = Assembly.GetEntryAssembly() ?? Assembly.GetExecutingAssembly();
+            var info = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+            if (!string.IsNullOrWhiteSpace(info))
+            {
+                var plusIdx = info.IndexOf('+');
+                var clean = (plusIdx >= 0 ? info[..plusIdx] : info).Trim().TrimStart('v', 'V');
+                if (!string.IsNullOrWhiteSpace(clean))
+                {
+                    return $"TrayText/{clean}";
+                }
+            }
+
+            var ver = asm.GetName().Version;
+            if (ver is not null)
+            {
+                return $"TrayText/{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
+            }
+        }
+        catch
+        {
+        }
+
+        return "TrayText/1.0";
+    }
+
     public static Uri BuildProxyUri(AppSettings settings)
     {
         var en = settings.IsEnglishUi;

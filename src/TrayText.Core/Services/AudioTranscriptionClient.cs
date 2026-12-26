@@ -205,8 +205,49 @@ public sealed class AudioTranscriptionClient
                     return new ConnectionTestResult(false, FormatHttpError(response.StatusCode, body, en), []);
                 }
 
+                if (LooksLikeHtmlResponse(response, body))
+                {
+                    return new ConnectionTestResult(
+                        false,
+                        en
+                            ? "The STT endpoint returned an HTML page instead of JSON (check your Base URL, proxy, or SSO login)."
+                            : "语音转写接口返回了 HTML 页面而非 JSON（请检查 Base URL、代理配置或网关登录拦截）。",
+                        []);
+                }
+
+                JsonNode? root;
+                try
+                {
+                    root = JsonNode.Parse(body);
+                }
+                catch
+                {
+                    return new ConnectionTestResult(
+                        false,
+                        en
+                            ? "The STT endpoint returned invalid JSON. Please verify the Base URL."
+                            : "语音转写接口返回的内容不是有效 JSON，请检查 Base URL 是否正确。",
+                        []);
+                }
+
+                var embeddedError = TryExtractEmbeddedError(root);
+                if (!string.IsNullOrWhiteSpace(embeddedError))
+                {
+                    return new ConnectionTestResult(false, embeddedError, []);
+                }
+
                 if (provider == SttProvider.Deepgram)
                 {
+                    if (root is not JsonObject || root["projects"] is null)
+                    {
+                        return new ConnectionTestResult(
+                            false,
+                            en
+                                ? "Unexpected response from Deepgram /v1/projects. Please verify the Base URL and API Key."
+                                : "Deepgram /v1/projects 返回格式异常，请核对 Base URL 与 API Key。",
+                            []);
+                    }
+
                     var models = AppSettings.GetRecommendedSttModels(SttProvider.Deepgram).ToList();
                     var msg = en
                         ? $"Deepgram connected. Ready with {models[0]} (multichannel + diarization)."
@@ -214,7 +255,7 @@ public sealed class AudioTranscriptionClient
                     return new ConnectionTestResult(true, msg, models);
                 }
 
-                var parsed = ParseModelListWithRecommendations(body, provider);
+                var parsed = ParseModelListWithRecommendations(root, provider);
                 var message = parsed.Count > 0
                     ? (en ? $"Connected. Found {parsed.Count} STT model(s)." : $"连接成功，已获取到 {parsed.Count} 个可用转写模型。")
                     : (en ? "Connected, but no models were returned." : "连接成功，但接口未返回模型列表。");
@@ -242,6 +283,9 @@ public sealed class AudioTranscriptionClient
             throw new OpenAiClientException(settings.IsEnglishUi ? "Audio file is empty." : "音频内容为空。");
         }
 
+        // 所有切片复用同一个 HttpClient（共享 TLS/HTTP2 连接池）
+        using var client = CreateTranscriptionHttpClient(settings);
+
         var parts = new List<string>(slices.Count);
         for (var i = 0; i < slices.Count; i++)
         {
@@ -253,7 +297,7 @@ public sealed class AudioTranscriptionClient
                     : $"正在转写第 {i + 1}/{slices.Count} 段...");
             }
 
-            var text = await TranscribeSingleSliceAsync(settings, slices[i], cancellationToken);
+            var text = await TranscribeSingleSliceWithClientAsync(client, settings, slices[i], cancellationToken);
             if (!string.IsNullOrWhiteSpace(text))
             {
                 parts.Add(text.Trim());
@@ -264,6 +308,24 @@ public sealed class AudioTranscriptionClient
     }
 
     public async Task<string> TranscribeSingleSliceAsync(
+        AppSettings settings,
+        AudioChunkSlice slice,
+        CancellationToken cancellationToken)
+    {
+        using var client = CreateTranscriptionHttpClient(settings);
+        return await TranscribeSingleSliceWithClientAsync(client, settings, slice, cancellationToken);
+    }
+
+    private static HttpClient CreateTranscriptionHttpClient(AppSettings settings)
+    {
+        var client = ProxyHttpClientFactory.Create(settings);
+        // 音频批量转写耗时高于普通文本首包，给予更充裕超时（最少 180 秒）
+        client.Timeout = TimeSpan.FromSeconds(Math.Max(180, Math.Clamp(settings.TimeoutSeconds, 10, 600)));
+        return client;
+    }
+
+    private static async Task<string> TranscribeSingleSliceWithClientAsync(
+        HttpClient client,
         AppSettings settings,
         AudioChunkSlice slice,
         CancellationToken cancellationToken)
@@ -281,9 +343,6 @@ public sealed class AudioTranscriptionClient
         }
 
         var endpoint = ResolveTranscriptionUrl(provider, baseUrl, en);
-        using var client = ProxyHttpClientFactory.Create(settings);
-        // 音频批量转写耗时高于普通文本首包，给予更充裕超时（最少 180 秒）
-        client.Timeout = TimeSpan.FromSeconds(Math.Max(180, Math.Clamp(settings.TimeoutSeconds, 10, 600)));
 
         return provider switch
         {
@@ -337,6 +396,13 @@ public sealed class AudioTranscriptionClient
             throw new OpenAiClientException(FormatHttpError(resp.StatusCode, body, en));
         }
 
+        if (LooksLikeHtmlResponse(resp, body))
+        {
+            throw new OpenAiClientException(en
+                ? "Deepgram endpoint returned an HTML page instead of JSON."
+                : "Deepgram 接口返回了 HTML 页面而非 JSON，请检查网络或代理设置。");
+        }
+
         return ParseDeepgramTranscript(body, slice.Offset, multiChannel, en);
     }
 
@@ -349,20 +415,29 @@ public sealed class AudioTranscriptionClient
         CancellationToken ct)
     {
         var en = settings.IsEnglishUi;
-        var payload = new Dictionary<string, object>
-        {
-            ["model"] = model,
-            ["input_audio"] = new Dictionary<string, string>
-            {
-                ["data"] = Convert.ToBase64String(slice.Bytes),
-                ["format"] = slice.Format
-            }
-        };
 
-        var json = JsonSerializer.Serialize(payload);
+        // 使用 Utf8JsonWriter 直接将 Base64 写入单块内存流，避免大字符串与二次 UTF-8 拷贝造成 LOH 内存峰值
+        var estimatedBytes = (slice.Bytes.Length * 4 / 3) + 256;
+        using var payloadStream = new MemoryStream(estimatedBytes);
+        using (var writer = new Utf8JsonWriter(payloadStream))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("model", model);
+            writer.WritePropertyName("input_audio");
+            writer.WriteStartObject();
+            writer.WriteBase64String("data", slice.Bytes);
+            writer.WriteString("format", slice.Format);
+            writer.WriteEndObject();
+            writer.WriteEndObject();
+        }
+
+        payloadStream.Position = 0;
+        using var streamContent = new StreamContent(payloadStream);
+        streamContent.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+
         using var req = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
-            Content = new StringContent(json, Encoding.UTF8, "application/json")
+            Content = streamContent
         };
         ApplyAuthHeaders(req, SttProvider.OpenRouter, settings.SttApiKey);
 
@@ -371,6 +446,13 @@ public sealed class AudioTranscriptionClient
         if (!resp.IsSuccessStatusCode)
         {
             throw new OpenAiClientException(FormatHttpError(resp.StatusCode, body, en));
+        }
+
+        if (LooksLikeHtmlResponse(resp, body))
+        {
+            throw new OpenAiClientException(en
+                ? "OpenRouter endpoint returned an HTML page instead of JSON."
+                : "OpenRouter 接口返回了 HTML 页面而非 JSON，请检查网络或代理设置。");
         }
 
         return ParseGenericTranscriptJson(body, slice.Offset, en);
@@ -524,6 +606,12 @@ public sealed class AudioTranscriptionClient
     public static string ParseDeepgramTranscript(string json, TimeSpan offset, bool multiChannel, bool isEnglish)
     {
         var root = ParseJsonOrThrow(json, isEnglish);
+        var embeddedError = TryExtractEmbeddedError(root);
+        if (!string.IsNullOrWhiteSpace(embeddedError))
+        {
+            throw new OpenAiClientException(embeddedError);
+        }
+
         var results = root?["results"];
         if (results is null)
         {
@@ -617,14 +705,26 @@ public sealed class AudioTranscriptionClient
             return string.Empty;
         }
 
-        // 部分兼容服务在非 JSON 模式下直接返回纯文本
         var trimmed = json.Trim();
+        if (LooksLikeHtmlBody(trimmed))
+        {
+            throw new OpenAiClientException(isEnglish
+                ? "STT endpoint returned an HTML page instead of a transcript (check your Base URL, proxy, or SSO login)."
+                : "语音转写接口返回了 HTML 页面而非转写结果（请检查 Base URL、代理配置或网关登录拦截）。");
+        }
+
+        // 部分兼容服务在非 JSON 模式下直接返回纯文本
         if (!trimmed.StartsWith('{') && !trimmed.StartsWith('['))
         {
             return trimmed;
         }
 
         var root = ParseJsonOrThrow(trimmed, isEnglish);
+        var embeddedError = TryExtractEmbeddedError(root);
+        if (!string.IsNullOrWhiteSpace(embeddedError))
+        {
+            throw new OpenAiClientException(embeddedError);
+        }
 
         // 1. 优先解析 segments / utterances（支持时间戳与 speaker_id / speaker）
         var segments = root?["segments"] as JsonArray ?? root?["utterances"] as JsonArray;
@@ -743,7 +843,62 @@ public sealed class AudioTranscriptionClient
         }
     }
 
-    private static List<string> ParseModelListWithRecommendations(string json, SttProvider provider)
+    private static bool LooksLikeHtmlResponse(HttpResponseMessage response, string body)
+    {
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        if (!string.IsNullOrWhiteSpace(mediaType) &&
+            (mediaType.Contains("html", StringComparison.OrdinalIgnoreCase) ||
+             mediaType.Contains("xml", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return LooksLikeHtmlBody(body);
+    }
+
+    private static bool LooksLikeHtmlBody(string? body)
+    {
+        if (string.IsNullOrWhiteSpace(body)) return false;
+        var span = body.AsSpan().TrimStart();
+        return span.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase) ||
+               span.StartsWith("<html", StringComparison.OrdinalIgnoreCase) ||
+               span.StartsWith("<head", StringComparison.OrdinalIgnoreCase) ||
+               span.StartsWith("<body", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? TryExtractEmbeddedError(JsonNode? root)
+    {
+        if (root is not JsonObject obj) return null;
+
+        if (obj["error"] is { } errNode)
+        {
+            if (errNode is JsonValue ev && ev.TryGetValue<string>(out var errStr) && !string.IsNullOrWhiteSpace(errStr))
+            {
+                return errStr.Trim();
+            }
+
+            if (errNode is JsonObject errObj)
+            {
+                var msg = errObj["message"]?.GetValue<string>()
+                          ?? errObj["detail"]?.GetValue<string>()
+                          ?? errObj["type"]?.GetValue<string>();
+                if (!string.IsNullOrWhiteSpace(msg))
+                {
+                    return msg.Trim();
+                }
+            }
+        }
+
+        var dgErr = obj["err_msg"]?.GetValue<string>() ?? obj["err_code"]?.GetValue<string>();
+        if (!string.IsNullOrWhiteSpace(dgErr))
+        {
+            return dgErr.Trim();
+        }
+
+        return null;
+    }
+
+    private static List<string> ParseModelListWithRecommendations(JsonNode? root, SttProvider provider)
     {
         var merged = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -753,45 +908,38 @@ public sealed class AudioTranscriptionClient
             if (seen.Add(rec)) merged.Add(rec);
         }
 
-        try
+        var arr = root?["data"] as JsonArray ?? root?["models"] as JsonArray ?? root as JsonArray;
+        if (arr is not null)
         {
-            var root = JsonNode.Parse(json);
-            var arr = root?["data"] as JsonArray ?? root?["models"] as JsonArray ?? root as JsonArray;
-            if (arr is not null)
+            var audioFirst = new List<string>();
+            var others = new List<string>();
+            foreach (var item in arr)
             {
-                var audioFirst = new List<string>();
-                var others = new List<string>();
-                foreach (var item in arr)
+                var id = item?["id"]?.GetValue<string>() ?? item?["name"]?.GetValue<string>();
+                if (string.IsNullOrWhiteSpace(id)) continue;
+                var trimmed = id.Trim();
+                if (IsLikelyAudioSttModel(trimmed))
                 {
-                    var id = item?["id"]?.GetValue<string>() ?? item?["name"]?.GetValue<string>();
-                    if (string.IsNullOrWhiteSpace(id)) continue;
-                    var trimmed = id.Trim();
-                    if (IsLikelyAudioSttModel(trimmed))
-                    {
-                        audioFirst.Add(trimmed);
-                    }
-                    else
-                    {
-                        others.Add(trimmed);
-                    }
+                    audioFirst.Add(trimmed);
                 }
-
-                audioFirst.Sort(StringComparer.OrdinalIgnoreCase);
-                others.Sort(StringComparer.OrdinalIgnoreCase);
-                foreach (var m in audioFirst)
+                else
                 {
-                    if (seen.Add(m)) merged.Add(m);
-                }
-
-                // OpenRouter /models 包含大量纯文本模型，但 /audio/transcriptions/models 已是纯 STT 模型
-                foreach (var m in others)
-                {
-                    if (seen.Add(m)) merged.Add(m);
+                    others.Add(trimmed);
                 }
             }
-        }
-        catch
-        {
+
+            audioFirst.Sort(StringComparer.OrdinalIgnoreCase);
+            others.Sort(StringComparer.OrdinalIgnoreCase);
+            foreach (var m in audioFirst)
+            {
+                if (seen.Add(m)) merged.Add(m);
+            }
+
+            // OpenRouter /models 包含大量纯文本模型，但 /audio/transcriptions/models 已是纯 STT 模型
+            foreach (var m in others)
+            {
+                if (seen.Add(m)) merged.Add(m);
+            }
         }
 
         return merged;
@@ -818,7 +966,7 @@ public sealed class AudioTranscriptionClient
 
         request.Headers.Accept.Clear();
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        request.Headers.UserAgent.ParseAdd("TrayText/1.0");
+        request.Headers.UserAgent.ParseAdd(ProxyHttpClientFactory.AppUserAgent);
 
         var host = request.RequestUri?.Host ?? string.Empty;
         if (provider == SttProvider.OpenRouter || host.Contains("openrouter.ai", StringComparison.OrdinalIgnoreCase))

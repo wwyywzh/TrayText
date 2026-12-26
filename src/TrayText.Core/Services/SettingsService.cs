@@ -28,6 +28,7 @@ public sealed class SettingsService
 
     public AppSettings LoadSettings()
     {
+        LastLoadWarning = null;
         try
         {
             if (!File.Exists(SettingsFilePath))
@@ -37,7 +38,7 @@ public sealed class SettingsService
                 return defaults;
             }
 
-            var json = File.ReadAllText(SettingsFilePath);
+            string json = ReadAllTextWithRetry(SettingsFilePath);
             var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
             settings.ApiKey = CredentialProtector.Unprotect(settings.EncryptedApiKey);
             settings.OcrApiKey = CredentialProtector.Unprotect(settings.EncryptedOcrApiKey);
@@ -60,11 +61,60 @@ public sealed class SettingsService
             settings.EnsureProfilesInitialized();
             return settings;
         }
-        catch
+        catch (Exception ex)
         {
+            var backupPath = TryBackupCorruptSettingsFile();
+            LastLoadWarning = string.IsNullOrWhiteSpace(backupPath)
+                ? ex.Message
+                : $"{ex.Message} (backup: {Path.GetFileName(backupPath)})";
             var fallback = new AppSettings();
             fallback.EnsureProfilesInitialized();
             return fallback;
+        }
+    }
+
+    public string? LastLoadWarning { get; private set; }
+
+    private static string ReadAllTextWithRetry(string path)
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                return File.ReadAllText(path);
+            }
+            catch (IOException) when (attempt < 2)
+            {
+                Thread.Sleep(60 * (attempt + 1));
+            }
+        }
+
+        return File.ReadAllText(path);
+    }
+
+    private string? TryBackupCorruptSettingsFile()
+    {
+        try
+        {
+            if (!File.Exists(SettingsFilePath))
+            {
+                return null;
+            }
+
+            var info = new FileInfo(SettingsFilePath);
+            if (info.Length == 0)
+            {
+                return null;
+            }
+
+            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            var backupPath = Path.Combine(ConfigDirectory, $"settings.json.corrupt.{stamp}");
+            File.Copy(SettingsFilePath, backupPath, overwrite: true);
+            return backupPath;
+        }
+        catch
+        {
+            return null;
         }
     }
 

@@ -75,6 +75,8 @@ public sealed class MeetingAudioRecorder : IDisposable
     private string? _micDeviceName;
 
     private RecordingState _state = RecordingState.Idle;
+    private long _sessionGeneration;
+    private int _monitorRunning;
     private bool _micMuted;
     private bool _micReady;
     private bool _speakerReady;
@@ -84,6 +86,8 @@ public sealed class MeetingAudioRecorder : IDisposable
     private DateTime _lastFlushUtc = DateTime.UtcNow;
     private DateTime _sessionStartedLocal;
     private bool _disposed;
+
+    private readonly record struct DetachedCapture(WasapiCapture? Capture, MMDevice? Device, bool IsSpeaker);
 
     public RecordingState State
     {
@@ -155,6 +159,7 @@ public sealed class MeetingAudioRecorder : IDisposable
             return false;
         }
 
+        long generation;
         lock (_sync)
         {
             if (_disposed)
@@ -183,34 +188,66 @@ public sealed class MeetingAudioRecorder : IDisposable
                 _speakerReady = false;
                 _pendingSpeakerDeviceId = null;
                 _pendingSpeakerConfirmCount = 0;
+                _monitorTicks = 0;
                 _lastFlushUtc = DateTime.UtcNow;
-
-                StartSpeakerCaptureLocked();
-                StartMicCaptureLocked();
-
-                if (!_speakerReady && !_micReady)
-                {
-                    CleanupCaptureLocked();
-                    TryDeleteFile(_activeWavPath);
-                    _activeWavPath = null;
-                    errorMessage = L.IsEnglish
-                        ? "No available microphone or audio output device was found."
-                        : "未检测到可用的麦克风或系统音频输出设备。";
-                    return false;
-                }
-
                 _state = RecordingState.Recording;
-                _monitorTimer = new System.Threading.Timer(OnMonitorTick, null, 200, 200);
+                generation = ++_sessionGeneration;
             }
             catch (Exception ex)
             {
-                CleanupCaptureLocked();
+                try { _wavWriter?.Dispose(); } catch { }
+                _wavWriter = null;
                 TryDeleteFile(_activeWavPath);
                 _activeWavPath = null;
                 _state = RecordingState.Idle;
                 errorMessage = ex.Message;
                 return false;
             }
+        }
+
+        // 在锁外完成 COM 设备枚举与 WASAPI 采集启动，避免持锁期间发生线程 Join 死锁或锁反转
+        StartSpeakerCapture(generation, preselectedDevice: null);
+        StartMicCapture(generation);
+
+        bool anyReady;
+        DetachedCapture detachedMic = default;
+        DetachedCapture detachedSpeaker = default;
+        string? failedWavPath = null;
+
+        lock (_sync)
+        {
+            if (_disposed || _sessionGeneration != generation)
+            {
+                return false;
+            }
+
+            anyReady = _speakerReady || _micReady;
+            if (anyReady)
+            {
+                _monitorTimer = new System.Threading.Timer(OnMonitorTick, null, 200, 200);
+            }
+            else
+            {
+                _state = RecordingState.Idle;
+                _sessionGeneration++;
+                detachedMic = DetachMicCaptureLocked();
+                detachedSpeaker = DetachSpeakerCaptureLocked();
+                try { _wavWriter?.Dispose(); } catch { }
+                _wavWriter = null;
+                failedWavPath = _activeWavPath;
+                _activeWavPath = null;
+            }
+        }
+
+        if (!anyReady)
+        {
+            DisposeDetachedCapture(detachedMic);
+            DisposeDetachedCapture(detachedSpeaker);
+            TryDeleteFile(failedWavPath);
+            errorMessage = L.IsEnglish
+                ? "No available microphone or audio output device was found."
+                : "未检测到可用的麦克风或系统音频输出设备。";
+            return false;
         }
 
         RaiseStatusSnapshot();
@@ -236,6 +273,10 @@ public sealed class MeetingAudioRecorder : IDisposable
 
     public void Resume()
     {
+        long generation;
+        bool needSpeaker;
+        bool needMic;
+
         lock (_sync)
         {
             if (_state != RecordingState.Paused) return;
@@ -246,17 +287,20 @@ public sealed class MeetingAudioRecorder : IDisposable
             // 恢复续录前补 120ms 极短静音过渡，避免两段衔接处出现爆音
             WriteSilenceBridgeLocked(120);
 
-            if (!_speakerReady)
-            {
-                StartSpeakerCaptureLocked();
-            }
-
-            if (!_micReady)
-            {
-                StartMicCaptureLocked();
-            }
-
             _state = RecordingState.Recording;
+            generation = _sessionGeneration;
+            needSpeaker = !_speakerReady;
+            needMic = !_micReady;
+        }
+
+        if (needSpeaker)
+        {
+            StartSpeakerCapture(generation, preselectedDevice: null);
+        }
+
+        if (needMic)
+        {
+            StartMicCapture(generation);
         }
 
         RaiseStatusSnapshot();
@@ -269,13 +313,14 @@ public sealed class MeetingAudioRecorder : IDisposable
     }
 
     /// <summary>
-    /// 停止录音，刷出尾帧并关闭临时 WAV，然后在后台编码为单个 .m4a 文件（失败时安全保留 .wav）。
+    /// 停止录音：先在锁内摘除定时器与采集对象句柄，在锁外安全 Stop/Dispose（杜绝与采集回调线程死锁），
+    /// 随后刷出尾帧并关闭临时 WAV，最后在后台编码为单个 .m4a 文件（失败时安全保留 .wav）。
     /// </summary>
     public async Task<AudioAttachment?> StopAsync()
     {
-        string? wavPath;
-        TimeSpan duration;
-        DateTime startedAt;
+        System.Threading.Timer? timerToDispose;
+        DetachedCapture detachedMic;
+        DetachedCapture detachedSpeaker;
 
         lock (_sync)
         {
@@ -285,11 +330,29 @@ public sealed class MeetingAudioRecorder : IDisposable
             }
 
             _state = RecordingState.Idle;
-            _monitorTimer?.Dispose();
+            _sessionGeneration++;
+            timerToDispose = _monitorTimer;
             _monitorTimer = null;
+            detachedMic = DetachMicCaptureLocked();
+            detachedSpeaker = DetachSpeakerCaptureLocked();
+            _micLevel = 0;
+            _speakerLevel = 0;
+        }
 
-            StopCapturesLocked();
+        // 严格在锁外停止并释放采集器（NAudio Dispose 内部会 Join 采集线程）
+        await Task.Run(() =>
+        {
+            try { timerToDispose?.Dispose(); } catch { }
+            DisposeDetachedCapture(detachedMic);
+            DisposeDetachedCapture(detachedSpeaker);
+        });
 
+        string? wavPath;
+        TimeSpan duration;
+        DateTime startedAt;
+
+        lock (_sync)
+        {
             foreach (var (mic, spk) in _joiner.DrainRemaining())
             {
                 WriteStereoFrameLocked(mic, spk);
@@ -297,17 +360,13 @@ public sealed class MeetingAudioRecorder : IDisposable
 
             _joiner.Clear();
             FlushWriterLocked(force: true);
-            _wavWriter?.Dispose();
+            try { _wavWriter?.Dispose(); } catch { }
             _wavWriter = null;
 
             wavPath = _activeWavPath;
             _activeWavPath = null;
             duration = TimeSpan.FromSeconds((double)_writtenFrames / TargetSampleRate);
             startedAt = _sessionStartedLocal;
-            _micLevel = 0;
-            _speakerLevel = 0;
-            _micReady = false;
-            _speakerReady = false;
         }
 
         RaiseStatusSnapshot();
@@ -344,13 +403,31 @@ public sealed class MeetingAudioRecorder : IDisposable
     /// </summary>
     public void CancelAndDiscard()
     {
-        string? wavPath;
+        System.Threading.Timer? timerToDispose;
+        DetachedCapture detachedMic;
+        DetachedCapture detachedSpeaker;
+
         lock (_sync)
         {
             _state = RecordingState.Idle;
-            _monitorTimer?.Dispose();
+            _sessionGeneration++;
+            timerToDispose = _monitorTimer;
             _monitorTimer = null;
-            CleanupCaptureLocked();
+            detachedMic = DetachMicCaptureLocked();
+            detachedSpeaker = DetachSpeakerCaptureLocked();
+            _micLevel = 0;
+            _speakerLevel = 0;
+        }
+
+        try { timerToDispose?.Dispose(); } catch { }
+        DisposeDetachedCapture(detachedMic);
+        DisposeDetachedCapture(detachedSpeaker);
+
+        string? wavPath;
+        lock (_sync)
+        {
+            try { _wavWriter?.Dispose(); } catch { }
+            _wavWriter = null;
             wavPath = _activeWavPath;
             _activeWavPath = null;
             _joiner.Clear();
@@ -434,49 +511,77 @@ public sealed class MeetingAudioRecorder : IDisposable
                 throw new FileNotFoundException("Source audio file not found.", sourcePath);
             }
 
-            var destDir = Path.GetDirectoryName(destinationPath);
+            var fullSource = Path.GetFullPath(sourcePath);
+            var fullDest = Path.GetFullPath(destinationPath);
+            var samePath = string.Equals(fullSource, fullDest, StringComparison.OrdinalIgnoreCase);
+
+            var destDir = Path.GetDirectoryName(fullDest);
             if (!string.IsNullOrWhiteSpace(destDir))
             {
                 Directory.CreateDirectory(destDir);
             }
 
             if (mode == AudioExportMode.SplitStereoM4a &&
-                sourcePath.EndsWith(".m4a", StringComparison.OrdinalIgnoreCase))
+                fullSource.EndsWith(".m4a", StringComparison.OrdinalIgnoreCase))
             {
-                File.Copy(sourcePath, destinationPath, overwrite: true);
+                if (!samePath)
+                {
+                    File.Copy(fullSource, fullDest, overwrite: true);
+                }
                 return;
             }
 
-            EnsureMediaFoundation();
-            using var reader = CreateAudioReader(sourcePath)
-                ?? throw new InvalidOperationException("Unable to open audio file for export.");
+            var writeTarget = samePath
+                ? Path.Combine(destDir ?? Path.GetTempPath(), $".export-{Guid.NewGuid():N}{Path.GetExtension(fullDest)}")
+                : fullDest;
 
-            if (mode == AudioExportMode.LosslessWav)
+            try
             {
-                var sampleProvider = reader.ToSampleProvider();
-                var wave16 = sampleProvider.ToWaveProvider16();
-                WaveFileWriter.CreateWaveFile(destinationPath, wave16);
-                return;
-            }
+                EnsureMediaFoundation();
+                using (var reader = CreateAudioReader(fullSource)
+                    ?? throw new InvalidOperationException("Unable to open audio file for export."))
+                {
+                    if (mode == AudioExportMode.LosslessWav)
+                    {
+                        var sampleProvider = reader.ToSampleProvider();
+                        var wave16 = sampleProvider.ToWaveProvider16();
+                        WaveFileWriter.CreateWaveFile(writeTarget, wave16);
+                    }
+                    else if (mode == AudioExportMode.SplitStereoM4a)
+                    {
+                        MediaFoundationEncoder.EncodeToAac(reader, writeTarget, 64_000);
+                    }
+                    else
+                    {
+                        // BalancedMonoM4a：将双声道（左=我，右=对方）均衡混合为单声道，耳机两耳均衡可听
+                        var sp = reader.ToSampleProvider();
+                        IWaveProvider monoProvider = sp.WaveFormat.Channels >= 2
+                            ? new StereoToMonoSampleProvider(sp) { LeftVolume = 0.7f, RightVolume = 0.7f }.ToWaveProvider16()
+                            : sp.ToWaveProvider16();
 
-            if (mode == AudioExportMode.SplitStereoM4a)
+                        MediaFoundationEncoder.EncodeToAac(monoProvider, writeTarget, 48_000);
+                    }
+                }
+
+                if (samePath)
+                {
+                    File.Move(writeTarget, fullDest, overwrite: true);
+                }
+            }
+            catch
             {
-                MediaFoundationEncoder.EncodeToAac(reader, destinationPath, 64_000);
-                return;
+                if (samePath)
+                {
+                    TryDeleteFile(writeTarget);
+                }
+
+                throw;
             }
-
-            // BalancedMonoM4a：将双声道（左=我，右=对方）均衡混合为单声道，耳机两耳均衡可听
-            var sp = reader.ToSampleProvider();
-            IWaveProvider monoProvider = sp.WaveFormat.Channels >= 2
-                ? new StereoToMonoSampleProvider(sp) { LeftVolume = 0.7f, RightVolume = 0.7f }.ToWaveProvider16()
-                : sp.ToWaveProvider16();
-
-            MediaFoundationEncoder.EncodeToAac(monoProvider, destinationPath, 48_000);
         });
     }
 
     /// <summary>
-    /// 为语音转写准备音频切片：文件小于服务端单次上限时直接单次上传；超长录音自动切分为多个有序片段。
+    /// 为语音转写准备音频切片：文件小于服务端单次上限时直接单次上传；超长录音自动重采样至 16kHz 并切分为多个有序片段。
     /// </summary>
     public static Task<List<AudioChunkSlice>> PrepareTranscriptionSlicesAsync(
         AudioAttachment audio,
@@ -510,20 +615,23 @@ public sealed class MeetingAudioRecorder : IDisposable
                 ];
             }
 
-            // 超长会议自动按 ~10 分钟切片并编码为 M4A（每片约 3.5~4.5 MB，远低于 25MB/Base64 上限）
+            // 超长会议自动重采样到 16kHz 并分段编码为 M4A（即便 AAC 编码回退 WAV，每片也严格低于服务端上限）
             EnsureMediaFoundation();
             using var reader = CreateAudioReader(audio.FilePath)
                 ?? throw new InvalidOperationException("Unable to decode audio file for chunking.");
 
             var slices = new List<AudioChunkSlice>();
-            var segmentSeconds = provider == SttProvider.OpenRouter ? 420 : 600; // OpenRouter 7分钟/段，其余 10分钟/段
+            var segmentSeconds = provider == SttProvider.OpenRouter ? 300 : 480; // OpenRouter 5分钟/段，其余 8分钟/段
             var sampleProvider = reader.ToSampleProvider();
-            var channels = provider == SttProvider.Deepgram ? Math.Min(2, sampleProvider.WaveFormat.Channels) : 1;
-            var source = channels == 1 && sampleProvider.WaveFormat.Channels >= 2
+            var targetChannels = provider == SttProvider.Deepgram ? Math.Min(2, sampleProvider.WaveFormat.Channels) : 1;
+            ISampleProvider channelAdjusted = targetChannels == 1 && sampleProvider.WaveFormat.Channels >= 2
                 ? new StereoToMonoSampleProvider(sampleProvider) { LeftVolume = 0.7f, RightVolume = 0.7f }
                 : sampleProvider;
+            ISampleProvider resampled = channelAdjusted.WaveFormat.SampleRate != TargetSampleRate
+                ? new WdlResamplingSampleProvider(channelAdjusted, TargetSampleRate)
+                : channelAdjusted;
 
-            var wave16 = source.ToWaveProvider16();
+            var wave16 = resampled.ToWaveProvider16();
             var wf = wave16.WaveFormat;
             var bytesPerSecond = wf.AverageBytesPerSecond;
             var targetChunkBytes = (long)bytesPerSecond * segmentSeconds;
@@ -596,82 +704,204 @@ public sealed class MeetingAudioRecorder : IDisposable
         }, cancellationToken);
     }
 
-    private void StartSpeakerCaptureLocked()
+    private void StartSpeakerCapture(long expectedGeneration, MMDevice? preselectedDevice)
     {
-        DisposeSpeakerCaptureLocked();
+        MMDevice? device = preselectedDevice;
+        WasapiLoopbackCapture? capture = null;
+        string? warning = null;
+
         try
         {
-            var device = FindBestRenderDevice();
+            device ??= FindBestRenderDevice();
             if (device is null)
             {
-                _speakerReady = false;
+                lock (_sync)
+                {
+                    if (_sessionGeneration == expectedGeneration)
+                    {
+                        _speakerReady = false;
+                    }
+                }
                 return;
             }
 
-            _speakerDevice = device;
-            _currentSpeakerDeviceId = device.ID;
-            _speakerDeviceName = device.FriendlyName;
-            _speakerCapture = new WasapiLoopbackCapture(device);
-            _speakerResampler = new ChannelResampler(_speakerCapture.WaveFormat, TargetSampleRate, ChunkSamples);
-            _speakerCapture.DataAvailable += OnSpeakerDataAvailable;
-            _speakerCapture.RecordingStopped += OnSpeakerRecordingStopped;
-            _speakerCapture.StartRecording();
-            _speakerReady = true;
+            capture = new WasapiLoopbackCapture(device);
+            var resampler = new ChannelResampler(capture.WaveFormat, TargetSampleRate, ChunkSamples);
+            capture.DataAvailable += OnSpeakerDataAvailable;
+            capture.RecordingStopped += OnSpeakerRecordingStopped;
+
+            DetachedCapture oldCapture;
+            bool installed;
+            lock (_sync)
+            {
+                if (_disposed || _sessionGeneration != expectedGeneration || _state == RecordingState.Idle)
+                {
+                    installed = false;
+                    oldCapture = default;
+                }
+                else
+                {
+                    oldCapture = DetachSpeakerCaptureLocked();
+                    _speakerDevice = device;
+                    _currentSpeakerDeviceId = device.ID;
+                    _speakerDeviceName = device.FriendlyName;
+                    _speakerCapture = capture;
+                    _speakerResampler = resampler;
+                    _speakerReady = true;
+                    installed = true;
+                }
+            }
+
+            if (!installed)
+            {
+                DisposeDetachedCapture(new DetachedCapture(capture, device, IsSpeaker: true));
+                return;
+            }
+
+            // 先在锁外释放旧采集器，再启动新采集器
+            DisposeDetachedCapture(oldCapture);
+            capture.StartRecording();
         }
         catch (Exception ex)
         {
-            DisposeSpeakerCaptureLocked();
-            _speakerReady = false;
-            WarningOccurred?.Invoke(this, $"Speaker capture unavailable: {ex.Message}");
+            DetachedCapture rollback = default;
+            lock (_sync)
+            {
+                if (ReferenceEquals(_speakerCapture, capture))
+                {
+                    rollback = DetachSpeakerCaptureLocked();
+                }
+                else if (_sessionGeneration == expectedGeneration)
+                {
+                    _speakerReady = false;
+                }
+            }
+
+            if (rollback.Capture is not null || rollback.Device is not null)
+            {
+                DisposeDetachedCapture(rollback);
+            }
+            else
+            {
+                DisposeDetachedCapture(new DetachedCapture(capture, device, IsSpeaker: true));
+            }
+
+            warning = $"Speaker capture unavailable: {ex.Message}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(warning))
+        {
+            WarningOccurred?.Invoke(this, warning);
         }
     }
 
-    private void StartMicCaptureLocked()
+    private void StartMicCapture(long expectedGeneration)
     {
-        DisposeMicCaptureLocked();
+        MMDevice? device = null;
+        WasapiCapture? capture = null;
+        string? warning = null;
+
         try
         {
-            using var enumerator = new MMDeviceEnumerator();
-            MMDevice? device = null;
-            try
-            {
-                device = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications);
-            }
-            catch
-            {
-            }
-
-            if (device is null)
+            using (var enumerator = new MMDeviceEnumerator())
             {
                 try
                 {
-                    device = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Console);
+                    device = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications);
                 }
                 catch
                 {
                 }
+
+                if (device is null)
+                {
+                    try
+                    {
+                        device = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Console);
+                    }
+                    catch
+                    {
+                    }
+                }
             }
 
             if (device is null)
             {
-                _micReady = false;
+                lock (_sync)
+                {
+                    if (_sessionGeneration == expectedGeneration)
+                    {
+                        _micReady = false;
+                    }
+                }
                 return;
             }
 
-            _micDevice = device;
-            _micDeviceName = device.FriendlyName;
-            _micCapture = new WasapiCapture(device);
-            _micResampler = new ChannelResampler(_micCapture.WaveFormat, TargetSampleRate, ChunkSamples);
-            _micCapture.DataAvailable += OnMicDataAvailable;
-            _micCapture.RecordingStopped += OnMicRecordingStopped;
-            _micCapture.StartRecording();
-            _micReady = true;
+            capture = new WasapiCapture(device);
+            var resampler = new ChannelResampler(capture.WaveFormat, TargetSampleRate, ChunkSamples);
+            capture.DataAvailable += OnMicDataAvailable;
+            capture.RecordingStopped += OnMicRecordingStopped;
+
+            DetachedCapture oldCapture;
+            bool installed;
+            lock (_sync)
+            {
+                if (_disposed || _sessionGeneration != expectedGeneration || _state == RecordingState.Idle)
+                {
+                    installed = false;
+                    oldCapture = default;
+                }
+                else
+                {
+                    oldCapture = DetachMicCaptureLocked();
+                    _micDevice = device;
+                    _micDeviceName = device.FriendlyName;
+                    _micCapture = capture;
+                    _micResampler = resampler;
+                    _micReady = true;
+                    installed = true;
+                }
+            }
+
+            if (!installed)
+            {
+                DisposeDetachedCapture(new DetachedCapture(capture, device, IsSpeaker: false));
+                return;
+            }
+
+            DisposeDetachedCapture(oldCapture);
+            capture.StartRecording();
         }
         catch (Exception ex)
         {
-            DisposeMicCaptureLocked();
-            _micReady = false;
-            WarningOccurred?.Invoke(this, $"Microphone capture unavailable: {ex.Message}");
+            DetachedCapture rollback = default;
+            lock (_sync)
+            {
+                if (ReferenceEquals(_micCapture, capture))
+                {
+                    rollback = DetachMicCaptureLocked();
+                }
+                else if (_sessionGeneration == expectedGeneration)
+                {
+                    _micReady = false;
+                }
+            }
+
+            if (rollback.Capture is not null || rollback.Device is not null)
+            {
+                DisposeDetachedCapture(rollback);
+            }
+            else
+            {
+                DisposeDetachedCapture(new DetachedCapture(capture, device, IsSpeaker: false));
+            }
+
+            warning = $"Microphone capture unavailable: {ex.Message}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(warning))
+        {
+            WarningOccurred?.Invoke(this, warning);
         }
     }
 
@@ -681,7 +911,7 @@ public sealed class MeetingAudioRecorder : IDisposable
 
         lock (_sync)
         {
-            if (_state != RecordingState.Recording || _micResampler is null) return;
+            if (_state != RecordingState.Recording || !ReferenceEquals(sender, _micCapture) || _micResampler is null) return;
             var chunks = _micResampler.FeedBytes(e.Buffer, e.BytesRecorded, muted: _micMuted);
             foreach (var chunk in chunks)
             {
@@ -699,7 +929,7 @@ public sealed class MeetingAudioRecorder : IDisposable
 
         lock (_sync)
         {
-            if (_state != RecordingState.Recording || _speakerResampler is null) return;
+            if (_state != RecordingState.Recording || !ReferenceEquals(sender, _speakerCapture) || _speakerResampler is null) return;
             var chunks = _speakerResampler.FeedBytes(e.Buffer, e.BytesRecorded, muted: false);
             foreach (var chunk in chunks)
             {
@@ -773,86 +1003,136 @@ public sealed class MeetingAudioRecorder : IDisposable
 
     private void OnMonitorTick(object? state)
     {
-        RecordingStatusSnapshot? snapshot = null;
-
-        lock (_sync)
+        // 防重入：避免蓝牙耳机切换等 COM 慢调用导致线程池回调堆积
+        if (Interlocked.Exchange(ref _monitorRunning, 1) != 0)
         {
-            if (_state == RecordingState.Idle || _disposed) return;
-
-            _monitorTicks++;
-
-            // 电平平滑衰减（当 WASAPI Loopback 在静音期停止回调时，电平条平滑归零）
-            _micLevel *= 0.72f;
-            _speakerLevel *= 0.72f;
-            if (_micLevel < 0.005f) _micLevel = 0f;
-            if (_speakerLevel < 0.005f) _speakerLevel = 0f;
-
-            // 每 2 秒（10 × 200ms）检查一次活跃播放设备切换与断线自愈（借鉴 fastrepl/anarlog EndpointFollower）
-            if (_state == RecordingState.Recording && _monitorTicks % 10 == 0)
-            {
-                if (!_micReady)
-                {
-                    StartMicCaptureLocked();
-                }
-
-                CheckActiveSpeakerSwitchLocked();
-            }
-
-            snapshot = new RecordingStatusSnapshot(
-                _state,
-                TimeSpan.FromSeconds((double)_writtenFrames / TargetSampleRate),
-                _state == RecordingState.Recording ? _micLevel : 0f,
-                _state == RecordingState.Recording ? _speakerLevel : 0f,
-                _micMuted,
-                _speakerDeviceName,
-                _micDeviceName);
+            return;
         }
 
-        if (snapshot.HasValue)
+        try
         {
-            StatusUpdated?.Invoke(this, snapshot.Value);
+            RecordingStatusSnapshot? snapshot = null;
+            bool shouldCheckDevices = false;
+            bool needMicRetry = false;
+            bool needSpeakerRetry = false;
+            string? currentSpeakerId = null;
+            long generation = 0;
+
+            lock (_sync)
+            {
+                if (_state == RecordingState.Idle || _disposed) return;
+
+                _monitorTicks++;
+
+                // 电平平滑衰减（当 WASAPI Loopback 在静音期停止回调时，电平条平滑归零）
+                _micLevel *= 0.72f;
+                _speakerLevel *= 0.72f;
+                if (_micLevel < 0.005f) _micLevel = 0f;
+                if (_speakerLevel < 0.005f) _speakerLevel = 0f;
+
+                if (_state == RecordingState.Recording && _monitorTicks % 10 == 0)
+                {
+                    shouldCheckDevices = true;
+                    needMicRetry = !_micReady;
+                    needSpeakerRetry = !_speakerReady;
+                    currentSpeakerId = _currentSpeakerDeviceId;
+                    generation = _sessionGeneration;
+                }
+
+                snapshot = new RecordingStatusSnapshot(
+                    _state,
+                    TimeSpan.FromSeconds((double)_writtenFrames / TargetSampleRate),
+                    _state == RecordingState.Recording ? _micLevel : 0f,
+                    _state == RecordingState.Recording ? _speakerLevel : 0f,
+                    _micMuted,
+                    _speakerDeviceName,
+                    _micDeviceName);
+            }
+
+            if (snapshot.HasValue)
+            {
+                StatusUpdated?.Invoke(this, snapshot.Value);
+            }
+
+            // 每 2 秒（10 × 200ms）在锁外做 COM 活跃设备枚举与热切换，绝不阻塞音频帧写入
+            if (shouldCheckDevices)
+            {
+                if (needMicRetry)
+                {
+                    StartMicCapture(generation);
+                }
+
+                CheckActiveSpeakerSwitch(generation, needSpeakerRetry, currentSpeakerId);
+            }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _monitorRunning, 0);
         }
     }
 
-    private void CheckActiveSpeakerSwitchLocked()
+    private void CheckActiveSpeakerSwitch(long expectedGeneration, bool needSpeakerRetry, string? currentSpeakerId)
     {
+        MMDevice? candidate = null;
         try
         {
-            using var candidate = FindBestRenderDevice();
+            candidate = FindBestRenderDevice();
             if (candidate is null) return;
 
-            if (!_speakerReady)
+            if (needSpeakerRetry)
             {
-                StartSpeakerCaptureLocked();
+                var dev = candidate;
+                candidate = null;
+                StartSpeakerCapture(expectedGeneration, dev);
                 return;
             }
 
-            if (string.Equals(candidate.ID, _currentSpeakerDeviceId, StringComparison.OrdinalIgnoreCase))
+            bool shouldSwitch = false;
+            lock (_sync)
             {
-                _pendingSpeakerDeviceId = null;
-                _pendingSpeakerConfirmCount = 0;
-                return;
+                if (_disposed || _sessionGeneration != expectedGeneration || _state != RecordingState.Recording)
+                {
+                    return;
+                }
+
+                if (string.Equals(candidate.ID, currentSpeakerId, StringComparison.OrdinalIgnoreCase))
+                {
+                    _pendingSpeakerDeviceId = null;
+                    _pendingSpeakerConfirmCount = 0;
+                    return;
+                }
+
+                if (string.Equals(_pendingSpeakerDeviceId, candidate.ID, StringComparison.OrdinalIgnoreCase))
+                {
+                    _pendingSpeakerConfirmCount++;
+                }
+                else
+                {
+                    _pendingSpeakerDeviceId = candidate.ID;
+                    _pendingSpeakerConfirmCount = 1;
+                }
+
+                if (_pendingSpeakerConfirmCount >= EndpointSwitchConfirmations)
+                {
+                    _pendingSpeakerDeviceId = null;
+                    _pendingSpeakerConfirmCount = 0;
+                    shouldSwitch = true;
+                }
             }
 
-            if (string.Equals(_pendingSpeakerDeviceId, candidate.ID, StringComparison.OrdinalIgnoreCase))
+            if (shouldSwitch)
             {
-                _pendingSpeakerConfirmCount++;
-            }
-            else
-            {
-                _pendingSpeakerDeviceId = candidate.ID;
-                _pendingSpeakerConfirmCount = 1;
-            }
-
-            if (_pendingSpeakerConfirmCount >= EndpointSwitchConfirmations)
-            {
-                _pendingSpeakerDeviceId = null;
-                _pendingSpeakerConfirmCount = 0;
-                StartSpeakerCaptureLocked();
+                var dev = candidate;
+                candidate = null;
+                StartSpeakerCapture(expectedGeneration, dev);
             }
         }
         catch
         {
+        }
+        finally
+        {
+            try { candidate?.Dispose(); } catch { }
         }
     }
 
@@ -860,13 +1140,16 @@ public sealed class MeetingAudioRecorder : IDisposable
     /// 借鉴 fastrepl/anarlog 的 render_device_in_use：
     /// 优先选择当前有外部活跃音频会话（如 Teams / Zoom / 浏览器会议）的播放设备；
     /// 若默认播放设备本身正在发声，则直接用默认设备。
+    /// 严格释放所有非返回的 MMDevice COM 对象，避免长期会议轮询泄漏句柄。
     /// </summary>
     private static MMDevice? FindBestRenderDevice()
     {
+        MMDevice? defaultDevice = null;
+        MMDevice? chosen = null;
+
         try
         {
             using var enumerator = new MMDeviceEnumerator();
-            MMDevice? defaultDevice = null;
             try
             {
                 defaultDevice = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
@@ -877,51 +1160,74 @@ public sealed class MeetingAudioRecorder : IDisposable
 
             if (defaultDevice is not null && HasForeignActiveAudioSession(defaultDevice))
             {
-                return defaultDevice;
+                var result = defaultDevice;
+                defaultDevice = null;
+                return result;
             }
 
             var selfPid = (uint)Environment.ProcessId;
             var activeDevices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
             foreach (var dev in activeDevices)
             {
+                if (chosen is not null)
+                {
+                    try { dev.Dispose(); } catch { }
+                    continue;
+                }
+
                 if (defaultDevice is not null && string.Equals(dev.ID, defaultDevice.ID, StringComparison.OrdinalIgnoreCase))
                 {
-                    dev.Dispose();
+                    try { dev.Dispose(); } catch { }
                     continue;
                 }
 
                 if (HasForeignActiveAudioSession(dev, selfPid))
                 {
-                    defaultDevice?.Dispose();
-                    return dev;
+                    chosen = dev;
                 }
-
-                dev.Dispose();
+                else
+                {
+                    try { dev.Dispose(); } catch { }
+                }
             }
 
-            return defaultDevice;
+            if (chosen is not null)
+            {
+                try { defaultDevice?.Dispose(); } catch { }
+                defaultDevice = null;
+                var result = chosen;
+                chosen = null;
+                return result;
+            }
+
+            var fallback = defaultDevice;
+            defaultDevice = null;
+            return fallback;
         }
         catch
         {
+            try { chosen?.Dispose(); } catch { }
+            try { defaultDevice?.Dispose(); } catch { }
             return null;
         }
     }
 
     private static bool HasForeignActiveAudioSession(MMDevice device, uint? selfPidOverride = null)
     {
+        var found = false;
         try
         {
             var selfPid = selfPidOverride ?? (uint)Environment.ProcessId;
             var sessions = device.AudioSessionManager.Sessions;
             for (var i = 0; i < sessions.Count; i++)
             {
-                var session = sessions[i];
-                if (session.State == AudioSessionState.AudioSessionStateActive)
+                using var session = sessions[i];
+                if (!found && session.State == AudioSessionState.AudioSessionStateActive)
                 {
                     var pid = session.GetProcessID;
                     if (pid != 0 && pid != selfPid)
                     {
-                        return true;
+                        found = true;
                     }
                 }
             }
@@ -930,7 +1236,7 @@ public sealed class MeetingAudioRecorder : IDisposable
         {
         }
 
-        return false;
+        return found;
     }
 
     private static string TryCompressToSingleM4a(string wavPath)
@@ -984,55 +1290,48 @@ public sealed class MeetingAudioRecorder : IDisposable
         StatusUpdated?.Invoke(this, GetSnapshot());
     }
 
-    private void StopCapturesLocked()
+    private DetachedCapture DetachMicCaptureLocked()
     {
-        DisposeMicCaptureLocked();
-        DisposeSpeakerCaptureLocked();
-    }
-
-    private void CleanupCaptureLocked()
-    {
-        StopCapturesLocked();
-        try
-        {
-            _wavWriter?.Dispose();
-        }
-        catch
-        {
-        }
-        _wavWriter = null;
-    }
-
-    private void DisposeMicCaptureLocked()
-    {
-        if (_micCapture is not null)
-        {
-            _micCapture.DataAvailable -= OnMicDataAvailable;
-            _micCapture.RecordingStopped -= OnMicRecordingStopped;
-            try { _micCapture.StopRecording(); } catch { }
-            try { _micCapture.Dispose(); } catch { }
-            _micCapture = null;
-        }
-
-        try { _micDevice?.Dispose(); } catch { }
+        var cap = _micCapture;
+        var dev = _micDevice;
+        _micCapture = null;
         _micDevice = null;
         _micResampler = null;
+        _micReady = false;
+        return new DetachedCapture(cap, dev, IsSpeaker: false);
     }
 
-    private void DisposeSpeakerCaptureLocked()
+    private DetachedCapture DetachSpeakerCaptureLocked()
     {
-        if (_speakerCapture is not null)
-        {
-            _speakerCapture.DataAvailable -= OnSpeakerDataAvailable;
-            _speakerCapture.RecordingStopped -= OnSpeakerRecordingStopped;
-            try { _speakerCapture.StopRecording(); } catch { }
-            try { _speakerCapture.Dispose(); } catch { }
-            _speakerCapture = null;
-        }
-
-        try { _speakerDevice?.Dispose(); } catch { }
+        var cap = _speakerCapture;
+        var dev = _speakerDevice;
+        _speakerCapture = null;
         _speakerDevice = null;
         _speakerResampler = null;
+        _speakerReady = false;
+        return new DetachedCapture(cap, dev, IsSpeaker: true);
+    }
+
+    private void DisposeDetachedCapture(DetachedCapture detached)
+    {
+        if (detached.Capture is not null)
+        {
+            if (detached.IsSpeaker)
+            {
+                detached.Capture.DataAvailable -= OnSpeakerDataAvailable;
+                detached.Capture.RecordingStopped -= OnSpeakerRecordingStopped;
+            }
+            else
+            {
+                detached.Capture.DataAvailable -= OnMicDataAvailable;
+                detached.Capture.RecordingStopped -= OnMicRecordingStopped;
+            }
+
+            try { detached.Capture.StopRecording(); } catch { }
+            try { detached.Capture.Dispose(); } catch { }
+        }
+
+        try { detached.Device?.Dispose(); } catch { }
     }
 
     private static void TryDeleteFile(string? path)

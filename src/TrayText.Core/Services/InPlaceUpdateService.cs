@@ -243,6 +243,52 @@ public static class InPlaceUpdateService
         return proc is not null;
     }
 
+    /// <summary>
+    /// 校验提权原地替换的目标路径：必须为绝对路径、位于非 Windows 系统目录下、且文件名必须为 TrayText.exe 或 TrayText-*.exe（兼容 Lite 单文件命名）。
+    /// </summary>
+    public static bool IsAllowedTargetExecutablePath(string? targetExePath)
+    {
+        if (string.IsNullOrWhiteSpace(targetExePath))
+        {
+            return false;
+        }
+
+        var trimmed = targetExePath.Trim().Trim('"');
+        if (!Path.IsPathRooted(trimmed))
+        {
+            return false;
+        }
+
+        string fullTarget;
+        try
+        {
+            fullTarget = Path.GetFullPath(trimmed);
+        }
+        catch
+        {
+            return false;
+        }
+
+        var fileName = Path.GetFileName(fullTarget);
+        var isTrayTextName =
+            string.Equals(fileName, MainExeFileName, StringComparison.OrdinalIgnoreCase) ||
+            (fileName.StartsWith("TrayText-", StringComparison.OrdinalIgnoreCase) &&
+             fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase));
+
+        if (!isTrayTextName)
+        {
+            return false;
+        }
+
+        var windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (!string.IsNullOrWhiteSpace(windowsDir) && IsPathWithinDirectory(fullTarget, windowsDir))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
     public static bool TryParseElevatedApplyArgs(string[]? args, out int oldProcessId, out string targetExePath)
     {
         oldProcessId = 0;
@@ -260,8 +306,7 @@ public static class InPlaceUpdateService
                 !string.IsNullOrWhiteSpace(args[i + 2]))
             {
                 var candidate = args[i + 2].Trim().Trim('"');
-                if (Path.IsPathRooted(candidate) &&
-                    candidate.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                if (IsAllowedTargetExecutablePath(candidate))
                 {
                     targetExePath = candidate;
                     return true;
@@ -298,9 +343,9 @@ public static class InPlaceUpdateService
             return false;
         }
 
-        if (!Path.IsPathRooted(targetExePath) || !targetExePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        if (!IsAllowedTargetExecutablePath(targetExePath))
         {
-            errorMessage = "Target path must be a rooted .exe file.";
+            errorMessage = "Target path must be a rooted TrayText executable outside the Windows system directory.";
             return false;
         }
 
@@ -349,10 +394,14 @@ public static class InPlaceUpdateService
 
         TryDeleteFile(backupPath);
 
-        // 通过 explorer.exe 以普通用户权限拉起新版程序，避免重启后长期处于管理员权限
+        // 通过 Windows 目录下的绝对路径 explorer.exe 以普通用户权限拉起新版程序，避免重启后长期处于管理员权限
         try
         {
-            var psi = new ProcessStartInfo("explorer.exe", QuoteWindowsArgument(fullTarget))
+            var windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            var explorerPath = !string.IsNullOrWhiteSpace(windowsDir)
+                ? Path.Combine(windowsDir, "explorer.exe")
+                : "explorer.exe";
+            var psi = new ProcessStartInfo(explorerPath, QuoteWindowsArgument(fullTarget))
             {
                 UseShellExecute = false
             };
@@ -536,6 +585,21 @@ public static class InPlaceUpdateService
             if (!download.Success || string.IsNullOrWhiteSpace(download.LocalFilePath))
             {
                 return new InPlaceUpdatePlan(false, download.Message, currentExePath, null, effectiveStagingDir, isZip, requiresElevation);
+            }
+
+            if (!download.ChecksumVerified)
+            {
+                CleanupStagingDirectory(effectiveStagingDir);
+                return new InPlaceUpdatePlan(
+                    false,
+                    en
+                        ? "In-place update aborted: SHA256SUMS.txt verification is required before replacing the executable."
+                        : "为保障安全，已中止原地升级：该版本缺少有效的 SHA256SUMS.txt 校验记录。",
+                    currentExePath,
+                    null,
+                    effectiveStagingDir,
+                    isZip,
+                    requiresElevation);
             }
 
             cancellationToken.ThrowIfCancellationRequested();

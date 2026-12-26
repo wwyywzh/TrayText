@@ -1652,7 +1652,13 @@ internal static class Program
                     "Self-overwrite must be rejected");
                 AssertTrue(!string.IsNullOrWhiteSpace(selfErr), "Error message must explain self-overwrite rejection");
 
-                var targetExe = Path.Combine(tempDir, "Target.exe");
+                var evilExe = Path.Combine(tempDir, "Target.exe");
+                AssertTrue(
+                    !InPlaceUpdateService.ExecuteElevatedApply(fakeExe, 999999, evilExe, out var nameErr, enforceFallbackStagingDir: false),
+                    "Arbitrary non-TrayText executable name must be rejected");
+                AssertTrue(!string.IsNullOrWhiteSpace(nameErr), "Error message must explain target name rejection");
+
+                var targetExe = Path.Combine(tempDir, "TrayText-v1.0.9-win-x64-lite.exe");
                 AssertTrue(
                     !InPlaceUpdateService.ExecuteElevatedApply(fakeExe, 999999, targetExe, out var dirErr, enforceFallbackStagingDir: true),
                     "Outside staging dir must be rejected when enforceFallbackStagingDir is true");
@@ -2255,8 +2261,8 @@ internal static class Program
                 AssertEqual("Bearer xai-stt-key", xaiAuth);
                 AssertTrue(xaiBody is not null, "xAI body must be captured");
                 var modelIdx = IndexOfFormField(xaiBody!, "model");
-                var diarizeIdx = IndexOfFormField(xaiBody, "diarize");
-                var fileIdx = IndexOfFormField(xaiBody, "file");
+                var diarizeIdx = IndexOfFormField(xaiBody!, "diarize");
+                var fileIdx = IndexOfFormField(xaiBody!, "file");
                 AssertTrue(modelIdx >= 0 && diarizeIdx >= 0 && fileIdx > modelIdx && fileIdx > diarizeIdx,
                     $"xAI multipart must place file field last (model={modelIdx}, diarize={diarizeIdx}, file={fileIdx})");
                 AssertEqual("xAI Grok voice transcript ok", xaiText);
@@ -2287,6 +2293,162 @@ internal static class Program
                 cts.Cancel();
                 server.Stop();
                 try { await serverTask.WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
+            }
+        });
+
+        // 22. Security Hardening, STT HTML/Error Rejection, History Concurrency, Settings Backup & Same-Path Export
+        await RunTest("Security Hardening, STT HTML/Error Rejection, History Concurrency & Settings Backup", async () =>
+        {
+            // A. Elevated apply target executable name & Windows directory boundary
+            AssertTrue(InPlaceUpdateService.IsAllowedTargetExecutablePath(@"C:\traytext\TrayText.exe"), "TrayText.exe must be allowed");
+            AssertTrue(InPlaceUpdateService.IsAllowedTargetExecutablePath(@"C:\traytext\TrayText-v1.0.9-win-x64-lite.exe"), "TrayText-*.exe Lite build must be allowed");
+            AssertTrue(!InPlaceUpdateService.IsAllowedTargetExecutablePath(@"C:\traytext\notepad.exe"), "Non-TrayText .exe must be rejected");
+            var winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            if (!string.IsNullOrWhiteSpace(winDir))
+            {
+                AssertTrue(!InPlaceUpdateService.IsAllowedTargetExecutablePath(Path.Combine(winDir, "System32", "TrayText.exe")),
+                    "Windows system directory must be rejected even for TrayText.exe");
+            }
+
+            // B. UpdateService.IsSafeWebUrl enforces HTTPS in production while permitting loopback HTTP
+            AssertTrue(UpdateService.IsSafeWebUrl("https://github.com/wwyywzh/TrayText"), "HTTPS allowed");
+            AssertTrue(UpdateService.IsSafeWebUrl("http://127.0.0.1:18080/releases/latest"), "Loopback HTTP allowed for local tests");
+            AssertTrue(!UpdateService.IsSafeWebUrl("http://example.com/TrayText.exe"), "Non-loopback plaintext HTTP must be rejected");
+
+            // C. Dynamic AppUserAgent
+            AssertTrue(ProxyHttpClientFactory.AppUserAgent.StartsWith("TrayText/", StringComparison.Ordinal),
+                "AppUserAgent must start with TrayText/");
+
+            // D. STT client rejects HTTP 200 HTML pages & embedded JSON errors
+            var htmlPort = GetFreePort();
+            using var htmlServer = new HttpListener();
+            htmlServer.Prefixes.Add($"http://127.0.0.1:{htmlPort}/");
+            htmlServer.Start();
+            using var htmlCts = new CancellationTokenSource();
+            var htmlTask = Task.Run(async () =>
+            {
+                while (!htmlCts.IsCancellationRequested)
+                {
+                    HttpListenerContext ctx;
+                    try { ctx = await htmlServer.GetContextAsync(); }
+                    catch { break; }
+
+                    var body = "<!DOCTYPE html><html><body>SSO Login Required</body></html>";
+                    var bytes = Encoding.UTF8.GetBytes(body);
+                    ctx.Response.ContentType = "text/html; charset=utf-8";
+                    await ctx.Response.OutputStream.WriteAsync(bytes);
+                    ctx.Response.Close();
+                }
+            });
+
+            try
+            {
+                var sttClient = new AudioTranscriptionClient();
+                var dgHtmlSettings = new AppSettings
+                {
+                    ProxyMode = ProxyMode.Direct,
+                    UiLanguage = "en-US",
+                    SttProvider = SttProvider.Deepgram,
+                    SttBaseUrl = $"http://127.0.0.1:{htmlPort}/v1",
+                    SttApiKey = "dg-key"
+                };
+                var dgRes = await sttClient.TestConnectionAndListModelsAsync(dgHtmlSettings, CancellationToken.None);
+                AssertTrue(!dgRes.Success, "Deepgram test must reject 200 HTML login page");
+
+                var mistralHtmlSettings = new AppSettings
+                {
+                    ProxyMode = ProxyMode.Direct,
+                    UiLanguage = "en-US",
+                    SttProvider = SttProvider.Mistral,
+                    SttBaseUrl = $"http://127.0.0.1:{htmlPort}/v1",
+                    SttApiKey = "m-key"
+                };
+                var mistralRes = await sttClient.TestConnectionAndListModelsAsync(mistralHtmlSettings, CancellationToken.None);
+                AssertTrue(!mistralRes.Success, "Mistral STT test must reject 200 HTML login page");
+
+                var threwHtml = false;
+                try { _ = AudioTranscriptionClient.ParseGenericTranscriptJson("<!DOCTYPE html><html>login</html>", TimeSpan.Zero, true); }
+                catch (OpenAiClientException) { threwHtml = true; }
+                AssertTrue(threwHtml, "ParseGenericTranscriptJson must reject 200 HTML");
+
+                var threwEmbedded = false;
+                try { _ = AudioTranscriptionClient.ParseGenericTranscriptJson("{\"error\":{\"message\":\"quota exceeded\"}}", TimeSpan.Zero, true); }
+                catch (OpenAiClientException ex) { threwEmbedded = ex.Message.Contains("quota exceeded"); }
+                AssertTrue(threwEmbedded, "ParseGenericTranscriptJson must throw on HTTP 200 embedded error");
+            }
+            finally
+            {
+                htmlCts.Cancel();
+                htmlServer.Stop();
+                try { await htmlTask.WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
+            }
+
+            // E. HistoryService concurrent RemoveAsync + AddRecordAsync preserves newly added record on disk
+            var histDir = Path.Combine(Path.GetTempPath(), "TrayTextHistRace_" + Guid.NewGuid().ToString("N")[..8]);
+            try
+            {
+                using (var hist = new HistoryService(histDir))
+                {
+                    var r1 = await hist.AddRecordAsync(new HistoryEntry { Id = "id-1", InputText = "first", OutputText = "out-1" }, 20, true);
+                    var r2 = await hist.AddRecordAsync(new HistoryEntry { Id = "id-2", InputText = "second", OutputText = "out-2" }, 20, true);
+                    AssertTrue(r1.Success && r2.Success, "Seed history entries must succeed");
+
+                    var removeTask = hist.RemoveAsync("id-1", persistHistory: true);
+                    var addTask = hist.AddRecordAsync(new HistoryEntry { Id = "id-3", InputText = "third-concurrent", OutputText = "out-3" }, 20, true);
+                    await Task.WhenAll(removeTask, addTask);
+                    AssertTrue(removeTask.Result.Success && addTask.Result.Success, "Concurrent remove and add must succeed");
+                }
+
+                using (var verifyHist = new HistoryService(histDir))
+                {
+                    var reloaded = verifyHist.Load(20, true);
+                    AssertTrue(reloaded.Any(e => e.Id == "id-3"), "Concurrently added id-3 must be persisted on disk");
+                    AssertTrue(reloaded.Any(e => e.Id == "id-2"), "Existing id-2 must remain on disk");
+                    AssertTrue(!reloaded.Any(e => e.Id == "id-1"), "Removed id-1 must not remain on disk");
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(histDir)) Directory.Delete(histDir, true);
+            }
+
+            // F. SettingsService backs up corrupted settings.json instead of silently losing it
+            var corruptDir = Path.Combine(Path.GetTempPath(), "TrayTextCorruptCfg_" + Guid.NewGuid().ToString("N")[..8]);
+            try
+            {
+                Directory.CreateDirectory(corruptDir);
+                var cfgSvc = new SettingsService(corruptDir);
+                File.WriteAllText(cfgSvc.SettingsFilePath, "{corrupt json not valid");
+                var fallback = cfgSvc.LoadSettings();
+                AssertTrue(fallback is not null, "Corrupted settings must fall back safely");
+                AssertTrue(!string.IsNullOrWhiteSpace(cfgSvc.LastLoadWarning), "LastLoadWarning must be populated");
+                var backups = Directory.GetFiles(corruptDir, "settings.json.corrupt.*");
+                AssertEqual(1, backups.Length, "Corrupted settings.json must be backed up before fallback");
+            }
+            finally
+            {
+                if (Directory.Exists(corruptDir)) Directory.Delete(corruptDir, true);
+            }
+
+            // G. Same-path WAV export in MeetingAudioRecorder succeeds without IOException
+            var expDir = Path.Combine(Path.GetTempPath(), "TrayTextExportSame_" + Guid.NewGuid().ToString("N")[..8]);
+            try
+            {
+                Directory.CreateDirectory(expDir);
+                var wavPath = Path.Combine(expDir, "sample.wav");
+                using (var writer = new NAudio.Wave.WaveFileWriter(wavPath, new NAudio.Wave.WaveFormat(16000, 16, 2)))
+                {
+                    var samples = new byte[1600 * 4];
+                    writer.Write(samples, 0, samples.Length);
+                }
+
+                await MeetingAudioRecorder.ExportAudioAsync(wavPath, wavPath, AudioExportMode.LosslessWav);
+                AssertTrue(File.Exists(wavPath) && new FileInfo(wavPath).Length > 44,
+                    "Same-path WAV export must overwrite safely via temp file");
+            }
+            finally
+            {
+                if (Directory.Exists(expDir)) Directory.Delete(expDir, true);
             }
         });
 

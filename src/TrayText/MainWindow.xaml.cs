@@ -66,7 +66,8 @@ public partial class MainWindow : Window
     private string? _lastDiffSourceText;
     private bool _isExiting;
     private bool _isStreaming;
-    private bool _outputDirty;
+    private volatile bool _outputDirty;
+    private DateTime _lastDiffRenderUtc = DateTime.MinValue;
     private bool _shownTrayTipThisSession;
     private bool _hotKeyAttached;
     private bool _initialSetupChecked;
@@ -82,8 +83,22 @@ public partial class MainWindow : Window
     private RecordingState _lastReportedRecordingState = RecordingState.Idle;
     private int _imageLoadGeneration;
 
+    public bool IsRecordingActive => _audioRecorder.IsActive || _isStoppingRecording;
+
     public event EventHandler<TrayBalloonArgs>? TrayBalloonRequested;
     public event EventHandler<RecordingState>? RecordingStateChanged;
+
+    public void ReportUnhandledError(string message)
+    {
+        if (_isExiting) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!_isExiting)
+            {
+                SetStatus(L.Format("Main.Failed", string.IsNullOrWhiteSpace(message) ? "Unexpected error" : message), isError: true);
+            }
+        });
+    }
 
     public MainWindow(
         SettingsService settingsService,
@@ -132,7 +147,14 @@ public partial class MainWindow : Window
         ApplyLocalization();
         ApplySettingsToUi();
         RebuildActionButtons();
-        SetStatus(L.Get("Main.Ready"));
+        if (!string.IsNullOrWhiteSpace(_settingsService.LastLoadWarning))
+        {
+            SetStatus(L.Format("Main.Failed", _settingsService.LastLoadWarning), isError: true);
+        }
+        else
+        {
+            SetStatus(L.Get("Main.Ready"));
+        }
     }
 
     private void OnThemeChanged(object? sender, EventArgs e)
@@ -449,9 +471,16 @@ public partial class MainWindow : Window
 
     private async void UpdateBadgeButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_availableUpdate is not null)
+        try
         {
-            await StartInlineUpdateAsync(_availableUpdate);
+            if (_availableUpdate is not null)
+            {
+                await StartInlineUpdateAsync(_availableUpdate);
+            }
+        }
+        catch (Exception ex)
+        {
+            SetStatus(L.Format("Main.Failed", ex.Message), isError: true);
         }
     }
 
@@ -464,6 +493,12 @@ public partial class MainWindow : Window
     {
         if (_isUpdatingInPlace)
         {
+            return;
+        }
+
+        if (IsRecordingActive)
+        {
+            SetStatus(L.Get("Main.UpdateBlockedRecording"), isError: true);
             return;
         }
 
@@ -1212,7 +1247,7 @@ public partial class MainWindow : Window
         HideVisionWarning();
     }
 
-    private void FlushOutputToUi()
+    private void FlushOutputToUi(bool forceDiff = false)
     {
         string answer;
         string reasoning;
@@ -1239,6 +1274,15 @@ public partial class MainWindow : Window
 
         if (_showDiff)
         {
+            var now = DateTime.UtcNow;
+            if (!forceDiff && _isStreaming && (now - _lastDiffRenderUtc).TotalMilliseconds < 350)
+            {
+                // 流式输出期间对 O(N×M) LCS Diff 降频，避免每 65ms 触发高频大数组分配
+                _outputDirty = true;
+                return;
+            }
+
+            _lastDiffRenderUtc = now;
             MarkdownViewer.Document = DiffFlowRenderer.Render(_lastDiffSourceText ?? InputTextBox.Text, answer);
         }
         else if (_settings.RenderMarkdown)
@@ -1249,6 +1293,7 @@ public partial class MainWindow : Window
 
     private void SetStreamingState(bool streaming, string status, bool isError = false)
     {
+        var wasStreaming = _isStreaming;
         _isStreaming = streaming;
         CancelButton.Visibility = streaming ? Visibility.Visible : Visibility.Collapsed;
         UploadImageButton.IsEnabled = !streaming;
@@ -1262,6 +1307,10 @@ public partial class MainWindow : Window
         RemoveAudioButton.IsEnabled = !streaming && !_isStoppingRecording;
         SetStatus(status, isError, isBusy: streaming);
         RebuildActionButtons();
+        if (wasStreaming && !streaming && _showDiff)
+        {
+            FlushOutputToUi(forceDiff: true);
+        }
     }
 
     private void SetStatus(string text, bool isError = false, bool isBusy = false)
@@ -2103,7 +2152,7 @@ public partial class MainWindow : Window
 
         if (loaded is null)
         {
-            SetStatus(L.Get("Main.Failed"), isError: true);
+            SetStatus(L.Get("Main.AudioLoadFailed"), isError: true);
             return;
         }
 
@@ -2183,20 +2232,27 @@ public partial class MainWindow : Window
             return;
         }
 
-        var dlg = new OpenFileDialog
+        try
         {
-            Title = L.Get("Main.ImageFileDialogTitle"),
-            Filter = L.Get("Main.ImageFileDialogFilter"),
-            CheckFileExists = true,
-            Multiselect = false
-        };
+            var dlg = new OpenFileDialog
+            {
+                Title = L.Get("Main.ImageFileDialogTitle"),
+                Filter = L.Get("Main.ImageFileDialogFilter"),
+                CheckFileExists = true,
+                Multiselect = false
+            };
 
-        if (dlg.ShowDialog(this) != true)
-        {
-            return;
+            if (dlg.ShowDialog(this) != true)
+            {
+                return;
+            }
+
+            await LoadAndAttachImageFileAsync(dlg.FileName);
         }
-
-        await LoadAndAttachImageFileAsync(dlg.FileName);
+        catch (Exception ex)
+        {
+            SetStatus(L.Format("Main.Failed", ex.Message), isError: true);
+        }
     }
 
     private async Task LoadAndAttachImageFileAsync(string filePath)
@@ -2218,7 +2274,9 @@ public partial class MainWindow : Window
         {
             if (reportError)
             {
-                SetStatus(result.ErrorMessage ?? L.Get("Main.Failed"), isError: true);
+                SetStatus(
+                    result.ErrorMessage ?? L.Format("Main.Failed", L.IsEnglish ? "Unknown error" : "未知错误"),
+                    isError: true);
             }
 
             return;
@@ -2261,17 +2319,24 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (TryGetDroppedAudioFile(e.Data, out var audioPath) && audioPath is not null)
+        try
         {
-            e.Handled = true;
-            await LoadAndAttachAudioFileAsync(audioPath);
-            return;
-        }
+            if (TryGetDroppedAudioFile(e.Data, out var audioPath) && audioPath is not null)
+            {
+                e.Handled = true;
+                await LoadAndAttachAudioFileAsync(audioPath);
+                return;
+            }
 
-        if (TryGetDroppedImageFile(e.Data, out var filePath) && filePath is not null)
+            if (TryGetDroppedImageFile(e.Data, out var filePath) && filePath is not null)
+            {
+                e.Handled = true;
+                await LoadAndAttachImageFileAsync(filePath);
+            }
+        }
+        catch (Exception ex)
         {
-            e.Handled = true;
-            await LoadAndAttachImageFileAsync(filePath);
+            SetStatus(L.Format("Main.Failed", ex.Message), isError: true);
         }
     }
 

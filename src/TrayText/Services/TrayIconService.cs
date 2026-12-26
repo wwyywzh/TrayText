@@ -137,7 +137,7 @@ public sealed class TrayIconService : IDisposable
         {
         }
 
-        return Drawing.SystemIcons.Application;
+        return (Drawing.Icon)Drawing.SystemIcons.Application.Clone();
     }
 
     private static Drawing.Icon CreateRecordingBadgeIcon(Drawing.Icon baseIcon)

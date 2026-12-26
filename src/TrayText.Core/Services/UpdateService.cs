@@ -40,9 +40,18 @@ public sealed class UpdateService
     public static bool IsSafeWebUrl(string? url)
     {
         if (string.IsNullOrWhiteSpace(url)) return false;
-        return Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) &&
-               (uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
-                uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase));
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri))
+        {
+            return false;
+        }
+
+        if (uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // 仅允许本地回环地址使用明文 HTTP（供自动化本地测试使用），生产环境一律强制 HTTPS
+        return uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) && uri.IsLoopback;
     }
 
     public static bool IsSafeAssetFileName(string? name)
@@ -330,7 +339,7 @@ public sealed class UpdateService
                     sumCts.CancelAfter(idleTimeout);
 
                     using var sumReq = new HttpRequestMessage(HttpMethod.Get, checksumAsset.DownloadUrl);
-                    sumReq.Headers.UserAgent.ParseAdd("TrayText/1.0");
+                    sumReq.Headers.UserAgent.ParseAdd(ProxyHttpClientFactory.AppUserAgent);
                     HttpResponseMessage sumResp;
                     try
                     {
@@ -377,7 +386,7 @@ public sealed class UpdateService
                 headerCts.CancelAfter(idleTimeout);
 
                 using var req = new HttpRequestMessage(HttpMethod.Get, targetAsset.DownloadUrl);
-                req.Headers.UserAgent.ParseAdd("TrayText/1.0");
+                req.Headers.UserAgent.ParseAdd(ProxyHttpClientFactory.AppUserAgent);
                 using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, headerCts.Token);
                 if (!resp.IsSuccessStatusCode)
                 {

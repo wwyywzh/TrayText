@@ -831,6 +831,11 @@ public partial class SettingsWindow : Window
                 ModelComboBox.Text = string.IsNullOrWhiteSpace(currentText) ? _cachedModels[0] : currentText;
             }
         }
+        catch (Exception ex)
+        {
+            TestResultText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+            TestResultText.Text = ex.Message;
+        }
         finally
         {
             TestConnectionButton.IsEnabled = true;
@@ -1059,6 +1064,11 @@ public partial class SettingsWindow : Window
                 UpdateOcrResolvedUrlPreview();
             }
         }
+        catch (Exception ex)
+        {
+            OcrTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+            OcrTestResultText.Text = ex.Message;
+        }
         finally
         {
             TestOcrConnectionButton.IsEnabled = true;
@@ -1283,6 +1293,11 @@ public partial class SettingsWindow : Window
                 SttModelComboBox.Text = string.IsNullOrWhiteSpace(currentText) ? _sttCachedModels[0] : currentText;
                 UpdateSttResolvedUrlPreview();
             }
+        }
+        catch (Exception ex)
+        {
+            SttTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+            SttTestResultText.Text = ex.Message;
         }
         finally
         {
@@ -1599,6 +1614,11 @@ public partial class SettingsWindow : Window
                 ViewUpdateButton.Visibility = Visibility.Visible;
             }
         }
+        catch (Exception ex)
+        {
+            UpdateStatusText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+            UpdateStatusText.Text = ex.Message;
+        }
         finally
         {
             CheckUpdatesButton.IsEnabled = true;
@@ -1616,6 +1636,14 @@ public partial class SettingsWindow : Window
         }
 
         if (DiscoveredUpdate is null) return;
+
+        if (Owner is MainWindow mainWin && mainWin.IsRecordingActive)
+        {
+            UpdateStatusText.Visibility = Visibility.Visible;
+            UpdateStatusText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+            UpdateStatusText.Text = L.Get("Main.UpdateBlockedRecording");
+            return;
+        }
 
         var preferStandalone = UpdateService.DetectIsStandaloneBuild();
         var asset = UpdateService.SelectPreferredAsset(DiscoveredUpdate.Assets, preferStandalone);
@@ -1701,6 +1729,12 @@ public partial class SettingsWindow : Window
             {
                 Application.Current?.Shutdown(0);
             }
+        }
+        catch (Exception ex)
+        {
+            handoffStarted = false;
+            UpdateStatusText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+            UpdateStatusText.Text = ex.Message;
         }
         finally
         {

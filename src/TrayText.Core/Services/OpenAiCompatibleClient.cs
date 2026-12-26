@@ -24,6 +24,7 @@ public sealed class OpenAiClientException(
 public sealed class OpenAiCompatibleClient : IDisposable
 {
     private readonly object _clientLock = new();
+    private readonly List<HttpClient> _retiredClients = [];
     private HttpClient? _httpClient;
     private string? _clientFingerprint;
 
@@ -934,7 +935,12 @@ public sealed class OpenAiCompatibleClient : IDisposable
             var old = _httpClient;
             _httpClient = created;
             _clientFingerprint = fingerprint;
-            old?.Dispose();
+            if (old is not null)
+            {
+                // 不立即 Dispose 正在进行流式请求的旧客户端，避免中断在途请求，待整机退出统一回收
+                _retiredClients.Add(old);
+            }
+
             return created;
         }
     }
@@ -948,7 +954,7 @@ public sealed class OpenAiCompatibleClient : IDisposable
 
         request.Headers.Accept.Clear();
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(acceptSse ? "text/event-stream" : "application/json"));
-        request.Headers.UserAgent.ParseAdd("TrayText/1.0");
+        request.Headers.UserAgent.ParseAdd(ProxyHttpClientFactory.AppUserAgent);
 
         var host = request.RequestUri?.Host ?? string.Empty;
         if (host.Contains("openrouter.ai", StringComparison.OrdinalIgnoreCase))
@@ -1526,6 +1532,12 @@ public sealed class OpenAiCompatibleClient : IDisposable
         {
             _httpClient?.Dispose();
             _httpClient = null;
+            foreach (var retired in _retiredClients)
+            {
+                try { retired.Dispose(); } catch { }
+            }
+
+            _retiredClients.Clear();
         }
     }
 }

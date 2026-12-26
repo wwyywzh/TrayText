@@ -17,6 +17,9 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
+        TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+
         // 纯文本与表单工具无需加载整套 Direct3D9 显卡驱动/着色器编译栈，可大幅降低常驻内存与线程数
         RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
 
@@ -131,8 +134,27 @@ public partial class App : Application
         Shutdown(0);
     }
 
+    private void OnDispatcherUnhandledException(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e)
+    {
+        e.Handled = true;
+        try
+        {
+            _mainWindow?.ReportUnhandledError(e.Exception.Message);
+        }
+        catch
+        {
+        }
+    }
+
+    private static void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
+    {
+        e.SetObserved();
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
+        DispatcherUnhandledException -= OnDispatcherUnhandledException;
+        TaskScheduler.UnobservedTaskException -= OnUnobservedTaskException;
         ThemeService.StopSystemThemeWatcher();
         _trayIcon?.Dispose();
         _aiClient?.Dispose();

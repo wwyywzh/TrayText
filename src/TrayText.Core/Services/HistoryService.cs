@@ -26,6 +26,8 @@ public sealed class HistoryService : IDisposable
     private long _revision;
     private long _persistedRevision = -1;
     private bool _lastPersistedEnabled;
+    private bool _desiredPersistEnabled;
+    private volatile bool _disposed;
 
     public string ConfigDirectory { get; }
     public string HistoryFilePath => Path.Combine(ConfigDirectory, "history.dat");
@@ -62,6 +64,7 @@ public sealed class HistoryService : IDisposable
     public IReadOnlyList<HistoryEntry> Load(int maxCount, bool persistHistory)
     {
         var limit = AppSettings.ClampHistoryMaxCount(maxCount);
+        if (_disposed) return [];
 
         _ioGate.Wait();
         try
@@ -77,8 +80,11 @@ public sealed class HistoryService : IDisposable
                     var cleanup = TryDeleteDiskFiles();
                     _persistedRevision = cleanup.Success ? _revision : -1;
                     _lastPersistedEnabled = false;
+                    _desiredPersistEnabled = false;
                     return [];
                 }
+
+                _desiredPersistEnabled = true;
 
                 if (!File.Exists(HistoryFilePath))
                 {
@@ -130,7 +136,7 @@ public sealed class HistoryService : IDisposable
         }
         finally
         {
-            _ioGate.Release();
+            SafeReleaseIoGate();
         }
     }
 
@@ -139,16 +145,13 @@ public sealed class HistoryService : IDisposable
         ArgumentNullException.ThrowIfNull(entry);
         var limit = AppSettings.ClampHistoryMaxCount(maxCount);
 
-        List<HistoryEntry> snapshot;
-        long targetRevision;
-
         lock (_sync)
         {
             if (limit <= 0)
             {
                 _entries.Clear();
-                targetRevision = ++_revision;
-                snapshot = [];
+                _revision++;
+                _desiredPersistEnabled = false;
             }
             else
             {
@@ -169,21 +172,18 @@ public sealed class HistoryService : IDisposable
                     _entries.RemoveRange(limit, _entries.Count - limit);
                 }
 
-                targetRevision = ++_revision;
-                snapshot = _entries.Select(e => e.Clone()).ToList();
+                _revision++;
+                _desiredPersistEnabled = persistHistory;
             }
         }
 
-        return PersistSnapshotAsync(snapshot, persistHistory && limit > 0, targetRevision);
+        return PersistLatestAsync();
     }
 
     public Task<HistoryOperationResult> ApplyRetentionAsync(int maxCount, bool persistHistory)
     {
         var limit = AppSettings.ClampHistoryMaxCount(maxCount);
-
-        List<HistoryEntry> snapshot;
-        long targetRevision;
-        bool shouldPersist = persistHistory && limit > 0;
+        var shouldPersist = persistHistory && limit > 0;
         bool canSkipIo;
 
         lock (_sync)
@@ -208,15 +208,13 @@ public sealed class HistoryService : IDisposable
                 _revision++;
             }
 
-            targetRevision = _revision;
+            _desiredPersistEnabled = shouldPersist;
             canSkipIo = !mutated &&
-                        _persistedRevision == targetRevision &&
+                        _persistedRevision == _revision &&
                         _lastPersistedEnabled == shouldPersist &&
                         (shouldPersist
                             ? (_entries.Count == 0 ? !File.Exists(HistoryFilePath) : File.Exists(HistoryFilePath))
                             : !File.Exists(HistoryFilePath) && !File.Exists(TempHistoryFilePath));
-
-            snapshot = canSkipIo ? [] : _entries.Select(e => e.Clone()).ToList();
         }
 
         if (canSkipIo)
@@ -224,31 +222,36 @@ public sealed class HistoryService : IDisposable
             return Task.FromResult(new HistoryOperationResult(true));
         }
 
-        return PersistSnapshotAsync(snapshot, shouldPersist, targetRevision);
+        return PersistLatestAsync();
     }
 
     public async Task<HistoryOperationResult> RemoveAsync(string id, bool persistHistory)
     {
-        if (string.IsNullOrWhiteSpace(id))
+        if (string.IsNullOrWhiteSpace(id) || _disposed)
         {
             return new HistoryOperationResult(false);
         }
 
         return await Task.Run(async () =>
         {
-            await _ioGate.WaitAsync().ConfigureAwait(false);
+            if (!await TryEnterIoGateAsync().ConfigureAwait(false))
+            {
+                return new HistoryOperationResult(false, "HistoryService has been disposed.");
+            }
+
             try
             {
                 List<HistoryEntry> candidate;
-                int removedIdx;
+                long baseRevision;
                 lock (_sync)
                 {
-                    removedIdx = _entries.FindIndex(e => string.Equals(e.Id, id, StringComparison.Ordinal));
+                    var removedIdx = _entries.FindIndex(e => string.Equals(e.Id, id, StringComparison.Ordinal));
                     if (removedIdx < 0)
                     {
                         return new HistoryOperationResult(false);
                     }
 
+                    baseRevision = _revision;
                     candidate = _entries
                         .Where((_, i) => i != removedIdx)
                         .Select(e => e.Clone())
@@ -261,28 +264,71 @@ public sealed class HistoryService : IDisposable
                     return sync;
                 }
 
+                List<HistoryEntry>? followUpSnapshot = null;
+                long followUpRev = 0;
+                bool followUpPersist = false;
+
                 lock (_sync)
                 {
                     _entries.RemoveAll(e => string.Equals(e.Id, id, StringComparison.Ordinal));
-                    _revision++;
-                    _persistedRevision = _revision;
-                    _lastPersistedEnabled = persistHistory;
+                    _desiredPersistEnabled = persistHistory;
+                    if (_revision == baseRevision)
+                    {
+                        _revision++;
+                        _persistedRevision = _revision;
+                        _lastPersistedEnabled = persistHistory;
+                    }
+                    else
+                    {
+                        // 写盘期间发生并发新增/修改：不要把 _persistedRevision 盲目推进到最新，立即按当前最新状态补写一次
+                        _revision++;
+                        followUpRev = _revision;
+                        followUpPersist = _desiredPersistEnabled;
+                        followUpSnapshot = _entries.Select(e => e.Clone()).ToList();
+                    }
+                }
+
+                if (followUpSnapshot is not null)
+                {
+                    var followUpRes = WriteOrDeleteFiles(followUpSnapshot, followUpPersist);
+                    if (followUpRes.Success)
+                    {
+                        lock (_sync)
+                        {
+                            if (_revision == followUpRev)
+                            {
+                                _persistedRevision = followUpRev;
+                                _lastPersistedEnabled = followUpPersist;
+                            }
+                        }
+                    }
+
+                    return followUpRes;
                 }
 
                 return new HistoryOperationResult(true);
             }
             finally
             {
-                _ioGate.Release();
+                SafeReleaseIoGate();
             }
         }).ConfigureAwait(false);
     }
 
     public async Task<HistoryOperationResult> ClearAsync(bool deleteDiskFile = true)
     {
+        if (_disposed)
+        {
+            return new HistoryOperationResult(false, "HistoryService has been disposed.");
+        }
+
         return await Task.Run(async () =>
         {
-            await _ioGate.WaitAsync().ConfigureAwait(false);
+            if (!await TryEnterIoGateAsync().ConfigureAwait(false))
+            {
+                return new HistoryOperationResult(false, "HistoryService has been disposed.");
+            }
+
             try
             {
                 if (deleteDiskFile)
@@ -300,13 +346,14 @@ public sealed class HistoryService : IDisposable
                     _revision++;
                     _persistedRevision = _revision;
                     _lastPersistedEnabled = false;
+                    _desiredPersistEnabled = false;
                 }
 
                 return new HistoryOperationResult(true);
             }
             finally
             {
-                _ioGate.Release();
+                SafeReleaseIoGate();
             }
         }).ConfigureAwait(false);
     }
@@ -332,23 +379,43 @@ public sealed class HistoryService : IDisposable
         }
     }
 
-    private Task<HistoryOperationResult> PersistSnapshotAsync(
-        List<HistoryEntry> snapshot,
-        bool persistHistory,
-        long targetRevision)
+    /// <summary>
+    /// 在获取 _ioGate 后再从 _sync 读取当前最新快照落盘，避免过时快照覆盖或并发增删漏写。
+    /// </summary>
+    private Task<HistoryOperationResult> PersistLatestAsync()
     {
+        if (_disposed)
+        {
+            return Task.FromResult(new HistoryOperationResult(false, "HistoryService has been disposed."));
+        }
+
         return Task.Run(async () =>
         {
-            await _ioGate.WaitAsync().ConfigureAwait(false);
+            if (!await TryEnterIoGateAsync().ConfigureAwait(false))
+            {
+                return new HistoryOperationResult(false, "HistoryService has been disposed.");
+            }
+
             try
             {
+                List<HistoryEntry> snapshot;
+                long currentRevision;
+                bool persistHistory;
+
                 lock (_sync)
                 {
-                    // 若期间已有更新的写入/清空操作，跳过过时快照，避免旧数据覆盖新状态
-                    if (_revision != targetRevision)
+                    currentRevision = _revision;
+                    persistHistory = _desiredPersistEnabled;
+                    if (_persistedRevision == currentRevision &&
+                        _lastPersistedEnabled == persistHistory &&
+                        (persistHistory
+                            ? (_entries.Count == 0 ? !File.Exists(HistoryFilePath) : File.Exists(HistoryFilePath))
+                            : !File.Exists(HistoryFilePath) && !File.Exists(TempHistoryFilePath)))
                     {
                         return new HistoryOperationResult(true);
                     }
+
+                    snapshot = _entries.Select(e => e.Clone()).ToList();
                 }
 
                 var result = WriteOrDeleteFiles(snapshot, persistHistory);
@@ -356,9 +423,9 @@ public sealed class HistoryService : IDisposable
                 {
                     lock (_sync)
                     {
-                        if (_revision == targetRevision)
+                        if (_revision == currentRevision && _desiredPersistEnabled == persistHistory)
                         {
-                            _persistedRevision = targetRevision;
+                            _persistedRevision = currentRevision;
                             _lastPersistedEnabled = persistHistory;
                         }
                     }
@@ -368,9 +435,40 @@ public sealed class HistoryService : IDisposable
             }
             finally
             {
-                _ioGate.Release();
+                SafeReleaseIoGate();
             }
         });
+    }
+
+    private async Task<bool> TryEnterIoGateAsync()
+    {
+        if (_disposed) return false;
+        try
+        {
+            await _ioGate.WaitAsync().ConfigureAwait(false);
+            if (_disposed)
+            {
+                SafeReleaseIoGate();
+                return false;
+            }
+
+            return true;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+    }
+
+    private void SafeReleaseIoGate()
+    {
+        try
+        {
+            _ioGate.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     private HistoryOperationResult WriteOrDeleteFiles(List<HistoryEntry> snapshot, bool persistHistory)
@@ -431,6 +529,17 @@ public sealed class HistoryService : IDisposable
 
     public void Dispose()
     {
-        _ioGate.Dispose();
+        if (_disposed) return;
+        _disposed = true;
+        try
+        {
+            if (_ioGate.Wait(2000))
+            {
+                _ioGate.Dispose();
+            }
+        }
+        catch
+        {
+        }
     }
 }
