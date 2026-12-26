@@ -16,6 +16,7 @@ public static class ThemeService
     private const int DwmwaCaptionColor = 35;
 
     private static AppThemeMode _currentMode = AppThemeMode.System;
+    private static AppColorTheme _currentColorTheme = AppColorTheme.Amber;
     private static AppFontSizePreset _currentFontSizePreset = AppFontSizePreset.Normal;
     private static bool _isDark;
     private static bool _themeApplied;
@@ -25,6 +26,7 @@ public static class ThemeService
     internal static Func<bool>? SystemDarkThemeDetectorOverride { get; set; }
 
     public static AppThemeMode CurrentMode => _currentMode;
+    public static AppColorTheme CurrentColorTheme => _currentColorTheme;
     public static AppFontSizePreset CurrentFontSizePreset => _currentFontSizePreset;
     public static bool IsDark => _isDark;
 
@@ -247,14 +249,25 @@ public static class ThemeService
 
     private static int ToColorRef(byte r, byte g, byte b) => r | (g << 8) | (b << 16);
 
+    public static void ApplyColorTheme(AppColorTheme colorTheme)
+    {
+        if (_themeApplied && _currentColorTheme == colorTheme)
+        {
+            return;
+        }
+
+        _currentColorTheme = colorTheme;
+        if (Application.Current is { Resources: { } resources })
+        {
+            ApplyAccentPalette(resources, _currentColorTheme, _isDark);
+        }
+
+        ThemeChanged?.Invoke(null, EventArgs.Empty);
+    }
+
     private static void ApplyLightResources(ResourceDictionary r)
     {
-        SetBrush(r, "AccentBrush", 0x02, 0x84, 0xC7);
-        SetBrush(r, "AccentHoverBrush", 0x03, 0x69, 0xA1);
-        SetBrush(r, "AccentPressedBrush", 0x07, 0x59, 0x85);
-        SetBrush(r, "AccentSoftBgBrush", 0xF0, 0xF9, 0xFF);
-        SetBrush(r, "AccentSoftBorderBrush", 0xBA, 0xE6, 0xFD);
-        SetBrush(r, "AccentGuideTextBrush", 0x0C, 0x4A, 0x6E);
+        ApplyAccentPalette(r, _currentColorTheme, dark: false);
         SetBrush(r, "ErrorFgBrush", 0xDC, 0x26, 0x26);
 
         SetBrush(r, "CanvasBgBrush", 0xF3, 0xF5, 0xF8);
@@ -286,12 +299,7 @@ public static class ThemeService
 
     private static void ApplyDarkResources(ResourceDictionary r)
     {
-        SetBrush(r, "AccentBrush", 0x0E, 0xA5, 0xE9);
-        SetBrush(r, "AccentHoverBrush", 0x02, 0x84, 0xC7);
-        SetBrush(r, "AccentPressedBrush", 0x03, 0x69, 0xA1);
-        SetBrush(r, "AccentSoftBgBrush", 0x0C, 0x25, 0x38);
-        SetBrush(r, "AccentSoftBorderBrush", 0x1D, 0x4F, 0x73);
-        SetBrush(r, "AccentGuideTextBrush", 0x7D, 0xD3, 0xFC);
+        ApplyAccentPalette(r, _currentColorTheme, dark: true);
         SetBrush(r, "ErrorFgBrush", 0xF8, 0x71, 0x71);
 
         SetBrush(r, "CanvasBgBrush", 0x1C, 0x1E, 0x22);
@@ -319,6 +327,139 @@ public static class ThemeService
         SetBrush(r, "ToggleTrackOffBrush", 0x47, 0x55, 0x69);
         SetBrush(r, "ScrollThumbBrush", 0x4B, 0x55, 0x63);
         SetBrush(r, "ScrollThumbHoverBrush", 0x6B, 0x72, 0x80);
+    }
+
+    private static void ApplyAccentPalette(ResourceDictionary r, AppColorTheme theme, bool dark)
+    {
+        switch (theme)
+        {
+            case AppColorTheme.Azure:
+                if (dark)
+                {
+                    SetBrush(r, "AccentBrush", 0x0E, 0xA5, 0xE9);
+                    SetBrush(r, "AccentHoverBrush", 0x02, 0x84, 0xC7);
+                    SetBrush(r, "AccentPressedBrush", 0x03, 0x69, 0xA1);
+                    SetBrush(r, "AccentSoftBgBrush", 0x0C, 0x25, 0x38);
+                    SetBrush(r, "AccentSoftBorderBrush", 0x1D, 0x4F, 0x73);
+                    SetBrush(r, "AccentGuideTextBrush", 0x7D, 0xD3, 0xFC);
+                }
+                else
+                {
+                    SetBrush(r, "AccentBrush", 0x02, 0x84, 0xC7);
+                    SetBrush(r, "AccentHoverBrush", 0x03, 0x69, 0xA1);
+                    SetBrush(r, "AccentPressedBrush", 0x07, 0x59, 0x85);
+                    SetBrush(r, "AccentSoftBgBrush", 0xF0, 0xF9, 0xFF);
+                    SetBrush(r, "AccentSoftBorderBrush", 0xBA, 0xE6, 0xFD);
+                    SetBrush(r, "AccentGuideTextBrush", 0x0C, 0x4A, 0x6E);
+                }
+                break;
+
+            case AppColorTheme.Emerald:
+                if (dark)
+                {
+                    SetBrush(r, "AccentBrush", 0x10, 0xB9, 0x81);
+                    SetBrush(r, "AccentHoverBrush", 0x05, 0x96, 0x69);
+                    SetBrush(r, "AccentPressedBrush", 0x04, 0x78, 0x57);
+                    SetBrush(r, "AccentSoftBgBrush", 0x0B, 0x2E, 0x22);
+                    SetBrush(r, "AccentSoftBorderBrush", 0x1A, 0x5C, 0x44);
+                    SetBrush(r, "AccentGuideTextBrush", 0x6E, 0xE7, 0xB7);
+                }
+                else
+                {
+                    SetBrush(r, "AccentBrush", 0x05, 0x96, 0x69);
+                    SetBrush(r, "AccentHoverBrush", 0x04, 0x78, 0x57);
+                    SetBrush(r, "AccentPressedBrush", 0x06, 0x5F, 0x46);
+                    SetBrush(r, "AccentSoftBgBrush", 0xEC, 0xFD, 0xF5);
+                    SetBrush(r, "AccentSoftBorderBrush", 0xA7, 0xF3, 0xD0);
+                    SetBrush(r, "AccentGuideTextBrush", 0x06, 0x5F, 0x46);
+                }
+                break;
+
+            case AppColorTheme.Violet:
+                if (dark)
+                {
+                    SetBrush(r, "AccentBrush", 0x8B, 0x5C, 0xF6);
+                    SetBrush(r, "AccentHoverBrush", 0x7C, 0x3A, 0xED);
+                    SetBrush(r, "AccentPressedBrush", 0x6D, 0x28, 0xD9);
+                    SetBrush(r, "AccentSoftBgBrush", 0x23, 0x19, 0x3B);
+                    SetBrush(r, "AccentSoftBorderBrush", 0x4C, 0x33, 0x80);
+                    SetBrush(r, "AccentGuideTextBrush", 0xC4, 0xB5, 0xFD);
+                }
+                else
+                {
+                    SetBrush(r, "AccentBrush", 0x7C, 0x3A, 0xED);
+                    SetBrush(r, "AccentHoverBrush", 0x6D, 0x28, 0xD9);
+                    SetBrush(r, "AccentPressedBrush", 0x5B, 0x21, 0xB6);
+                    SetBrush(r, "AccentSoftBgBrush", 0xF5, 0xF3, 0xFF);
+                    SetBrush(r, "AccentSoftBorderBrush", 0xDD, 0xD6, 0xFE);
+                    SetBrush(r, "AccentGuideTextBrush", 0x4C, 0x1D, 0x95);
+                }
+                break;
+
+            case AppColorTheme.Rose:
+                if (dark)
+                {
+                    SetBrush(r, "AccentBrush", 0xF4, 0x3F, 0x5E);
+                    SetBrush(r, "AccentHoverBrush", 0xE1, 0x1D, 0x48);
+                    SetBrush(r, "AccentPressedBrush", 0xBE, 0x12, 0x3C);
+                    SetBrush(r, "AccentSoftBgBrush", 0x38, 0x14, 0x1E);
+                    SetBrush(r, "AccentSoftBorderBrush", 0x7A, 0x24, 0x3B);
+                    SetBrush(r, "AccentGuideTextBrush", 0xFD, 0xA4, 0xAF);
+                }
+                else
+                {
+                    SetBrush(r, "AccentBrush", 0xE1, 0x1D, 0x48);
+                    SetBrush(r, "AccentHoverBrush", 0xBE, 0x12, 0x3C);
+                    SetBrush(r, "AccentPressedBrush", 0x9F, 0x12, 0x39);
+                    SetBrush(r, "AccentSoftBgBrush", 0xFF, 0xF1, 0xF2);
+                    SetBrush(r, "AccentSoftBorderBrush", 0xFE, 0xCD, 0xD3);
+                    SetBrush(r, "AccentGuideTextBrush", 0x88, 0x13, 0x37);
+                }
+                break;
+
+            case AppColorTheme.Slate:
+                if (dark)
+                {
+                    SetBrush(r, "AccentBrush", 0x64, 0x74, 0x8B);
+                    SetBrush(r, "AccentHoverBrush", 0x47, 0x55, 0x69);
+                    SetBrush(r, "AccentPressedBrush", 0x33, 0x41, 0x55);
+                    SetBrush(r, "AccentSoftBgBrush", 0x1E, 0x25, 0x30);
+                    SetBrush(r, "AccentSoftBorderBrush", 0x3D, 0x49, 0x5C);
+                    SetBrush(r, "AccentGuideTextBrush", 0xCB, 0xD5, 0xE1);
+                }
+                else
+                {
+                    SetBrush(r, "AccentBrush", 0x47, 0x55, 0x69);
+                    SetBrush(r, "AccentHoverBrush", 0x33, 0x41, 0x55);
+                    SetBrush(r, "AccentPressedBrush", 0x1E, 0x29, 0x3B);
+                    SetBrush(r, "AccentSoftBgBrush", 0xF1, 0xF5, 0xF9);
+                    SetBrush(r, "AccentSoftBorderBrush", 0xCB, 0xD5, 0xE1);
+                    SetBrush(r, "AccentGuideTextBrush", 0x1E, 0x29, 0x3B);
+                }
+                break;
+
+            case AppColorTheme.Amber:
+            default:
+                if (dark)
+                {
+                    SetBrush(r, "AccentBrush", 0xF5, 0x9E, 0x0B);
+                    SetBrush(r, "AccentHoverBrush", 0xD9, 0x77, 0x06);
+                    SetBrush(r, "AccentPressedBrush", 0xB4, 0x53, 0x09);
+                    SetBrush(r, "AccentSoftBgBrush", 0x33, 0x24, 0x0C);
+                    SetBrush(r, "AccentSoftBorderBrush", 0x78, 0x4A, 0x12);
+                    SetBrush(r, "AccentGuideTextBrush", 0xFD, 0xE6, 0x8A);
+                }
+                else
+                {
+                    SetBrush(r, "AccentBrush", 0xD9, 0x77, 0x06);
+                    SetBrush(r, "AccentHoverBrush", 0xB4, 0x53, 0x09);
+                    SetBrush(r, "AccentPressedBrush", 0x92, 0x40, 0x0E);
+                    SetBrush(r, "AccentSoftBgBrush", 0xFF, 0xFB, 0xEB);
+                    SetBrush(r, "AccentSoftBorderBrush", 0xFD, 0xE6, 0x8A);
+                    SetBrush(r, "AccentGuideTextBrush", 0x78, 0x35, 0x0F);
+                }
+                break;
+        }
     }
 
     private static void SetBrush(ResourceDictionary r, string key, byte red, byte green, byte blue)

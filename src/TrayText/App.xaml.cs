@@ -22,6 +22,14 @@ public partial class App : Application
 
         base.OnStartup(e);
 
+        // 提权原地升级接力（当程序位于 C:\traytext 或 Program Files 等受写保护目录时）
+        if (InPlaceUpdateService.TryParseElevatedApplyArgs(e.Args, out var elevatedOldPid, out var targetExePath))
+        {
+            InPlaceUpdateService.ExecuteElevatedApply(Environment.ProcessPath ?? string.Empty, elevatedOldPid, targetExePath);
+            Shutdown(0);
+            return;
+        }
+
         // 原地升级接力：新版由旧版以 --wait-pid 启动，需先等旧进程退出再接管单实例与清理备份。
         // 暂存目录由新旧进程按固定规则推导（程序目录下 .traytext-update-staging），不从命令行接收。
         var appDir = Path.GetDirectoryName(Environment.ProcessPath);
@@ -36,6 +44,8 @@ public partial class App : Application
             InPlaceUpdateService.CleanupStagingDirectory(Path.Combine(appDir, InPlaceUpdateService.StagingDirectoryName));
         }
 
+        InPlaceUpdateService.CleanupStagingDirectory(InPlaceUpdateService.GetUserFallbackStagingDirectory());
+
         _singleInstance = new SingleInstanceManager();
         if (!_singleInstance.TryAcquireOrSignalExisting())
         {
@@ -47,6 +57,7 @@ public partial class App : Application
         var settings = settingsService.LoadSettings();
         L.SetLanguage(settings.UiLanguage);
         ThemeService.ApplyTheme(settings.ThemeMode);
+        ThemeService.ApplyColorTheme(settings.ColorTheme);
         ThemeService.ApplyFontSize(settings.FontSizePreset);
         ThemeService.StartSystemThemeWatcher();
 

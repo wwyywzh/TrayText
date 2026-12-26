@@ -1858,6 +1858,31 @@ internal static class Program
             return Task.CompletedTask;
         });
 
+        // 19. Elevated In-Place Update Arg Parsing, ApiProfile.ToString & ColorTheme
+        await RunTest("Elevated Update Args, ApiProfile.ToString & ColorTheme", () =>
+        {
+            AssertTrue(
+                InPlaceUpdateService.TryParseElevatedApplyArgs(
+                    ["--elevated-apply", "1234", @"C:\traytext\TrayText.exe"],
+                    out var pid, out var target),
+                "Valid elevated apply args must parse");
+            AssertEqual(1234, pid);
+            AssertEqual(@"C:\traytext\TrayText.exe", target);
+
+            AssertTrue(
+                !InPlaceUpdateService.TryParseElevatedApplyArgs(
+                    ["--elevated-apply", "1234", "relative.exe"],
+                    out _, out _),
+                "Relative target path must be rejected");
+
+            var p = new ApiProfile { Name = "DeepSeek Prod" };
+            AssertEqual("DeepSeek Prod", p.ToString());
+
+            var s = new AppSettings { ColorTheme = AppColorTheme.Emerald };
+            AssertEqual(AppColorTheme.Emerald, s.Clone().ColorTheme);
+            return Task.CompletedTask;
+        });
+
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
         return failed == 0 ? 0 : 1;
     }

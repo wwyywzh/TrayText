@@ -38,7 +38,7 @@
 
                 <!-- Brand -->
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Image Source="Assets/app.ico" Width="26" Height="26" Margin="0,0,8,0"
+                    <Image Source="Assets/app-logo.png" Width="25" Height="25" Margin="0,0,8,0"
                            RenderOptions.BitmapScalingMode="HighQuality" VerticalAlignment="Center" />
                     <TextBlock Text="TrayText" FontSize="14.5" FontWeight="SemiBold"
                                Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />

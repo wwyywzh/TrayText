@@ -27,6 +27,17 @@ public enum AppThemeMode
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
+public enum AppColorTheme
+{
+    Amber,
+    Azure,
+    Emerald,
+    Violet,
+    Rose,
+    Slate
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
 public enum AppFontSizePreset
 {
     Small,
@@ -127,6 +138,11 @@ public sealed class AppSettings
     /// 界面主题：跟随系统 / 浅色 / 深色
     /// </summary>
     public AppThemeMode ThemeMode { get; set; } = AppThemeMode.System;
+
+    /// <summary>
+    /// 配色强调主题：琥珀金 / 湛蓝 / 翡翠绿 / 丁香紫 / 玫瑰红 / 石墨灰
+    /// </summary>
+    public AppColorTheme ColorTheme { get; set; } = AppColorTheme.Amber;
 
     /// <summary>
     /// 字体大小预设：小 / 正常 / 大 / 特大
@@ -305,6 +321,7 @@ public sealed class AppSettings
             AutoCheckUpdates = AutoCheckUpdates,
             LastUpdateCheckUtc = LastUpdateCheckUtc,
             ThemeMode = ThemeMode,
+            ColorTheme = ColorTheme,
             FontSizePreset = FontSizePreset,
             HistoryMaxCount = ClampHistoryMaxCount(HistoryMaxCount),
             PersistHistory = PersistHistory

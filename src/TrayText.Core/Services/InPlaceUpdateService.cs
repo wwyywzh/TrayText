@@ -11,17 +11,19 @@ public sealed record InPlaceUpdatePlan(
     string CurrentExePath,
     string? StagedExePath,
     string StagingDirectory,
-    bool IsStandaloneZip);
+    bool IsStandaloneZip,
+    bool RequiresElevation = false);
 
 /// <summary>
 /// 方案 A：原地一键升级。Windows/NTFS 允许重命名正在运行中的 EXE（仅禁止覆盖写入），
 /// 因此流程为：下载并校验新版 → 将当前 EXE 重命名为 .old 备份 → 新版落位原路径 →
 /// 启动新版（--wait-pid）→ 旧进程退出 → 新版等待旧进程结束后清理 .old 与暂存目录。
-/// 全程不生成脚本、不提权、不引入第三方依赖，任何一步失败都会自动回滚到原程序。
+/// 若程序位于受写保护目录（如 C:\traytext 或 Program Files），则自动暂存至用户目录并通过 UAC 提权完成原地替换。
 /// </summary>
 public static class InPlaceUpdateService
 {
     public const string WaitPidArg = "--wait-pid";
+    public const string ElevatedApplyArg = "--elevated-apply";
     public const string OldExeExtension = ".old";
     public const string MainExeFileName = "TrayText.exe";
 
@@ -39,14 +41,23 @@ public static class InPlaceUpdateService
         var appDir = Path.GetDirectoryName(currentExePath ?? string.Empty);
         if (string.IsNullOrWhiteSpace(appDir))
         {
-            appDir = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            return GetUserFallbackStagingDirectory();
         }
 
         return Path.Combine(appDir, StagingDirectoryName);
     }
 
+    public static string GetUserFallbackStagingDirectory()
+    {
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "TrayText",
+            StagingDirectoryName);
+    }
+
     /// <summary>
     /// 在调用方退出进程之前完成：重命名当前 EXE 为备份、把已校验的新版移动到原路径、启动新版接力进程。
+    /// 若目录受写保护（RequiresElevation == true），则通过 UAC 启动已校验的新版 EXE 完成提权替换。
     /// </summary>
     /// <param name="startNewProcess">
     /// 启动新版接力进程的方式。默认真实启动；自动化测试注入假实现，避免真的拉起或干扰正在运行的程序。
@@ -62,6 +73,37 @@ public static class InPlaceUpdateService
         if (string.IsNullOrWhiteSpace(stagedPath) || !File.Exists(stagedPath))
         {
             return (false, isEnglish ? "The staged update file is missing." : "暂存的新版本文件不存在。");
+        }
+
+        if (plan.RequiresElevation)
+        {
+            try
+            {
+                var startedElevated = startNewProcess is not null
+                    ? startNewProcess($"{ElevatedApplyArg} {currentProcessId} \"{currentPath}\"")
+                    : StartElevatedApplyProcess(stagedPath, currentProcessId, currentPath);
+
+                if (!startedElevated)
+                {
+                    return (false, isEnglish
+                        ? "Could not launch the elevated updater. The current program was not modified."
+                        : "无法启动管理员提权更新进程，当前程序未受影响。");
+                }
+
+                return (true, null);
+            }
+            catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+            {
+                return (false, isEnglish
+                    ? "Administrator permission was cancelled. The current program was not modified."
+                    : "已取消管理员授权，当前程序未受影响。");
+            }
+            catch (Exception ex)
+            {
+                return (false, isEnglish
+                    ? $"Failed to request administrator permission: {ex.Message}"
+                    : $"请求管理员权限失败：{ex.Message}");
+            }
         }
 
         var backupPath = currentPath + OldExeExtension;
@@ -116,6 +158,115 @@ public static class InPlaceUpdateService
         }
 
         return (true, null);
+    }
+
+    private static bool StartElevatedApplyProcess(string stagedExePath, int oldProcessId, string targetExePath)
+    {
+        var escapedTarget = targetExePath.Replace("\"", "\\\"");
+        var psi = new ProcessStartInfo(stagedExePath)
+        {
+            WorkingDirectory = Path.GetDirectoryName(stagedExePath) ?? string.Empty,
+            UseShellExecute = true,
+            Verb = "runas",
+            Arguments = $"{ElevatedApplyArg} {oldProcessId} \"{escapedTarget}\""
+        };
+
+        using var proc = Process.Start(psi);
+        return proc is not null;
+    }
+
+    public static bool TryParseElevatedApplyArgs(string[]? args, out int oldProcessId, out string targetExePath)
+    {
+        oldProcessId = 0;
+        targetExePath = string.Empty;
+        if (args is null)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < args.Length - 2; i++)
+        {
+            if (string.Equals(args[i], ElevatedApplyArg, StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(args[i + 1], NumberStyles.Integer, CultureInfo.InvariantCulture, out oldProcessId) &&
+                oldProcessId > 0 &&
+                !string.IsNullOrWhiteSpace(args[i + 2]))
+            {
+                targetExePath = args[i + 2].Trim().Trim('"');
+                return Path.IsPathRooted(targetExePath);
+            }
+        }
+
+        oldProcessId = 0;
+        targetExePath = string.Empty;
+        return false;
+    }
+
+    /// <summary>
+    /// 提权后的新版暂存进程执行：等待旧进程退出 → 替换受保护目录中的目标 EXE → 清理备份 → 以普通用户权限重启目标 EXE。
+    /// </summary>
+    public static bool ExecuteElevatedApply(string stagedExePath, int oldProcessId, string targetExePath)
+    {
+        if (string.IsNullOrWhiteSpace(stagedExePath) || !File.Exists(stagedExePath) ||
+            string.IsNullOrWhiteSpace(targetExePath))
+        {
+            return false;
+        }
+
+        WaitForProcessExit(oldProcessId);
+
+        var backupPath = targetExePath + OldExeExtension;
+        TryDeleteFile(backupPath);
+
+        try
+        {
+            if (File.Exists(targetExePath))
+            {
+                File.Move(targetExePath, backupPath);
+            }
+        }
+        catch
+        {
+            return false;
+        }
+
+        try
+        {
+            File.Copy(stagedExePath, targetExePath, overwrite: true);
+        }
+        catch
+        {
+            Rollback(targetExePath, backupPath);
+            return false;
+        }
+
+        TryDeleteFile(backupPath);
+
+        // 通过 explorer.exe 以普通用户权限拉起新版程序，避免重启后长期处于管理员权限
+        try
+        {
+            var psi = new ProcessStartInfo("explorer.exe", $"\"{targetExePath}\"")
+            {
+                UseShellExecute = false
+            };
+            using var _ = Process.Start(psi);
+        }
+        catch
+        {
+            try
+            {
+                var fallback = new ProcessStartInfo(targetExePath)
+                {
+                    WorkingDirectory = Path.GetDirectoryName(targetExePath) ?? string.Empty,
+                    UseShellExecute = true
+                };
+                using var _ = Process.Start(fallback);
+            }
+            catch
+            {
+            }
+        }
+
+        return true;
     }
 
     private static bool StartNewProcess(string exePath, int oldProcessId)
@@ -260,24 +411,23 @@ public static class InPlaceUpdateService
                 currentExePath, null, stagingDirectory, false);
         }
 
+        var requiresElevation = false;
+        var effectiveStagingDir = stagingDirectory;
         if (!IsDirectoryWritable(Path.GetDirectoryName(currentExePath)!))
         {
-            return new InPlaceUpdatePlan(false,
-                en
-                    ? "The folder containing the program is write-protected. Move the program to a writable folder (or run it as administrator) and try again."
-                    : "程序所在目录受写保护。请将程序移动到可写目录（或以管理员身份运行）后重试。",
-                currentExePath, null, stagingDirectory, false);
+            requiresElevation = true;
+            effectiveStagingDir = GetUserFallbackStagingDirectory();
         }
 
         try
         {
-            CleanupStagingDirectory(stagingDirectory);
+            CleanupStagingDirectory(effectiveStagingDir);
 
             var download = await updateService.DownloadAndVerifyAsync(
-                settings, release, asset, stagingDirectory, progress, cancellationToken);
+                settings, release, asset, effectiveStagingDir, progress, cancellationToken);
             if (!download.Success || string.IsNullOrWhiteSpace(download.LocalFilePath))
             {
-                return new InPlaceUpdatePlan(false, download.Message, currentExePath, null, stagingDirectory, isZip);
+                return new InPlaceUpdatePlan(false, download.Message, currentExePath, null, effectiveStagingDir, isZip, requiresElevation);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -285,7 +435,7 @@ public static class InPlaceUpdateService
             string stagedExe;
             if (isZip)
             {
-                stagedExe = Path.Combine(stagingDirectory, "staged-" + Guid.NewGuid().ToString("N") + ".exe");
+                stagedExe = Path.Combine(effectiveStagingDir, "staged-" + Guid.NewGuid().ToString("N") + ".exe");
 
                 // 解压 60+ MB 的独立版 ZIP 属于 CPU/IO 密集操作，放到后台线程，避免更新窗口假死
                 var zipPath = download.LocalFilePath;
@@ -302,12 +452,12 @@ public static class InPlaceUpdateService
                 catch (OperationCanceledException)
                 {
                     return new InPlaceUpdatePlan(false,
-                        en ? "Update cancelled." : "已取消升级。", currentExePath, null, stagingDirectory, true);
+                        en ? "Update cancelled." : "已取消升级。", currentExePath, null, effectiveStagingDir, true, requiresElevation);
                 }
 
                 if (!extracted)
                 {
-                    return new InPlaceUpdatePlan(false, extractError, currentExePath, null, stagingDirectory, true);
+                    return new InPlaceUpdatePlan(false, extractError, currentExePath, null, effectiveStagingDir, true, requiresElevation);
                 }
             }
             else
@@ -322,22 +472,22 @@ public static class InPlaceUpdateService
                 TryDeleteFile(stagedExe);
                 return new InPlaceUpdatePlan(false,
                     en ? "The downloaded file is not a valid Windows program." : "下载的文件不是有效的 Windows 程序。",
-                    currentExePath, null, stagingDirectory, isZip);
+                    currentExePath, null, effectiveStagingDir, isZip, requiresElevation);
             }
 
-            return new InPlaceUpdatePlan(true, null, currentExePath, stagedExe, stagingDirectory, isZip);
+            return new InPlaceUpdatePlan(true, null, currentExePath, stagedExe, effectiveStagingDir, isZip, requiresElevation);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            CleanupStagingDirectory(stagingDirectory);
+            CleanupStagingDirectory(effectiveStagingDir);
             return new InPlaceUpdatePlan(false,
-                en ? "Update cancelled." : "已取消升级。", currentExePath, null, stagingDirectory, isZip);
+                en ? "Update cancelled." : "已取消升级。", currentExePath, null, effectiveStagingDir, isZip, requiresElevation);
         }
         catch (Exception ex)
         {
             return new InPlaceUpdatePlan(false,
                 en ? $"Update preparation failed: {ex.Message}" : $"准备升级失败：{ex.Message}",
-                currentExePath, null, stagingDirectory, isZip);
+                currentExePath, null, effectiveStagingDir, isZip, requiresElevation);
         }
     }
 

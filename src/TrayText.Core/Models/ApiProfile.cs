@@ -38,4 +38,6 @@ public sealed class ApiProfile
             CachedModels = AppSettings.NormalizeCachedModels(CachedModels)
         };
     }
+
+    public override string ToString() => string.IsNullOrWhiteSpace(Name) ? "Default" : Name;
 }

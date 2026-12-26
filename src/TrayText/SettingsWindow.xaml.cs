@@ -19,12 +19,14 @@ public partial class SettingsWindow : Window
     private readonly ObservableCollection<TextAction> _editableActions;
     private readonly string _originalLanguage;
     private readonly AppThemeMode _originalThemeMode;
+    private readonly AppColorTheme _originalColorTheme;
     private readonly AppFontSizePreset _originalFontSizePreset;
     private CancellationTokenSource? _testCts;
     private CancellationTokenSource? _updateCts;
     private bool _suppressActionEditorEvents;
     private bool _suppressLanguageEvent;
     private bool _suppressThemeEvent;
+    private bool _suppressColorThemeEvent;
     private bool _suppressFontSizeEvent;
     private bool _suppressHistoryCountEvent;
     private bool _suppressProfileEvent;
@@ -53,6 +55,7 @@ public partial class SettingsWindow : Window
         _currentVersion = currentVersion;
         _originalLanguage = currentSettings.UiLanguage;
         _originalThemeMode = currentSettings.ThemeMode;
+        _originalColorTheme = currentSettings.ColorTheme;
         _originalFontSizePreset = currentSettings.FontSizePreset;
         UpdatedSettings = currentSettings.Clone();
         UpdatedActions = currentActions.Select(a => a.Clone()).ToList();
@@ -129,7 +132,7 @@ public partial class SettingsWindow : Window
 
         SectionAiTitle.Text = L.Get("Settings.SectionAi");
         ProfileLabel.Text = L.Get("Settings.Profile");
-        ProfileNameLabel.Text = L.Get("Settings.ProfileName");
+        RenameProfileButton.Content = L.Get("Settings.Rename");
         AddProfileButton.Content = L.Get("Settings.Add");
         DeleteProfileButton.Content = L.Get("Settings.Delete");
         BaseUrlLabel.Text = L.Get("Settings.BaseUrl");
@@ -156,6 +159,13 @@ public partial class SettingsWindow : Window
         ThemeLightRadio.Content = L.Get("Settings.ThemeLight");
         ThemeSystemRadio.Content = L.Get("Settings.ThemeSystem");
         ThemeDarkRadio.Content = L.Get("Settings.ThemeDark");
+        ColorThemeLabel.Text = L.Get("Settings.ColorTheme");
+        ColorAmberLabel.Text = L.Get("Settings.ColorAmber");
+        ColorAzureLabel.Text = L.Get("Settings.ColorAzure");
+        ColorEmeraldLabel.Text = L.Get("Settings.ColorEmerald");
+        ColorVioletLabel.Text = L.Get("Settings.ColorViolet");
+        ColorRoseLabel.Text = L.Get("Settings.ColorRose");
+        ColorSlateLabel.Text = L.Get("Settings.ColorSlate");
         FontSizeLabel.Text = L.Get("Settings.FontSizeLabel");
         FontSizeDescText.Text = L.Get("Settings.FontSizeDesc");
         FontSmallRadio.Content = L.Get("Settings.FontSizeSmall");
@@ -239,6 +249,15 @@ public partial class SettingsWindow : Window
         ThemeDarkRadio.IsChecked = s.ThemeMode == AppThemeMode.Dark;
         _suppressThemeEvent = false;
 
+        _suppressColorThemeEvent = true;
+        ColorAmberRadio.IsChecked = s.ColorTheme == AppColorTheme.Amber;
+        ColorAzureRadio.IsChecked = s.ColorTheme == AppColorTheme.Azure;
+        ColorEmeraldRadio.IsChecked = s.ColorTheme == AppColorTheme.Emerald;
+        ColorVioletRadio.IsChecked = s.ColorTheme == AppColorTheme.Violet;
+        ColorRoseRadio.IsChecked = s.ColorTheme == AppColorTheme.Rose;
+        ColorSlateRadio.IsChecked = s.ColorTheme == AppColorTheme.Slate;
+        _suppressColorThemeEvent = false;
+
         _suppressFontSizeEvent = true;
         FontSmallRadio.IsChecked = s.FontSizePreset == AppFontSizePreset.Small;
         FontNormalRadio.IsChecked = s.FontSizePreset == AppFontSizePreset.Normal;
@@ -309,10 +328,13 @@ public partial class SettingsWindow : Window
         var active = _editableProfiles.FirstOrDefault(p => string.Equals(p.Id, _activeProfileId, StringComparison.OrdinalIgnoreCase));
         if (active is null) return;
 
-        var name = ProfileNameTextBox.Text.Trim();
-        if (!string.IsNullOrEmpty(name))
+        if (ProfileNameTextBox.Visibility == Visibility.Visible)
         {
-            active.Name = name;
+            var name = ProfileNameTextBox.Text.Trim();
+            if (!string.IsNullOrEmpty(name))
+            {
+                active.Name = name;
+            }
         }
 
         active.BaseUrl = BaseUrlTextBox.Text.Trim();
@@ -336,22 +358,71 @@ public partial class SettingsWindow : Window
         TestResultText.Visibility = Visibility.Collapsed;
     }
 
-    private void ProfileNameTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    private void BeginInlineProfileRename()
     {
-        if (_suppressProfileEvent) return;
         var active = _editableProfiles.FirstOrDefault(p => string.Equals(p.Id, _activeProfileId, StringComparison.OrdinalIgnoreCase));
         if (active is null) return;
 
-        var name = ProfileNameTextBox.Text.Trim();
-        if (!string.IsNullOrEmpty(name) && active.Name != name)
+        ProfileNameTextBox.Text = active.Name;
+        ProfileComboBox.Visibility = Visibility.Collapsed;
+        ProfileNameTextBox.Visibility = Visibility.Visible;
+        ProfileNameTextBox.Focus();
+        ProfileNameTextBox.SelectAll();
+    }
+
+    private void CommitInlineProfileRename(bool cancel = false)
+    {
+        if (ProfileNameTextBox.Visibility != Visibility.Visible) return;
+
+        var active = _editableProfiles.FirstOrDefault(p => string.Equals(p.Id, _activeProfileId, StringComparison.OrdinalIgnoreCase));
+        if (!cancel && active is not null)
         {
-            active.Name = name;
-            ProfileComboBox.Items.Refresh();
+            var name = ProfileNameTextBox.Text.Trim();
+            if (!string.IsNullOrEmpty(name))
+            {
+                active.Name = name;
+            }
         }
+
+        ProfileNameTextBox.Visibility = Visibility.Collapsed;
+        ProfileComboBox.Visibility = Visibility.Visible;
+        RefreshProfileComboBox(_activeProfileId);
+    }
+
+    private void RenameProfileButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (ProfileNameTextBox.Visibility == Visibility.Visible)
+        {
+            CommitInlineProfileRename();
+        }
+        else
+        {
+            BeginInlineProfileRename();
+        }
+    }
+
+    private void ProfileNameTextBox_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            CommitInlineProfileRename();
+        }
+        else if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            CommitInlineProfileRename(cancel: true);
+        }
+    }
+
+    private void ProfileNameTextBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        CommitInlineProfileRename();
     }
 
     private void AddProfileButton_Click(object sender, RoutedEventArgs e)
     {
+        CommitInlineProfileRename();
         SaveFieldsIntoActiveProfile();
         var nextIndex = _editableProfiles.Count + 1;
         var created = new ApiProfile
@@ -369,12 +440,12 @@ public partial class SettingsWindow : Window
         RefreshProfileComboBox(created.Id);
         LoadProfileIntoFields(created);
         TestResultText.Visibility = Visibility.Collapsed;
-        ProfileNameTextBox.Focus();
-        ProfileNameTextBox.SelectAll();
+        BeginInlineProfileRename();
     }
 
     private void DeleteProfileButton_Click(object sender, RoutedEventArgs e)
     {
+        CommitInlineProfileRename(cancel: true);
         if (_editableProfiles.Count <= 1) return;
         var idx = _editableProfiles.FindIndex(p => string.Equals(p.Id, _activeProfileId, StringComparison.OrdinalIgnoreCase));
         if (idx < 0) return;
@@ -387,14 +458,32 @@ public partial class SettingsWindow : Window
         TestResultText.Visibility = Visibility.Collapsed;
     }
 
+    private AppColorTheme GetSelectedColorTheme()
+    {
+        if (ColorAzureRadio.IsChecked == true) return AppColorTheme.Azure;
+        if (ColorEmeraldRadio.IsChecked == true) return AppColorTheme.Emerald;
+        if (ColorVioletRadio.IsChecked == true) return AppColorTheme.Violet;
+        if (ColorRoseRadio.IsChecked == true) return AppColorTheme.Rose;
+        if (ColorSlateRadio.IsChecked == true) return AppColorTheme.Slate;
+        return AppColorTheme.Amber;
+    }
+
+    private void ColorThemeRadio_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_suppressColorThemeEvent) return;
+        ThemeService.ApplyColorTheme(GetSelectedColorTheme());
+    }
+
     private AppSettings BuildSettingsFromControls()
     {
+        CommitInlineProfileRename();
         SaveFieldsIntoActiveProfile();
         var s = UpdatedSettings.Clone();
         s.Profiles = _editableProfiles.Select(p => p.Clone()).ToList();
         s.ActiveProfileId = _activeProfileId;
         var active = s.EnsureProfilesInitialized();
         s.ApplyProfileToTopLevel(active);
+        s.ColorTheme = GetSelectedColorTheme();
 
         if (!int.TryParse(TimeoutTextBox.Text.Trim(), out var timeout))
         {
@@ -936,6 +1025,7 @@ public partial class SettingsWindow : Window
         {
             L.SetLanguage(_originalLanguage);
             ThemeService.ApplyTheme(_originalThemeMode);
+            ThemeService.ApplyColorTheme(_originalColorTheme);
             ThemeService.ApplyFontSize(_originalFontSizePreset);
         }
 

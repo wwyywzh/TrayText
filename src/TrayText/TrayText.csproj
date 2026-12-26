@@ -11,7 +11,7 @@
     <AssemblyName>TrayText</AssemblyName>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <Product>TrayText</Product>
-    <Version>1.0.2</Version>
+    <Version>1.0.3</Version>
   </PropertyGroup>
 
   <ItemGroup>
@@ -29,6 +29,7 @@
 
   <ItemGroup>
     <Resource Include="Assets\app.ico" />
+    <Resource Include="Assets\app-logo.png" />
   </ItemGroup>
 
 </Project>

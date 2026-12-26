@@ -1890,6 +1890,7 @@ public partial class MainWindow : Window
             _actions = dialog.UpdatedActions;
             L.SetLanguage(_settings.UiLanguage);
             ThemeService.ApplyTheme(_settings.ThemeMode);
+            ThemeService.ApplyColorTheme(_settings.ColorTheme);
             ThemeService.ApplyFontSize(_settings.FontSizePreset);
             _settingsService.SaveSettings(_settings);
             _settingsService.SaveActions(_actions);
