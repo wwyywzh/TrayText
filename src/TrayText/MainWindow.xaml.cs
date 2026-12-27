@@ -320,13 +320,6 @@ public partial class MainWindow : Window
             }
             else
             {
-                if (_attachedAudio is not null)
-                {
-                    ShowAndActivate(readClipboard: false);
-                    SetStatus(L.Get("Main.RecordingBlockedByAttachment"), isError: true);
-                    return;
-                }
-
                 StartMeetingRecording();
                 if (!IsVisible && _audioRecorder.IsActive)
                 {
@@ -1983,6 +1976,7 @@ public partial class MainWindow : Window
     {
         _speechService.Stop();
         ClearAttachedImage();
+        ClearAttachedAudio();
         HideVisionWarning();
         _restoredTranscriptPrefilledRecordingId = null;
         InputTextBox.Text = entry.InputText;
@@ -2701,13 +2695,6 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_attachedAudio is not null)
-        {
-            SetStatus(L.Get("Main.RecordingBlockedByAttachment"), isError: true);
-            UpdateRecordMeetingButtonState();
-            return;
-        }
-
         if (!_audioRecorder.TryStart(out var error))
         {
             SetStatus(L.Format("Main.RecordingStartFailed", error ?? string.Empty), isError: true);
@@ -2725,12 +2712,8 @@ public partial class MainWindow : Window
             return;
         }
 
-        var isActive = _audioRecorder.IsActive;
-        var blockedByAttachment = _attachedAudio is not null && !isActive;
-        RecordMeetingButton.IsEnabled = !_isStoppingRecording && !blockedByAttachment;
-        RecordMeetingButton.ToolTip = blockedByAttachment
-            ? L.Get("Main.RecordingBlockedByAttachment")
-            : L.Get("Main.RecordTip");
+        RecordMeetingButton.IsEnabled = !_isStoppingRecording;
+        RecordMeetingButton.ToolTip = L.Get("Main.RecordTip");
     }
 
     private void MuteMicToggleButton_Click(object sender, RoutedEventArgs e)

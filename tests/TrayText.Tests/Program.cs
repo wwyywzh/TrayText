@@ -1026,7 +1026,8 @@ internal static class Program
 
                     ppWin.Close();
 
-                    // MainWindow must disable RecordMeetingButton while an audio attachment is present and re-enable on clear
+                    // MainWindow must keep RecordMeetingButton enabled while an audio attachment is present,
+                    // and place RecordingBannerBorder outside InputCardBorder at the top of the window
                     var dummyWav = Path.Combine(tempDir, "attached-guard.wav");
                     using (var w = new NAudio.Wave.WaveFileWriter(dummyWav, new NAudio.Wave.WaveFormat(16000, 16, 2)))
                     {
@@ -1034,18 +1035,19 @@ internal static class Program
                     }
                     var setAudioMethod = typeof(MainWindow).GetMethod("SetAttachedAudio", BindingFlags.NonPublic | BindingFlags.Instance)!;
                     var clearAudioMethod = typeof(MainWindow).GetMethod("ClearAttachedAudio", BindingFlags.NonPublic | BindingFlags.Instance)!;
-                    var startRecMethod = typeof(MainWindow).GetMethod("StartMeetingRecording", BindingFlags.NonPublic | BindingFlags.Instance)!;
                     var recBtn = (Button)mainWin.FindName("RecordMeetingButton");
+                    var recBanner = (Border)mainWin.FindName("RecordingBannerBorder");
+                    var inputCard = (Border)mainWin.FindName("InputCardBorder");
 
+                    AssertTrue(!recBanner.IsDescendantOf(inputCard), "RecordingBannerBorder must live outside InputCardBorder");
+                    AssertEqual(2, Grid.GetRow(recBanner), "RecordingBannerBorder must be placed in top banner row above main workspace");
                     AssertTrue(recBtn.IsEnabled, "RecordMeetingButton should be enabled before attaching audio");
                     setAudioMethod.Invoke(mainWin, [new AudioAttachment(dummyWav, "Meeting.wav", TimeSpan.FromSeconds(2), 6444, 2, false)]);
-                    AssertTrue(!recBtn.IsEnabled, "RecordMeetingButton must be disabled while audio is attached");
-                    startRecMethod.Invoke(mainWin, null);
-                    AssertTrue(!mainWin.IsRecordingActive, "StartMeetingRecording must refuse to start while audio is attached");
+                    AssertTrue(recBtn.IsEnabled, "RecordMeetingButton must remain enabled while an audio attachment is present");
                     clearAudioMethod.Invoke(mainWin, null);
-                    AssertTrue(recBtn.IsEnabled, "RecordMeetingButton must re-enable after removing attached audio");
+                    AssertTrue(recBtn.IsEnabled, "RecordMeetingButton must remain enabled after removing attached audio");
 
-                    // Meeting Recordings History Tab UI: unlimited persistence, restore, audio preserved on ClearAttachedAudio
+                    // Meeting Recordings History Tab UI: unlimited persistence, restore, audio preserved on ClearAttachedAudio & text history switch
                     var recHistoryDir = Path.Combine(tempDir, "rec-ui-test");
                     using var recHistorySvc = new RecordingHistoryService(recHistoryDir);
                     recHistorySvc.Load();
@@ -1067,13 +1069,25 @@ internal static class Program
                     AssertEqual(1, recListBox.Items.Count, "RecordingsListBox must show the saved meeting recording");
 
                     recWin.RestoreRecordingEntry(savedRec);
+                    var recWinBtn = (Button)recWin.FindName("RecordMeetingButton");
                     var renameAudioBtn = (Button)recWin.FindName("RenameAudioButton");
+                    var audioBar = (Border)recWin.FindName("AudioAttachmentBorder");
                     var attachedAudioName = (TextBlock)recWin.FindName("AttachedAudioNameText");
+                    AssertTrue(recWinBtn.IsEnabled, "RecordMeetingButton must remain enabled after restoring a meeting recording");
+                    AssertEqual(Visibility.Visible, audioBar.Visibility, "AudioAttachmentBorder must appear for restored recording");
                     AssertEqual(Visibility.Visible, renameAudioBtn.Visibility, "RenameAudioButton must appear for persisted recordings");
                     AssertEqual("Q4 Architecture Review", attachedAudioName.Text);
 
+                    // Selecting a text history entry must clear the attached recording bar from the input box
+                    var restoreHistoryMethod = typeof(MainWindow).GetMethod("RestoreHistoryEntry", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                    var textEntry = histSvc.GetAll()[0];
+                    restoreHistoryMethod.Invoke(recWin, [textEntry]);
+                    AssertEqual(Visibility.Collapsed, audioBar.Visibility, "Selecting a text history entry must clear the attached recording bar");
+                    AssertEqual(Visibility.Collapsed, renameAudioBtn.Visibility, "RenameAudioButton must hide after switching to text history");
+
                     var savedAudioDiskPath = recHistorySvc.ResolveAudioPath(savedRec);
                     AssertTrue(File.Exists(savedAudioDiskPath), "Persisted recording audio file must exist on disk");
+                    recWin.RestoreRecordingEntry(savedRec);
                     recWin.ClearAttachedAudio();
                     AssertTrue(File.Exists(savedAudioDiskPath), "Clearing attachment from input bar must NOT delete persisted recording audio");
                     AssertEqual(Visibility.Collapsed, renameAudioBtn.Visibility, "RenameAudioButton must hide when attachment cleared");
