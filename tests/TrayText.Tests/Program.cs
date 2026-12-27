@@ -75,13 +75,17 @@ internal static class Program
 
             // Dynamic bilingual display name for built-in defaults, preserving user custom names
             var zhActions = TextAction.CreateDefaults("zh-CN");
-            AssertEqual(4, zhActions.Count, "Built-in defaults should include Smart ZH-EN");
+            AssertEqual(6, zhActions.Count, "Built-in defaults should include 6 templates");
             AssertEqual("智能中英互译", zhActions[0].GetDisplayName(isEnglish: false));
             AssertEqual("Smart ZH ↔ EN", zhActions[0].GetDisplayName(isEnglish: true));
             AssertEqual("英文润色", zhActions[1].GetDisplayName(isEnglish: false));
             AssertEqual("Polish English", zhActions[1].GetDisplayName(isEnglish: true));
             AssertEqual("Translate to Chinese", zhActions[2].GetDisplayName(isEnglish: true));
             AssertEqual("Summarize", zhActions[3].GetDisplayName(isEnglish: true));
+            AssertEqual("邮件总结", zhActions[4].GetDisplayName(isEnglish: false));
+            AssertEqual("Email Summary", zhActions[4].GetDisplayName(isEnglish: true));
+            AssertEqual("会议总结", zhActions[5].GetDisplayName(isEnglish: false));
+            AssertEqual("Meeting Summary", zhActions[5].GetDisplayName(isEnglish: true));
 
             zhActions[1].Name = "邮件润色";
             AssertEqual("邮件润色", zhActions[1].GetDisplayName(isEnglish: true), "Custom action name must be preserved");
@@ -220,13 +224,13 @@ internal static class Program
                 AssertEqual("deepseek-chat", reloadedProfiles.Model);
 
                 var actions = svc.LoadActions();
-                AssertEqual(4, actions.Count, "Default actions count");
+                AssertEqual(6, actions.Count, "Default actions count");
                 actions.Add(new TextAction { Name = "中译英", Prompt = "Translate to English.", IsEnabled = true });
                 svc.SaveActions(actions);
 
                 var reloadedActions = svc.LoadActions();
-                AssertEqual(5, reloadedActions.Count);
-                AssertEqual("中译英", reloadedActions[4].Name);
+                AssertEqual(7, reloadedActions.Count);
+                AssertEqual("中译英", reloadedActions[6].Name);
             }
             finally
             {
@@ -820,12 +824,13 @@ internal static class Program
                 mainRoot.Measure(new Size(560, 480));
                 mainRoot.Arrange(new Rect(0, 0, 560, 480));
                 mainRoot.UpdateLayout();
-                var uploadBtn = (Button)mainWin.FindName("UploadImageButton");
-                var pasteImgBtn = (Button)mainWin.FindName("PasteImageButton");
-                var pasteTxtBtn = (Button)mainWin.FindName("PasteInputButton");
+                var uploadBtn = (Button)mainWin.FindName("UploadFileButton");
+                var pasteBtn = (Button)mainWin.FindName("PasteInputButton");
                 var clearBtn = (Button)mainWin.FindName("ClearInputButton");
-                AssertTrue(uploadBtn.ActualWidth > 60 && pasteImgBtn.ActualWidth > 60 && pasteTxtBtn.ActualWidth > 40 && clearBtn.ActualWidth > 40,
-                    $"Input header buttons must stay readable at MinWidth=560 (got {uploadBtn.ActualWidth:F0}/{pasteImgBtn.ActualWidth:F0}/{pasteTxtBtn.ActualWidth:F0}/{clearBtn.ActualWidth:F0})");
+                AssertTrue(mainWin.FindName("UploadImageButton") is null, "Legacy UploadImageButton must be replaced by UploadFileButton");
+                AssertTrue(mainWin.FindName("PasteImageButton") is null, "Legacy PasteImageButton must be merged into PasteInputButton");
+                AssertTrue(uploadBtn.ActualWidth > 45 && pasteBtn.ActualWidth > 40 && clearBtn.ActualWidth > 40,
+                    $"Input header buttons must stay readable at MinWidth=560 (got {uploadBtn.ActualWidth:F0}/{pasteBtn.ActualWidth:F0}/{clearBtn.ActualWidth:F0})");
 
                 // MainWindow Image OCR -> Vision-Unsupported Banner -> Vision Success -> History & UseAsInput
                 var visionPort = GetFreePort();
@@ -3550,6 +3555,85 @@ internal static class Program
             {
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
             }
+        });
+
+        // 28. Email/Meeting Summary Templates, Legacy Upgrade Action Seeding & Unified Upload/Paste UI
+        await RunTest("Email & Meeting Summary Templates, Upgrade Action Seeding & Unified Upload/Paste UI", () =>
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), "TrayTextTests_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var defaults = TextAction.CreateDefaults("zh-CN");
+                var emailAction = defaults.First(a => a.Id == TextAction.EmailSummaryActionId);
+                var meetingAction = defaults.First(a => a.Id == TextAction.MeetingSummaryActionId);
+                AssertTrue(emailAction.Prompt.Contains("时间线", StringComparison.Ordinal), "Email summary prompt must emphasize timeline order");
+                AssertTrue(meetingAction.Prompt.Contains("姓名", StringComparison.Ordinal) &&
+                           meetingAction.Prompt.Contains("对方一", StringComparison.Ordinal),
+                    "Meeting summary prompt must instruct inferring real speaker names instead of keeping 对方一/对方二 placeholders");
+
+                // Simulate legacy user config: 4 old actions + empty SeededBuiltInActionIds
+                var svc = new SettingsService(tempDir);
+                var legacySettings = new AppSettings { UiLanguage = "zh-CN", Model = "gpt-4o" };
+                svc.SaveSettings(legacySettings);
+                var legacyActions = defaults.Take(4).ToList();
+                svc.SaveActions(legacyActions);
+
+                var loadedSettings = svc.LoadSettings();
+                var upgradedActions = svc.LoadActions(loadedSettings);
+                AssertEqual(6, upgradedActions.Count, "Upgrading legacy actions.json must append email-summary and meeting-summary");
+                AssertTrue(upgradedActions.Any(a => a.Id == TextAction.EmailSummaryActionId), "Upgraded actions must include email-summary");
+                AssertTrue(upgradedActions.Any(a => a.Id == TextAction.MeetingSummaryActionId), "Upgraded actions must include meeting-summary");
+                AssertTrue(loadedSettings.SeededBuiltInActionIds.Contains(TextAction.EmailSummaryActionId, StringComparer.OrdinalIgnoreCase),
+                    "SeededBuiltInActionIds must record email-summary");
+                AssertTrue(loadedSettings.SeededBuiltInActionIds.Contains(TextAction.MeetingSummaryActionId, StringComparer.OrdinalIgnoreCase),
+                    "SeededBuiltInActionIds must record meeting-summary");
+
+                // Verify user deleting an upgraded action stays deleted across restarts
+                upgradedActions.RemoveAll(a => a.Id == TextAction.EmailSummaryActionId);
+                svc.SaveActions(upgradedActions);
+                var reloadedSettings = svc.LoadSettings();
+                var afterDeleteActions = svc.LoadActions(reloadedSettings);
+                AssertEqual(5, afterDeleteActions.Count, "Deleted upgraded action must NOT be re-added on subsequent launches");
+                AssertTrue(!afterDeleteActions.Any(a => a.Id == TextAction.EmailSummaryActionId), "email-summary must remain deleted");
+
+                // Verify unified media filter & MainWindow Upload/Paste labels on STA
+                L.SetLanguage("zh-CN");
+                var zhFilter = L.Get("Main.MediaFileDialogFilter");
+                AssertTrue(zhFilter.Contains("*.png", StringComparison.OrdinalIgnoreCase) &&
+                           zhFilter.Contains("*.m4a", StringComparison.OrdinalIgnoreCase) &&
+                           zhFilter.Contains("*.mp3", StringComparison.OrdinalIgnoreCase),
+                    "Unified upload dialog filter must include both image and audio extensions");
+
+                RunOnSta(() =>
+                {
+                    var histSvc = new HistoryService(tempDir);
+                    var recSvc = new RecordingHistoryService(tempDir);
+                    using var ai = new OpenAiCompatibleClient();
+                    var updSvc = new UpdateService();
+                    var win = new MainWindow(svc, histSvc, ai, updSvc, reloadedSettings, afterDeleteActions, recSvc);
+
+                    var uploadLabel = (TextBlock)win.FindName("UploadFileLabel");
+                    var pasteLabel = (TextBlock)win.FindName("PasteInputLabel");
+                    AssertEqual("上传", uploadLabel.Text, "Upload button label must be 上传 in zh-CN");
+                    AssertEqual("粘贴", pasteLabel.Text, "Paste button label must be 粘贴 in zh-CN");
+                    AssertTrue(win.FindName("PasteImageButton") is null, "PasteImageButton must not exist separately");
+
+                    L.SetLanguage("en-US");
+                    typeof(MainWindow).GetMethod("ApplyLocalization", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(win, null);
+                    AssertEqual("Upload", uploadLabel.Text, "Upload button label must be Upload in en-US");
+                    AssertEqual("Paste", pasteLabel.Text, "Paste button label must be Paste in en-US");
+
+                    win.PrepareForExit();
+                    win.Close();
+                    L.SetLanguage("zh-CN");
+                });
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+            return Task.CompletedTask;
         });
 
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

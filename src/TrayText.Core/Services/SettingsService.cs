@@ -50,6 +50,7 @@ public sealed class SettingsService
             settings.CachedModels = AppSettings.NormalizeCachedModels(settings.CachedModels);
             settings.OcrCachedModels = AppSettings.NormalizeCachedModels(settings.OcrCachedModels);
             settings.SttCachedModels = AppSettings.NormalizeCachedModels(settings.SttCachedModels);
+            settings.SeededBuiltInActionIds = AppSettings.NormalizeCachedModels(settings.SeededBuiltInActionIds);
             if (settings.Profiles is not null)
             {
                 foreach (var p in settings.Profiles)
@@ -169,14 +170,21 @@ public sealed class SettingsService
         WriteAtomic(SettingsFilePath, json);
     }
 
-    public List<TextAction> LoadActions()
+    public List<TextAction> LoadActions() => LoadActions(settings: null);
+
+    public List<TextAction> LoadActions(AppSettings? settings)
     {
         try
         {
             if (!File.Exists(ActionsFilePath))
             {
-                var defaults = TextAction.CreateDefaults();
+                var defaults = TextAction.CreateDefaults(settings?.UiLanguage);
                 SaveActions(defaults);
+                if (settings is not null && MarkUpgradeSeedActionsAsSeen(settings) && File.Exists(SettingsFilePath))
+                {
+                    SaveSettings(settings);
+                }
+
                 return defaults;
             }
 
@@ -184,7 +192,13 @@ public sealed class SettingsService
             var actions = JsonSerializer.Deserialize<List<TextAction>>(json, JsonOptions);
             if (actions is null || actions.Count == 0)
             {
-                return TextAction.CreateDefaults();
+                var fallback = TextAction.CreateDefaults(settings?.UiLanguage);
+                if (settings is not null && MarkUpgradeSeedActionsAsSeen(settings) && File.Exists(SettingsFilePath))
+                {
+                    SaveSettings(settings);
+                }
+
+                return fallback;
             }
 
             foreach (var action in actions)
@@ -195,12 +209,79 @@ public sealed class SettingsService
                 }
             }
 
+            if (settings is not null)
+            {
+                var (actionsChanged, settingsChanged) = SeedNewBuiltInActions(actions, settings);
+                if (actionsChanged)
+                {
+                    SaveActions(actions);
+                }
+
+                if (settingsChanged)
+                {
+                    SaveSettings(settings);
+                }
+            }
+
             return actions;
         }
         catch
         {
-            return TextAction.CreateDefaults();
+            return TextAction.CreateDefaults(settings?.UiLanguage);
         }
+    }
+
+    private static bool MarkUpgradeSeedActionsAsSeen(AppSettings settings)
+    {
+        settings.SeededBuiltInActionIds = AppSettings.NormalizeCachedModels(settings.SeededBuiltInActionIds);
+        var seen = new HashSet<string>(settings.SeededBuiltInActionIds, StringComparer.OrdinalIgnoreCase);
+        var changed = false;
+        foreach (var id in TextAction.UpgradeSeedActionIds)
+        {
+            if (seen.Add(id))
+            {
+                settings.SeededBuiltInActionIds.Add(id);
+                changed = true;
+            }
+        }
+
+        return changed;
+    }
+
+    private static (bool ActionsChanged, bool SettingsChanged) SeedNewBuiltInActions(
+        List<TextAction> actions,
+        AppSettings settings)
+    {
+        settings.SeededBuiltInActionIds = AppSettings.NormalizeCachedModels(settings.SeededBuiltInActionIds);
+        var seededSet = new HashSet<string>(settings.SeededBuiltInActionIds, StringComparer.OrdinalIgnoreCase);
+        var existingIds = new HashSet<string>(
+            actions.Select(a => a.Id).Where(id => !string.IsNullOrWhiteSpace(id)),
+            StringComparer.OrdinalIgnoreCase);
+        var defaultsById = TextAction.CreateDefaults(settings.UiLanguage)
+            .ToDictionary(a => a.Id, StringComparer.OrdinalIgnoreCase);
+
+        var actionsChanged = false;
+        var settingsChanged = false;
+        foreach (var seedId in TextAction.UpgradeSeedActionIds)
+        {
+            if (seededSet.Contains(seedId))
+            {
+                continue;
+            }
+
+            seededSet.Add(seedId);
+            settings.SeededBuiltInActionIds.Add(seedId);
+            settingsChanged = true;
+
+            if (!existingIds.Contains(seedId) && defaultsById.TryGetValue(seedId, out var template))
+            {
+                actions.Add(template.Clone());
+                existingIds.Add(seedId);
+                actionsChanged = true;
+            }
+        }
+
+        return (actionsChanged, settingsChanged);
     }
 
     public void SaveActions(List<TextAction> actions)

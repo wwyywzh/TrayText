@@ -819,10 +819,8 @@ public partial class MainWindow : Window
 
         InputTitleText.Text = L.Get("Main.InputTitle");
         InputCharCountText.Text = L.Format("Main.CharCount", InputTextBox.Text.Length);
-        UploadImageLabel.Text = L.Get("Main.UploadImage");
-        UploadImageButton.ToolTip = L.Get("Main.UploadImageTip");
-        PasteImageLabel.Text = L.Get("Main.PasteImage");
-        PasteImageButton.ToolTip = L.Get("Main.PasteImageTip");
+        UploadFileLabel.Text = L.Get("Main.Upload");
+        UploadFileButton.ToolTip = L.Get("Main.UploadTip");
         PasteInputLabel.Text = L.Get("Main.Paste");
         PasteInputButton.ToolTip = L.Get("Main.PasteTip");
         ClearInputLabel.Text = L.Get("Main.Clear");
@@ -1523,8 +1521,7 @@ public partial class MainWindow : Window
         var wasStreaming = _isStreaming;
         _isStreaming = streaming;
         CancelButton.Visibility = streaming ? Visibility.Visible : Visibility.Collapsed;
-        UploadImageButton.IsEnabled = !streaming;
-        PasteImageButton.IsEnabled = !streaming;
+        UploadFileButton.IsEnabled = !streaming;
         PasteInputButton.IsEnabled = !streaming;
         ClearInputButton.IsEnabled = !streaming;
         ExtractImageTextButton.IsEnabled = !streaming && _attachedImage is not null;
@@ -3186,7 +3183,7 @@ public partial class MainWindow : Window
         ImageAttachmentBorder.Visibility = Visibility.Visible;
     }
 
-    private async void UploadImageButton_Click(object sender, RoutedEventArgs e)
+    private async void UploadFileButton_Click(object sender, RoutedEventArgs e)
     {
         if (_isStreaming)
         {
@@ -3197,8 +3194,8 @@ public partial class MainWindow : Window
         {
             var dlg = new OpenFileDialog
             {
-                Title = L.Get("Main.ImageFileDialogTitle"),
-                Filter = L.Get("Main.ImageFileDialogFilter"),
+                Title = L.Get("Main.MediaFileDialogTitle"),
+                Filter = L.Get("Main.MediaFileDialogFilter"),
                 CheckFileExists = true,
                 Multiselect = false
             };
@@ -3208,7 +3205,24 @@ public partial class MainWindow : Window
                 return;
             }
 
-            await LoadAndAttachImageFileAsync(dlg.FileName);
+            if (MeetingAudioRecorder.IsSupportedAudioFile(dlg.FileName))
+            {
+                if (_audioRecorder.IsActive || _isStoppingRecording)
+                {
+                    SetStatus(L.Get("Main.AudioBlockedWhileRecording"), isError: true);
+                    return;
+                }
+
+                await LoadAndAttachAudioFileAsync(dlg.FileName);
+            }
+            else if (ImageAttachmentService.IsSupportedImageFile(dlg.FileName))
+            {
+                await LoadAndAttachImageFileAsync(dlg.FileName);
+            }
+            else
+            {
+                SetStatus(L.Get("Main.UnsupportedMediaFile"), isError: true);
+            }
         }
         catch (Exception ex)
         {
@@ -3349,25 +3363,94 @@ public partial class MainWindow : Window
         return false;
     }
 
-    private async void PasteImageButton_Click(object sender, RoutedEventArgs e)
+    private static bool TryGetClipboardAudioFile(out string? filePath)
     {
-        if (_isStreaming)
+        filePath = null;
+        try
         {
-            return;
+            if (!Clipboard.ContainsFileDropList())
+            {
+                return false;
+            }
+
+            var files = Clipboard.GetFileDropList();
+            if (files is null)
+            {
+                return false;
+            }
+
+            foreach (string? f in files)
+            {
+                if (MeetingAudioRecorder.IsSupportedAudioFile(f) && File.Exists(f))
+                {
+                    filePath = f;
+                    return true;
+                }
+            }
+        }
+        catch
+        {
         }
 
-        await TryAttachImageFromClipboardAsync(reportError: true, includeFileDrop: true);
+        return false;
     }
 
-    private void PasteInputButton_Click(object sender, RoutedEventArgs e)
+    private async void PasteInputButton_Click(object sender, RoutedEventArgs e)
     {
         if (_isStreaming)
         {
             return;
         }
 
-        TryPopulateFromClipboard(isAutoHotKey: false);
+        await TryPasteFromClipboardAsync();
         InputTextBox.Focus();
+    }
+
+    private async Task TryPasteFromClipboardAsync()
+    {
+        try
+        {
+            if (Clipboard.ContainsText())
+            {
+                var clip = Clipboard.GetText();
+                if (!string.IsNullOrWhiteSpace(clip))
+                {
+                    InputTextBox.Text = clip;
+                    InputTextBox.CaretIndex = clip.Length;
+                    return;
+                }
+            }
+
+            if (TryGetClipboardAudioFile(out var audioPath) && audioPath is not null)
+            {
+                if (_audioRecorder.IsActive || _isStoppingRecording)
+                {
+                    SetStatus(L.Get("Main.AudioBlockedWhileRecording"), isError: true);
+                    return;
+                }
+
+                await LoadAndAttachAudioFileAsync(audioPath);
+                return;
+            }
+
+            if (ImageAttachmentService.HasClipboardImage())
+            {
+                await TryAttachImageFromClipboardAsync(reportError: true, includeFileDrop: true);
+                return;
+            }
+
+            if (Clipboard.ContainsFileDropList())
+            {
+                SetStatus(L.Get("Main.UnsupportedMediaFile"), isError: true);
+                return;
+            }
+
+            SetStatus(L.Get("Main.ClipboardNothingToPaste"));
+        }
+        catch (Exception ex)
+        {
+            SetStatus(L.Format("Main.Failed", ex.Message), isError: true);
+        }
     }
 
     private void ClearInputButton_Click(object sender, RoutedEventArgs e)
@@ -3700,11 +3783,25 @@ public partial class MainWindow : Window
         {
             if (!_isStreaming &&
                 !ReferenceEquals(Keyboard.FocusedElement, HistorySearchTextBox) &&
-                !HasNonWhitespaceClipboardText() &&
-                ImageAttachmentService.HasClipboardImage())
+                !HasNonWhitespaceClipboardText())
             {
-                e.Handled = true;
-                await TryAttachImageFromClipboardAsync(reportError: true, includeFileDrop: true);
+                if (TryGetClipboardAudioFile(out var audioPath) && audioPath is not null)
+                {
+                    e.Handled = true;
+                    if (_audioRecorder.IsActive || _isStoppingRecording)
+                    {
+                        SetStatus(L.Get("Main.AudioBlockedWhileRecording"), isError: true);
+                    }
+                    else
+                    {
+                        await LoadAndAttachAudioFileAsync(audioPath);
+                    }
+                }
+                else if (ImageAttachmentService.HasClipboardImage())
+                {
+                    e.Handled = true;
+                    await TryAttachImageFromClipboardAsync(reportError: true, includeFileDrop: true);
+                }
             }
         }
         else if (e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.Control)

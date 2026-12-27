@@ -268,6 +268,11 @@ public sealed class AppSettings
     /// </summary>
     public bool PersistHistory { get; set; } = true;
 
+    /// <summary>
+    /// 已自动注入过的升级新增内置模板 ID（用于老用户升级时一次性补充新模板，之后尊重用户删除/修改）
+    /// </summary>
+    public List<string> SeededBuiltInActionIds { get; set; } = [];
+
     public static int ClampHistoryMaxCount(int value)
     {
         return Math.Clamp(value, MinHistoryMaxCount, MaxHistoryMaxCount);
@@ -850,7 +855,8 @@ public sealed class AppSettings
             ColorTheme = ColorTheme,
             FontSizePreset = FontSizePreset,
             HistoryMaxCount = ClampHistoryMaxCount(HistoryMaxCount),
-            PersistHistory = PersistHistory
+            PersistHistory = PersistHistory,
+            SeededBuiltInActionIds = NormalizeCachedModels(SeededBuiltInActionIds)
         };
     }
 

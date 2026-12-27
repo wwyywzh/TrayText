@@ -96,7 +96,7 @@ public partial class App : Application
         _historyService = new HistoryService(settingsService.ConfigDirectory);
         _recordingHistoryService = new RecordingHistoryService(settingsService.ConfigDirectory);
         _recordingHistoryService.Load();
-        var actions = settingsService.LoadActions();
+        var actions = settingsService.LoadActions(settings);
         _aiClient = new OpenAiCompatibleClient();
         var updateService = new UpdateService();
 
