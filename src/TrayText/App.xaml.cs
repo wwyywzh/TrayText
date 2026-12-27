@@ -13,6 +13,7 @@ public partial class App : Application
     private TrayIconService? _trayIcon;
     private OpenAiCompatibleClient? _aiClient;
     private HistoryService? _historyService;
+    private RecordingHistoryService? _recordingHistoryService;
     private MainWindow? _mainWindow;
 
     protected override void OnStartup(StartupEventArgs e)
@@ -93,11 +94,20 @@ public partial class App : Application
         ThemeService.StartSystemThemeWatcher();
 
         _historyService = new HistoryService(settingsService.ConfigDirectory);
+        _recordingHistoryService = new RecordingHistoryService(settingsService.ConfigDirectory);
+        _recordingHistoryService.Load();
         var actions = settingsService.LoadActions();
         _aiClient = new OpenAiCompatibleClient();
         var updateService = new UpdateService();
 
-        _mainWindow = new MainWindow(settingsService, _historyService, _aiClient, updateService, settings, actions);
+        _mainWindow = new MainWindow(
+            settingsService,
+            _historyService,
+            _aiClient,
+            updateService,
+            settings,
+            actions,
+            _recordingHistoryService);
         MainWindow = _mainWindow;
         _ = Task.Run(MeetingAudioRecorder.CleanupOldTempRecordings);
 
@@ -159,6 +169,7 @@ public partial class App : Application
         _trayIcon?.Dispose();
         _aiClient?.Dispose();
         _historyService?.Dispose();
+        _recordingHistoryService?.Dispose();
         _singleInstance?.Dispose();
         base.OnExit(e);
     }

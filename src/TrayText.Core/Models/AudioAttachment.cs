@@ -9,8 +9,15 @@ public sealed record AudioAttachment(
     TimeSpan Duration,
     long ByteLength,
     int Channels,
-    bool IsTemporaryRecording)
+    bool IsTemporaryRecording,
+    string? RecordingId = null,
+    bool IsDualRoleStereo = false)
 {
+    /// <summary>
+    /// True 表示 TrayText 自身录制的 2 声道物理分轨会议音频（左=我 / 右=对方）。
+    /// </summary>
+    public bool EffectiveDualRoleStereo => (IsDualRoleStereo || IsTemporaryRecording) && Channels == 2;
+
     public string Format => Path.GetExtension(FilePath).TrimStart('.').ToLowerInvariant() switch
     {
         "m4a" or "aac" => "m4a",

@@ -597,7 +597,7 @@ public sealed class MeetingAudioRecorder : IDisposable
             }
 
             // 仅 TrayText 自身录制的 2 声道会议音频代表物理分轨（左=我 / 右=对方）；外部普通立体声/环绕声不开启 Deepgram multichannel
-            var isDualRoleMeetingAudio = audio.IsTemporaryRecording && audio.Channels == 2;
+            var isDualRoleMeetingAudio = audio.EffectiveDualRoleStereo;
 
             if (splitStereoChannels && audio.Channels == 2)
             {
@@ -753,7 +753,7 @@ public sealed class MeetingAudioRecorder : IDisposable
 
             var read = _source.Read(_sourceBuffer, 0, needed);
             var frames = read / _channels;
-            var scale = 1.0f / _channels;
+            var scale = 1.0f / MathF.Sqrt(_channels);
             for (var f = 0; f < frames; f++)
             {
                 var baseIdx = f * _channels;
@@ -1010,7 +1010,7 @@ public sealed class MeetingAudioRecorder : IDisposable
                 {
                     rollback = DetachSpeakerCaptureLocked();
                 }
-                else if (_sessionGeneration == expectedGeneration)
+                else if (_sessionGeneration == expectedGeneration && _speakerCapture is null)
                 {
                     _speakerReady = false;
                 }
@@ -1068,7 +1068,7 @@ public sealed class MeetingAudioRecorder : IDisposable
             {
                 lock (_sync)
                 {
-                    if (_sessionGeneration == expectedGeneration)
+                    if (_sessionGeneration == expectedGeneration && _micCapture is null)
                     {
                         _micReady = false;
                     }
@@ -1133,7 +1133,7 @@ public sealed class MeetingAudioRecorder : IDisposable
                 {
                     rollback = DetachMicCaptureLocked();
                 }
-                else if (_sessionGeneration == expectedGeneration)
+                else if (_sessionGeneration == expectedGeneration && _micCapture is null)
                 {
                     _micReady = false;
                 }

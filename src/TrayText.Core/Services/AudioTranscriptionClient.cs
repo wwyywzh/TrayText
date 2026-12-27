@@ -699,6 +699,8 @@ public sealed class AudioTranscriptionClient
 
         return responseBody.Contains("unsupported", StringComparison.OrdinalIgnoreCase) ||
                responseBody.Contains("not supported", StringComparison.OrdinalIgnoreCase) ||
+               responseBody.Contains("does not support", StringComparison.OrdinalIgnoreCase) ||
+               responseBody.Contains("doesn't support", StringComparison.OrdinalIgnoreCase) ||
                responseBody.Contains("unknown", StringComparison.OrdinalIgnoreCase) ||
                responseBody.Contains("unrecognized", StringComparison.OrdinalIgnoreCase) ||
                responseBody.Contains("invalid", StringComparison.OrdinalIgnoreCase) ||

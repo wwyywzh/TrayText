@@ -438,9 +438,20 @@ public sealed class UpdateService
                     verified = true;
                 }
 
-                // 若目标文件恰好同名占用，自动生成带序号文件名避免覆盖失败
+                // 若目标文件恰好同名占用，自动生成带序号文件名避免覆盖失败；对杀软短暂占用增加重试
                 finalPath = ResolveWritablePath(finalPath);
-                File.Move(tempPath, finalPath, overwrite: true);
+                for (var attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        File.Move(tempPath, finalPath, overwrite: true);
+                        break;
+                    }
+                    catch (Exception ex) when (attempt < 5 && (ex is IOException || ex is UnauthorizedAccessException))
+                    {
+                        await Task.Delay(150 * attempt, cancellationToken);
+                    }
+                }
 
                 var successMsg = verified
                     ? (en ? $"Downloaded and SHA256 verified: {Path.GetFileName(finalPath)}" : $"下载完成并通过 SHA256 校验：{Path.GetFileName(finalPath)}")

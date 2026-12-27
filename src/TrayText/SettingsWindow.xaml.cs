@@ -866,6 +866,7 @@ public partial class SettingsWindow : Window
         _testCts = currentCts;
 
         var candidate = BuildSettingsFromControls();
+        var testedProfileId = candidate.ActiveProfileId;
         TestConnectionButton.IsEnabled = false;
         TestResultText.Visibility = Visibility.Visible;
         TestResultText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
@@ -879,22 +880,40 @@ public partial class SettingsWindow : Window
                 return;
             }
 
-            TestResultText.Text = result.Message;
-            TestResultText.SetResourceReference(
-                TextBlock.ForegroundProperty,
-                result.Success ? "SuccessFgBrush" : "ErrorFgBrush");
+            var sameProfile = string.Equals(_activeProfileId, testedProfileId, StringComparison.OrdinalIgnoreCase);
+            if (sameProfile)
+            {
+                TestResultText.Text = result.Message;
+                TestResultText.SetResourceReference(
+                    TextBlock.ForegroundProperty,
+                    result.Success ? "SuccessFgBrush" : "ErrorFgBrush");
+            }
 
             if (result.Models.Count > 0)
             {
-                var currentText = ModelComboBox.Text;
-                _cachedModels = AppSettings.NormalizeCachedModels(result.Models);
-                ModelComboBox.ItemsSource = _cachedModels;
-                ModelComboBox.Text = string.IsNullOrWhiteSpace(currentText) ? _cachedModels[0] : currentText;
+                var normalized = AppSettings.NormalizeCachedModels(result.Models);
+                if (sameProfile)
+                {
+                    var currentText = ModelComboBox.Text;
+                    _cachedModels = normalized;
+                    ModelComboBox.ItemsSource = _cachedModels;
+                    ModelComboBox.Text = string.IsNullOrWhiteSpace(currentText) ? _cachedModels[0] : currentText;
+                }
+                else
+                {
+                    var targetProfile = _editableProfiles.FirstOrDefault(p =>
+                        string.Equals(p.Id, testedProfileId, StringComparison.OrdinalIgnoreCase));
+                    if (targetProfile is not null)
+                    {
+                        targetProfile.CachedModels = normalized;
+                    }
+                }
             }
         }
         catch (Exception ex)
         {
-            if (ReferenceEquals(_testCts, currentCts))
+            if (ReferenceEquals(_testCts, currentCts) &&
+                string.Equals(_activeProfileId, testedProfileId, StringComparison.OrdinalIgnoreCase))
             {
                 TestResultText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
                 TestResultText.Text = ex.Message;
@@ -1897,7 +1916,13 @@ public partial class SettingsWindow : Window
         {
             var plan = await InPlaceUpdateService.StageAsync(
                 candidate, _updateService, DiscoveredUpdate, asset,
-                currentExePath, stagingDir, progress, ct);
+                currentExePath, stagingDir, progress, ct,
+                stageMsg => Dispatcher.BeginInvoke(() =>
+                {
+                    if (!_isUpdatingInPlace || ct.IsCancellationRequested) return;
+                    UpdateProgressBar.IsIndeterminate = true;
+                    UpdateStatusText.Text = stageMsg;
+                }));
 
             if (ct.IsCancellationRequested)
             {
@@ -1915,11 +1940,16 @@ public partial class SettingsWindow : Window
             handoffStarted = true;
             UpdateProgressBar.IsIndeterminate = true;
             UpdateStatusText.SetResourceReference(TextBlock.ForegroundProperty, "SuccessFgBrush");
-            UpdateStatusText.Text = L.Get("Update.Restarting");
+            UpdateStatusText.Text = plan.RequiresElevation
+                ? (L.IsEnglish ? "Requesting administrator permission to replace & restart..." : "下载完成，正在请求管理员权限以替换并重启...")
+                : L.Get("Update.Restarting");
             ViewUpdateButton.IsEnabled = false;
             CancelDialogButton.IsEnabled = false;
 
-            var (ok, message) = InPlaceUpdateService.ApplyUpdate(plan, Environment.ProcessId, L.IsEnglish);
+            await Task.Delay(50);
+            var isEnglish = L.IsEnglish;
+            var pid = Environment.ProcessId;
+            var (ok, message) = await Task.Run(() => InPlaceUpdateService.ApplyUpdate(plan, pid, isEnglish));
             if (!ok)
             {
                 handoffStarted = false;
@@ -1984,12 +2014,16 @@ public partial class SettingsWindow : Window
 
         _testCts?.Cancel();
         _testCts?.Dispose();
+        _testCts = null;
         _ocrTestCts?.Cancel();
         _ocrTestCts?.Dispose();
+        _ocrTestCts = null;
         _sttTestCts?.Cancel();
         _sttTestCts?.Dispose();
+        _sttTestCts = null;
         _updateCts?.Cancel();
         _updateCts?.Dispose();
+        _updateCts = null;
         base.OnClosed(e);
     }
 }

@@ -1044,6 +1044,43 @@ internal static class Program
                     AssertTrue(!mainWin.IsRecordingActive, "StartMeetingRecording must refuse to start while audio is attached");
                     clearAudioMethod.Invoke(mainWin, null);
                     AssertTrue(recBtn.IsEnabled, "RecordMeetingButton must re-enable after removing attached audio");
+
+                    // Meeting Recordings History Tab UI: unlimited persistence, restore, audio preserved on ClearAttachedAudio
+                    var recHistoryDir = Path.Combine(tempDir, "rec-ui-test");
+                    using var recHistorySvc = new RecordingHistoryService(recHistoryDir);
+                    recHistorySvc.Load();
+                    var srcRecWav = Path.Combine(tempDir, "meeting-src.wav");
+                    File.Copy(dummyWav, srcRecWav, overwrite: true);
+                    var (savedOk, savedRec) = recHistorySvc.SaveRecordedFileAsync(
+                        srcRecWav, "Q4 Architecture Review", TimeSpan.FromSeconds(125), 2, isDualRoleStereo: true)
+                        .GetAwaiter().GetResult();
+                    AssertTrue(savedOk.Success && savedRec is not null, "SaveRecordedFileAsync should succeed");
+                    recHistorySvc.UpdateContentAsync(savedRec!.Id, "[Me]: Let's ship v1.0.13.", "Summary: Ship v1.0.13", "Summarize", "gpt-4o-mini")
+                        .GetAwaiter().GetResult();
+
+                    var recWin = new MainWindow(settingsSvc, histSvc, ai, updSvc, settings, actions, recHistorySvc);
+                    recWin.SwitchHistoryTab(1);
+                    var recListBox = (ListBox)recWin.FindName("RecordingsListBox");
+                    var histListBox = (ListBox)recWin.FindName("HistoryListBox");
+                    AssertEqual(Visibility.Visible, recListBox.Visibility, "RecordingsListBox must be visible on Recordings tab");
+                    AssertEqual(Visibility.Collapsed, histListBox.Visibility, "HistoryListBox must be hidden on Recordings tab");
+                    AssertEqual(1, recListBox.Items.Count, "RecordingsListBox must show the saved meeting recording");
+
+                    recWin.RestoreRecordingEntry(savedRec);
+                    var renameAudioBtn = (Button)recWin.FindName("RenameAudioButton");
+                    var attachedAudioName = (TextBlock)recWin.FindName("AttachedAudioNameText");
+                    AssertEqual(Visibility.Visible, renameAudioBtn.Visibility, "RenameAudioButton must appear for persisted recordings");
+                    AssertEqual("Q4 Architecture Review", attachedAudioName.Text);
+
+                    var savedAudioDiskPath = recHistorySvc.ResolveAudioPath(savedRec);
+                    AssertTrue(File.Exists(savedAudioDiskPath), "Persisted recording audio file must exist on disk");
+                    recWin.ClearAttachedAudio();
+                    AssertTrue(File.Exists(savedAudioDiskPath), "Clearing attachment from input bar must NOT delete persisted recording audio");
+                    AssertEqual(Visibility.Collapsed, renameAudioBtn.Visibility, "RenameAudioButton must hide when attachment cleared");
+
+                    recWin.PrepareForExit();
+                    recWin.Close();
+                    AssertTrue(File.Exists(savedAudioDiskPath), "Exiting MainWindow must NOT delete persisted recording audio");
                 }
 
                 mainWin.PrepareForExit();
@@ -3056,6 +3093,181 @@ internal static class Program
                 finally
                 {
                     serverCts.Cancel();
+                    server.Stop();
+                    try { await serverTask.WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        });
+
+        // 26. v1.0.13: Unlimited RecordingHistoryService, Cross-Account UAC Staging & STT "does not support" Downgrade
+        await RunTest("v1.0.13 Unlimited Recording History, UAC Staging & STT Downgrade", async () =>
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), "TrayText_RecHistTest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                // 26a. Unlimited (> 20) persistent recordings + DPAPI encryption + rename + transcript/summary + delete
+                var recConfigDir = Path.Combine(tempDir, "cfg");
+                using (var svc = new RecordingHistoryService(recConfigDir))
+                {
+                    svc.Load();
+                    for (var i = 1; i <= 25; i++)
+                    {
+                        var srcAudio = Path.Combine(tempDir, $"src-{i}.m4a");
+                        await File.WriteAllBytesAsync(srcAudio, Encoding.UTF8.GetBytes($"FAKE-AUDIO-DATA-{i:D2}"));
+                        var (res, entry) = await svc.SaveRecordedFileAsync(
+                            srcAudio,
+                            $"Weekly Sync #{i}",
+                            TimeSpan.FromSeconds(60 + i),
+                            channels: 2,
+                            isDualRoleStereo: true);
+                        AssertTrue(res.Success && entry is not null, $"Recording #{i} save failed: {res.ErrorMessage}");
+                        AssertTrue(svc.AudioFileExists(entry!), $"Recording #{i} audio file must exist permanently");
+                    }
+
+                    AssertEqual(25, svc.Count, "Recording history must NOT be capped at 20 entries");
+
+                    var target = svc.GetAll().First(e => e.Title == "Weekly Sync #25");
+                    var renameRes = await svc.RenameAsync(target.Id, "2026 Q4 产品评审会");
+                    AssertTrue(renameRes.Success, "RenameAsync should succeed");
+
+                    var contentRes = await svc.UpdateContentAsync(
+                        target.Id,
+                        transcriptText: "[我]: 确认 v1.0.13 发布计划。",
+                        summaryText: "会议纪要：确定上线永久会议录音历史页签。",
+                        summaryActionName: "总结",
+                        model: "gpt-4o-mini");
+                    AssertTrue(contentRes.Success, "UpdateContentAsync should succeed");
+
+                    // Verify recordings.dat is DPAPI encrypted (no plaintext leakage)
+                    var rawIndex = await File.ReadAllTextAsync(svc.IndexFilePath);
+                    AssertTrue(rawIndex.StartsWith("dpapi:", StringComparison.Ordinal), "recordings.dat must be DPAPI encrypted");
+                    AssertTrue(!rawIndex.Contains("产品评审会", StringComparison.Ordinal), "recordings.dat must not contain plaintext title");
+                    AssertTrue(!rawIndex.Contains("永久会议录音", StringComparison.Ordinal), "recordings.dat must not contain plaintext summary");
+                }
+
+                // Reload in a fresh service instance
+                using (var reloaded = new RecordingHistoryService(recConfigDir))
+                {
+                    var loaded = reloaded.Load();
+                    AssertEqual(25, loaded.Count, "All 25 recordings must persist across reload");
+
+                    var renamedMatch = reloaded.Search("产品评审会");
+                    AssertEqual(1, renamedMatch.Count, "Search must find renamed meeting title");
+                    AssertEqual("2026 Q4 产品评审会", renamedMatch[0].Title);
+                    AssertTrue(renamedMatch[0].TranscriptText.Contains("v1.0.13", StringComparison.Ordinal), "Transcript must persist");
+                    AssertTrue(renamedMatch[0].SummaryText.Contains("永久会议录音", StringComparison.Ordinal), "Summary must persist");
+                    AssertEqual("总结", renamedMatch[0].SummaryActionName);
+                    AssertTrue(reloaded.AudioFileExists(renamedMatch[0]), "Audio file must still exist after reload");
+
+                    var summarySearch = reloaded.Search("永久会议录音");
+                    AssertEqual(1, summarySearch.Count, "Search must match summary text");
+
+                    var pathBeforeDelete = reloaded.ResolveAudioPath(renamedMatch[0]);
+                    var delRes = await reloaded.RemoveAsync(renamedMatch[0].Id, deleteAudioFile: true);
+                    AssertTrue(delRes.Success, "RemoveAsync should succeed");
+                    AssertEqual(24, reloaded.Count, "Count should drop to 24 after deleting one entry");
+                    AssertTrue(!File.Exists(pathBeforeDelete), "Explicit delete should remove audio file from disk");
+                }
+
+                // Path traversal checks & EffectiveDualRoleStereo semantics
+                AssertTrue(RecordingHistoryService.IsSafeAudioFileName("recording-20261226-01.m4a"), "Simple filename should be allowed");
+                AssertTrue(!RecordingHistoryService.IsSafeAudioFileName("../evil.m4a"), "Parent traversal must be blocked");
+                AssertTrue(!RecordingHistoryService.IsSafeAudioFileName("sub\\evil.m4a"), "Backslash path must be blocked");
+                AssertTrue(!RecordingHistoryService.IsSafeAudioFileName("sub/evil.m4a"), "Forward slash path must be blocked");
+                AssertTrue(!RecordingHistoryService.IsSafeAudioFileName(@"C:\evil.m4a"), "Rooted path must be blocked");
+
+                var persistedDual = new AudioAttachment("a.m4a", "Meeting", TimeSpan.FromSeconds(10), 100, 2, IsTemporaryRecording: false, RecordingId: "abc", IsDualRoleStereo: true);
+                var legacyTempDual = new AudioAttachment("b.m4a", "Meeting", TimeSpan.FromSeconds(10), 100, 2, IsTemporaryRecording: true);
+                var externalStereo = new AudioAttachment("c.mp3", "Podcast", TimeSpan.FromSeconds(10), 100, 2, IsTemporaryRecording: false, RecordingId: null, IsDualRoleStereo: false);
+                AssertTrue(persistedDual.EffectiveDualRoleStereo, "Persisted TrayText dual-role stereo must enable dual-role channel split");
+                AssertTrue(legacyTempDual.EffectiveDualRoleStereo, "Legacy temporary stereo must enable dual-role channel split");
+                AssertTrue(!externalStereo.EffectiveDualRoleStereo, "External stereo must NOT enable dual-role channel split");
+
+                // 26b. InPlaceUpdateService cross-account UAC staging & target path validation
+                AssertTrue(
+                    InPlaceUpdateService.IsValidElevatedStagingPath(@"C:\Users\alice\AppData\Local\TrayText\.traytext-update-staging\TrayText.exe"),
+                    "Cross-account user fallback staging path must be accepted");
+                AssertTrue(
+                    !InPlaceUpdateService.IsValidElevatedStagingPath(@"C:\Temp\TrayText.exe"),
+                    "Arbitrary temp staging path must be rejected");
+                AssertTrue(
+                    !InPlaceUpdateService.IsValidElevatedStagingPath(@"C:\Users\alice\AppData\Local\TrayText\.traytext-update-staging\..\evil.exe"),
+                    "Traversal out of staging dir must be rejected");
+                AssertTrue(
+                    InPlaceUpdateService.IsAllowedTargetExecutablePath(@"C:\traytext\TrayText.exe"),
+                    "Standard C:\\traytext\\TrayText.exe target must be allowed");
+                AssertTrue(
+                    InPlaceUpdateService.IsAllowedTargetExecutablePath(@"C:\traytext\TrayText-v1.0.12.exe"),
+                    "Versioned TrayText-*.exe target must be allowed");
+                AssertTrue(
+                    !InPlaceUpdateService.IsAllowedTargetExecutablePath(@"C:\traytext\notepad.exe"),
+                    "Non-TrayText executable target must be rejected");
+                AssertTrue(
+                    !InPlaceUpdateService.IsAllowedTargetExecutablePath(@"C:\Windows\System32\TrayText.exe"),
+                    "Windows directory target must be rejected");
+
+                // 26c. STT "does not support" phrasing triggers targeted downgrade retry
+                var port = GetFreePort();
+                var attempts = 0;
+                using var server = new HttpListener();
+                server.Prefixes.Add($"http://127.0.0.1:{port}/");
+                server.Start();
+                using var cts = new CancellationTokenSource();
+                var serverTask = Task.Run(async () =>
+                {
+                    while (!cts.IsCancellationRequested)
+                    {
+                        HttpListenerContext ctx;
+                        try { ctx = await server.GetContextAsync(); }
+                        catch { break; }
+
+                        using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                        var body = await reader.ReadToEndAsync();
+                        var n = Interlocked.Increment(ref attempts);
+
+                        ctx.Response.ContentType = "application/json";
+                        if (n == 1 && body.Contains("name=\"diarize\"", StringComparison.Ordinal))
+                        {
+                            ctx.Response.StatusCode = 400;
+                            var err = Encoding.UTF8.GetBytes("{\"error\":{\"message\":\"This model does not support 'diarize' parameter.\"}}");
+                            await ctx.Response.OutputStream.WriteAsync(err);
+                        }
+                        else
+                        {
+                            ctx.Response.StatusCode = 200;
+                            var ok = Encoding.UTF8.GetBytes("{\"text\":\"Does-not-support downgrade ok\"}");
+                            await ctx.Response.OutputStream.WriteAsync(ok);
+                        }
+                        ctx.Response.Close();
+                    }
+                });
+
+                try
+                {
+                    var slice = new AudioChunkSlice([1, 2, 3, 4], "slice26.wav", "wav", "audio/wav", 1, TimeSpan.Zero);
+                    var stt = new AudioTranscriptionClient();
+                    var sttSettings = new AppSettings
+                    {
+                        ProxyMode = ProxyMode.Direct,
+                        UiLanguage = "en-US",
+                        SttProvider = SttProvider.Mistral,
+                        SttBaseUrl = $"http://127.0.0.1:{port}/v1",
+                        SttApiKey = "k",
+                        SttModel = "voxtral-mini-transcribe-3",
+                        SttDiarize = true
+                    };
+                    var text = await stt.TranscribeSingleSliceAsync(sttSettings, slice, CancellationToken.None);
+                    AssertEqual("Does-not-support downgrade ok", text);
+                    AssertEqual(2, attempts, "'does not support' error must downgrade and retry once");
+                }
+                finally
+                {
+                    cts.Cancel();
                     server.Stop();
                     try { await serverTask.WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
                 }

@@ -111,7 +111,12 @@ public static class InPlaceUpdateService
 
         try
         {
-            File.Move(currentPath, backupPath);
+            RetryFileOperation(() => File.Move(currentPath, backupPath), maxAttempts: 6, delayMs: 200);
+        }
+        catch (UnauthorizedAccessException) when (startNewProcess is null)
+        {
+            // 目录虽允许创建新文件，但无权修改/重命名现有 EXE（例如 C:\traytext 归管理员所有）：自动降级为 UAC 提权原地替换
+            return TryFallbackToElevatedApply(stagedPath, currentPath, currentProcessId, isEnglish);
         }
         catch (Exception ex)
         {
@@ -122,14 +127,14 @@ public static class InPlaceUpdateService
 
         try
         {
-            File.Move(stagedPath, currentPath);
+            RetryFileOperation(() => File.Move(stagedPath, currentPath), maxAttempts: 8, delayMs: 200);
         }
         catch (Exception ex)
         {
             Rollback(currentPath, backupPath);
             return (false, isEnglish
-                ? $"The new version could not be moved into place: {ex.Message}"
-                : $"新版本文件无法移动到原路径：{ex.Message}");
+                ? $"The new version could not be moved into place (it may be temporarily locked by antivirus): {ex.Message}"
+                : $"新版本文件无法移动到原路径（可能被杀毒软件短暂占用）：{ex.Message}");
         }
 
         var started = false;
@@ -158,6 +163,48 @@ public static class InPlaceUpdateService
         }
 
         return (true, null);
+    }
+
+    private static (bool Success, string? Message) TryFallbackToElevatedApply(
+        string stagedPath,
+        string currentPath,
+        int currentProcessId,
+        bool isEnglish)
+    {
+        try
+        {
+            var fallbackDir = GetUserFallbackStagingDirectory();
+            Directory.CreateDirectory(fallbackDir);
+            var elevatedStaged = IsPathWithinDirectory(stagedPath, fallbackDir)
+                ? stagedPath
+                : Path.Combine(fallbackDir, "elevated-" + Path.GetFileName(stagedPath));
+
+            if (!string.Equals(Path.GetFullPath(stagedPath), Path.GetFullPath(elevatedStaged), StringComparison.OrdinalIgnoreCase))
+            {
+                RetryFileOperation(() => File.Copy(stagedPath, elevatedStaged, overwrite: true), maxAttempts: 5, delayMs: 200);
+            }
+
+            if (!StartElevatedApplyProcess(elevatedStaged, currentProcessId, currentPath))
+            {
+                return (false, isEnglish
+                    ? "Could not launch the elevated updater. The current program was not modified."
+                    : "无法启动管理员提权更新进程，当前程序未受影响。");
+            }
+
+            return (true, null);
+        }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            return (false, isEnglish
+                ? "Administrator permission was cancelled. The current program was not modified."
+                : "已取消管理员授权，当前程序未受影响。");
+        }
+        catch (Exception ex)
+        {
+            return (false, isEnglish
+                ? $"Failed to request administrator permission: {ex.Message}"
+                : $"请求管理员权限失败：{ex.Message}");
+        }
     }
 
     private static string QuoteWindowsArgument(string value)
@@ -213,6 +260,59 @@ public static class InPlaceUpdateService
         }
     }
 
+    /// <summary>
+    /// 允许当前用户的 LocalAppData 暂存目录，同时兼容标准用户通过 UAC 切换到另一个管理员账号时
+    /// 暂存文件位于原用户 AppData\Local\TrayText\.traytext-update-staging 目录下的情况。
+    /// </summary>
+    internal static bool IsValidElevatedStagingPath(string fullStagedExePath)
+    {
+        if (string.IsNullOrWhiteSpace(fullStagedExePath))
+        {
+            return false;
+        }
+
+        string resolved;
+        try
+        {
+            resolved = Path.GetFullPath(fullStagedExePath);
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (IsPathWithinDirectory(resolved, GetUserFallbackStagingDirectory()))
+        {
+            return true;
+        }
+
+        try
+        {
+            var dir = Path.GetDirectoryName(resolved);
+            if (string.IsNullOrWhiteSpace(dir)) return false;
+            var stagingFolderName = Path.GetFileName(dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (!string.Equals(stagingFolderName, StagingDirectoryName, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var parentDir = Path.GetDirectoryName(dir);
+            if (string.IsNullOrWhiteSpace(parentDir)) return false;
+            var parentName = Path.GetFileName(parentDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (!string.Equals(parentName, "TrayText", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var normalized = resolved.Replace('/', '\\');
+            return normalized.Contains(@"\AppData\Local\TrayText\.traytext-update-staging\", StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static void RetryFileOperation(Action operation, int maxAttempts = 5, int delayMs = 150)
     {
         for (var attempt = 1; ; attempt++)
@@ -244,7 +344,7 @@ public static class InPlaceUpdateService
     }
 
     /// <summary>
-    /// 校验提权原地替换的目标路径：必须为绝对路径、位于非 Windows 系统目录下、且文件名必须为 TrayText.exe 或 TrayText-*.exe（兼容 Lite 单文件命名）。
+    /// 校验提权原地替换的目标路径：必须为绝对路径、位于非 Windows 系统目录下、且文件名必须以 TrayText 开头并以 .exe 结尾。
     /// </summary>
     public static bool IsAllowedTargetExecutablePath(string? targetExePath)
     {
@@ -271,9 +371,8 @@ public static class InPlaceUpdateService
 
         var fileName = Path.GetFileName(fullTarget);
         var isTrayTextName =
-            string.Equals(fileName, MainExeFileName, StringComparison.OrdinalIgnoreCase) ||
-            (fileName.StartsWith("TrayText-", StringComparison.OrdinalIgnoreCase) &&
-             fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase));
+            fileName.StartsWith("TrayText", StringComparison.OrdinalIgnoreCase) &&
+            fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
 
         if (!isTrayTextName)
         {
@@ -357,7 +456,7 @@ public static class InPlaceUpdateService
             return false;
         }
 
-        if (enforceFallbackStagingDir && !IsPathWithinDirectory(fullStaged, GetUserFallbackStagingDirectory()))
+        if (enforceFallbackStagingDir && !IsValidElevatedStagingPath(fullStaged))
         {
             errorMessage = "Elevated updater must run from the TrayText staging directory.";
             return false;
@@ -372,7 +471,7 @@ public static class InPlaceUpdateService
         {
             if (File.Exists(fullTarget))
             {
-                RetryFileOperation(() => File.Move(fullTarget, backupPath));
+                RetryFileOperation(() => File.Move(fullTarget, backupPath), maxAttempts: 8, delayMs: 200);
             }
         }
         catch (Exception ex)
@@ -383,7 +482,7 @@ public static class InPlaceUpdateService
 
         try
         {
-            RetryFileOperation(() => File.Copy(fullStaged, fullTarget, overwrite: true));
+            RetryFileOperation(() => File.Copy(fullStaged, fullTarget, overwrite: true), maxAttempts: 8, delayMs: 200);
         }
         catch (Exception ex)
         {
@@ -548,7 +647,8 @@ public static class InPlaceUpdateService
         string currentExePath,
         string stagingDirectory,
         IProgress<double>? progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<string>? onStageStatus = null)
     {
         var en = settings.IsEnglishUi;
 
@@ -607,6 +707,7 @@ public static class InPlaceUpdateService
             string stagedExe;
             if (isZip)
             {
+                onStageStatus?.Invoke(en ? "Extracting update package..." : "下载完成，正在解压更新包...");
                 stagedExe = Path.Combine(effectiveStagingDir, "staged-" + Guid.NewGuid().ToString("N") + ".exe");
 
                 // 解压 60+ MB 的独立版 ZIP 属于 CPU/IO 密集操作，放到后台线程，避免更新窗口假死
@@ -638,6 +739,7 @@ public static class InPlaceUpdateService
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            onStageStatus?.Invoke(en ? "Verifying update package..." : "正在验证新版本程序...");
 
             if (!await Task.Run(() => LooksLikeExecutable(stagedExe), cancellationToken))
             {
