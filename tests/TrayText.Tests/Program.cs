@@ -3476,7 +3476,7 @@ internal static class Program
                         };
                         var actions = TextAction.CreateDefaults();
                         using var ai = new OpenAiCompatibleClient();
-                        using var updSvc = new UpdateService();
+                        var updSvc = new UpdateService();
 
                         var win = new MainWindow(settingsSvc, histSvc, ai, updSvc, settings, actions, recSvc);
                         win.RestoreRecordingEntry(savedEntry);
