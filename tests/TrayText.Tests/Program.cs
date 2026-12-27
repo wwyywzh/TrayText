@@ -1080,7 +1080,14 @@ internal static class Program
 
                     // Selecting a text history entry must clear the attached recording bar from the input box
                     var restoreHistoryMethod = typeof(MainWindow).GetMethod("RestoreHistoryEntry", BindingFlags.NonPublic | BindingFlags.Instance)!;
-                    var textEntry = histSvc.GetAll()[0];
+                    var textEntry = new HistoryEntry
+                    {
+                        Id = "txt-history-1",
+                        ActionName = "Summarize",
+                        InputText = "plain text source",
+                        OutputText = "plain text output",
+                        TimestampUtc = DateTimeOffset.UtcNow
+                    };
                     restoreHistoryMethod.Invoke(recWin, [textEntry]);
                     AssertEqual(Visibility.Collapsed, audioBar.Visibility, "Selecting a text history entry must clear the attached recording bar");
                     AssertEqual(Visibility.Collapsed, renameAudioBtn.Visibility, "RenameAudioButton must hide after switching to text history");
