@@ -11,7 +11,7 @@
     <AssemblyName>TrayText</AssemblyName>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <Product>TrayText</Product>
-    <Version>1.0.16</Version>
+    <Version>1.0.17</Version>
   </PropertyGroup>
 
   <ItemGroup>
