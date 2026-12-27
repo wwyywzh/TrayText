@@ -22,13 +22,13 @@ public sealed class RecordingHistoryService : IDisposable
     private readonly object _sync = new();
     private readonly SemaphoreSlim _ioGate = new(1, 1);
     private List<RecordingEntry> _entries = [];
-    private long _revision;
-    private long _persistedRevision;
+    private bool _pendingCorruptBackup;
     private volatile bool _disposed;
 
     public string ConfigDirectory { get; }
     public string RecordingsDirectory => Path.Combine(ConfigDirectory, "recordings");
     public string IndexFilePath => Path.Combine(ConfigDirectory, "recordings.dat");
+    public string? LastLoadWarning { get; private set; }
 
     public RecordingHistoryService(string? configDirectory = null)
     {
@@ -82,13 +82,35 @@ public sealed class RecordingHistoryService : IDisposable
 
     public IReadOnlyList<RecordingEntry> Load()
     {
-        var loaded = LoadFromDisk();
-        lock (_sync)
+        if (_disposed) return [];
+
+        _ioGate.Wait();
+        try
         {
-            _entries = loaded;
-            _revision++;
-            _persistedRevision = _revision;
-            return _entries.Select(e => e.Clone()).ToList();
+            LastLoadWarning = null;
+            var loaded = LoadFromDisk(out var loadError, out var needsBackup);
+            if (loadError is not null)
+            {
+                var backupPath = needsBackup ? TryBackupCorruptIndexFile() : null;
+                _pendingCorruptBackup = needsBackup && string.IsNullOrWhiteSpace(backupPath) && File.Exists(IndexFilePath);
+                LastLoadWarning = string.IsNullOrWhiteSpace(backupPath)
+                    ? loadError
+                    : $"{loadError} (backup: {Path.GetFileName(backupPath)})";
+            }
+            else
+            {
+                _pendingCorruptBackup = false;
+            }
+
+            lock (_sync)
+            {
+                _entries = loaded;
+                return _entries.Select(e => e.Clone()).ToList();
+            }
+        }
+        finally
+        {
+            TryReleaseIoGate();
         }
     }
 
@@ -134,6 +156,7 @@ public sealed class RecordingHistoryService : IDisposable
 
     /// <summary>
     /// 将刚录好的临时音频文件安全移入持久化的 recordings 目录，并创建录音历史记录。
+    /// 索引落盘成功后再删除源文件；若写索引失败，清理目标副本并保留源文件以供回退使用。
     /// </summary>
     public async Task<(HistoryOperationResult Result, RecordingEntry? Entry)> SaveRecordedFileAsync(
         string sourceAudioPath,
@@ -163,22 +186,12 @@ public sealed class RecordingHistoryService : IDisposable
         try
         {
             Directory.CreateDirectory(RecordingsDirectory);
-            await Task.Run(() =>
-            {
-                try
-                {
-                    File.Move(sourceAudioPath, destPath, overwrite: true);
-                }
-                catch
-                {
-                    File.Copy(sourceAudioPath, destPath, overwrite: true);
-                    TryDeleteFile(sourceAudioPath);
-                }
-            }).ConfigureAwait(false);
+            await Task.Run(() => File.Copy(sourceAudioPath, destPath, overwrite: true)).ConfigureAwait(false);
             byteLength = new FileInfo(destPath).Length;
         }
         catch (Exception ex)
         {
+            TryDeleteFile(destPath);
             return (new HistoryOperationResult(false, ex.Message), null);
         }
 
@@ -195,7 +208,18 @@ public sealed class RecordingHistoryService : IDisposable
         };
 
         var addRes = await AddAsync(entry).ConfigureAwait(false);
-        return (addRes, addRes.Success ? entry.Clone() : null);
+        if (!addRes.Success)
+        {
+            await Task.Run(() => TryDeleteFile(destPath)).ConfigureAwait(false);
+            return (addRes, null);
+        }
+
+        if (!string.Equals(Path.GetFullPath(sourceAudioPath), Path.GetFullPath(destPath), StringComparison.OrdinalIgnoreCase))
+        {
+            await Task.Run(() => TryDeleteFile(sourceAudioPath)).ConfigureAwait(false);
+        }
+
+        return (addRes, entry.Clone());
     }
 
     public async Task<HistoryOperationResult> AddAsync(RecordingEntry entry)
@@ -221,13 +245,39 @@ public sealed class RecordingHistoryService : IDisposable
             clean.Title = clean.AudioFileName;
         }
 
-        lock (_sync)
+        return await Task.Run(async () =>
         {
-            _entries.Insert(0, clean);
-            _revision++;
-        }
+            if (!await TryEnterIoGateAsync().ConfigureAwait(false))
+            {
+                return new HistoryOperationResult(false, "RecordingHistoryService has been disposed.");
+            }
 
-        return await PersistLatestSnapshotAsync().ConfigureAwait(false);
+            try
+            {
+                List<RecordingEntry> candidate;
+                lock (_sync)
+                {
+                    candidate = [clean, .. _entries.Select(e => e.Clone())];
+                }
+
+                var writeRes = WriteIndexToDisk(candidate);
+                if (!writeRes.Success)
+                {
+                    return writeRes;
+                }
+
+                lock (_sync)
+                {
+                    _entries = candidate;
+                }
+
+                return new HistoryOperationResult(true);
+            }
+            finally
+            {
+                TryReleaseIoGate();
+            }
+        }).ConfigureAwait(false);
     }
 
     public async Task<HistoryOperationResult> RenameAsync(string id, string newTitle)
@@ -243,24 +293,51 @@ public sealed class RecordingHistoryService : IDisposable
             return new HistoryOperationResult(false, "Title cannot be empty.");
         }
 
-        lock (_sync)
+        return await Task.Run(async () =>
         {
-            var target = _entries.FirstOrDefault(e => string.Equals(e.Id, id, StringComparison.Ordinal));
-            if (target is null)
+            if (!await TryEnterIoGateAsync().ConfigureAwait(false))
             {
-                return new HistoryOperationResult(false, "Recording entry not found.");
+                return new HistoryOperationResult(false, "RecordingHistoryService has been disposed.");
             }
 
-            if (string.Equals(target.Title, trimmed, StringComparison.Ordinal))
+            try
             {
+                List<RecordingEntry> candidate;
+                lock (_sync)
+                {
+                    var idx = _entries.FindIndex(e => string.Equals(e.Id, id, StringComparison.Ordinal));
+                    if (idx < 0)
+                    {
+                        return new HistoryOperationResult(false, "Recording entry not found.");
+                    }
+
+                    if (string.Equals(_entries[idx].Title, trimmed, StringComparison.Ordinal))
+                    {
+                        return new HistoryOperationResult(true);
+                    }
+
+                    candidate = _entries.Select(e => e.Clone()).ToList();
+                    candidate[idx].Title = trimmed;
+                }
+
+                var writeRes = WriteIndexToDisk(candidate);
+                if (!writeRes.Success)
+                {
+                    return writeRes;
+                }
+
+                lock (_sync)
+                {
+                    _entries = candidate;
+                }
+
                 return new HistoryOperationResult(true);
             }
-
-            target.Title = trimmed;
-            _revision++;
-        }
-
-        return await PersistLatestSnapshotAsync().ConfigureAwait(false);
+            finally
+            {
+                TryReleaseIoGate();
+            }
+        }).ConfigureAwait(false);
     }
 
     public async Task<HistoryOperationResult> UpdateContentAsync(
@@ -275,114 +352,6 @@ public sealed class RecordingHistoryService : IDisposable
             return new HistoryOperationResult(false);
         }
 
-        lock (_sync)
-        {
-            var target = _entries.FirstOrDefault(e => string.Equals(e.Id, id, StringComparison.Ordinal));
-            if (target is null)
-            {
-                return new HistoryOperationResult(false);
-            }
-
-            if (transcriptText is not null)
-            {
-                target.TranscriptText = transcriptText;
-            }
-
-            if (summaryText is not null)
-            {
-                target.SummaryText = summaryText;
-            }
-
-            if (summaryActionName is not null)
-            {
-                target.SummaryActionName = summaryActionName;
-            }
-
-            if (!string.IsNullOrWhiteSpace(model))
-            {
-                target.Model = model;
-            }
-
-            _revision++;
-        }
-
-        return await PersistLatestSnapshotAsync().ConfigureAwait(false);
-    }
-
-    public async Task<HistoryOperationResult> RemoveAsync(string id, bool deleteAudioFile = true)
-    {
-        if (string.IsNullOrWhiteSpace(id) || _disposed)
-        {
-            return new HistoryOperationResult(false);
-        }
-
-        string? audioPathToDelete = null;
-        lock (_sync)
-        {
-            var idx = _entries.FindIndex(e => string.Equals(e.Id, id, StringComparison.Ordinal));
-            if (idx < 0)
-            {
-                return new HistoryOperationResult(false);
-            }
-
-            if (deleteAudioFile)
-            {
-                audioPathToDelete = ResolveAudioPath(_entries[idx]);
-            }
-
-            _entries.RemoveAt(idx);
-            _revision++;
-        }
-
-        var res = await PersistLatestSnapshotAsync().ConfigureAwait(false);
-        if (res.Success && deleteAudioFile && !string.IsNullOrWhiteSpace(audioPathToDelete))
-        {
-            await Task.Run(() => TryDeleteFile(audioPathToDelete)).ConfigureAwait(false);
-        }
-
-        return res;
-    }
-
-    public async Task<HistoryOperationResult> ClearAsync(bool deleteAudioFiles = true)
-    {
-        if (_disposed)
-        {
-            return new HistoryOperationResult(false, "RecordingHistoryService has been disposed.");
-        }
-
-        List<string> pathsToDelete = [];
-        lock (_sync)
-        {
-            if (deleteAudioFiles)
-            {
-                foreach (var e in _entries)
-                {
-                    var p = ResolveAudioPath(e);
-                    if (!string.IsNullOrWhiteSpace(p)) pathsToDelete.Add(p);
-                }
-            }
-
-            _entries.Clear();
-            _revision++;
-        }
-
-        var res = await PersistLatestSnapshotAsync().ConfigureAwait(false);
-        if (res.Success && deleteAudioFiles && pathsToDelete.Count > 0)
-        {
-            await Task.Run(() =>
-            {
-                foreach (var p in pathsToDelete)
-                {
-                    TryDeleteFile(p);
-                }
-            }).ConfigureAwait(false);
-        }
-
-        return res;
-    }
-
-    private async Task<HistoryOperationResult> PersistLatestSnapshotAsync()
-    {
         return await Task.Run(async () =>
         {
             if (!await TryEnterIoGateAsync().ConfigureAwait(false))
@@ -392,36 +361,166 @@ public sealed class RecordingHistoryService : IDisposable
 
             try
             {
-                while (true)
+                List<RecordingEntry> candidate;
+                lock (_sync)
                 {
-                    List<RecordingEntry> snapshot;
-                    long targetRev;
-                    lock (_sync)
+                    var idx = _entries.FindIndex(e => string.Equals(e.Id, id, StringComparison.Ordinal));
+                    if (idx < 0)
                     {
-                        if (_revision == _persistedRevision)
-                        {
-                            return new HistoryOperationResult(true);
-                        }
-
-                        targetRev = _revision;
-                        snapshot = _entries.Select(e => e.Clone()).ToList();
+                        return new HistoryOperationResult(false);
                     }
 
-                    var writeRes = WriteIndexToDisk(snapshot);
-                    if (!writeRes.Success)
+                    candidate = _entries.Select(e => e.Clone()).ToList();
+                    var target = candidate[idx];
+                    if (transcriptText is not null)
                     {
-                        return writeRes;
+                        target.TranscriptText = transcriptText;
                     }
 
-                    lock (_sync)
+                    if (summaryText is not null)
                     {
-                        _persistedRevision = targetRev;
-                        if (_revision == _persistedRevision)
+                        target.SummaryText = summaryText;
+                    }
+
+                    if (summaryActionName is not null)
+                    {
+                        target.SummaryActionName = summaryActionName;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(model))
+                    {
+                        target.Model = model;
+                    }
+                }
+
+                var writeRes = WriteIndexToDisk(candidate);
+                if (!writeRes.Success)
+                {
+                    return writeRes;
+                }
+
+                lock (_sync)
+                {
+                    _entries = candidate;
+                }
+
+                return new HistoryOperationResult(true);
+            }
+            finally
+            {
+                TryReleaseIoGate();
+            }
+        }).ConfigureAwait(false);
+    }
+
+    public async Task<HistoryOperationResult> RemoveAsync(string id, bool deleteAudioFile = true)
+    {
+        if (string.IsNullOrWhiteSpace(id) || _disposed)
+        {
+            return new HistoryOperationResult(false);
+        }
+
+        return await Task.Run(async () =>
+        {
+            if (!await TryEnterIoGateAsync().ConfigureAwait(false))
+            {
+                return new HistoryOperationResult(false, "RecordingHistoryService has been disposed.");
+            }
+
+            try
+            {
+                string? audioPathToDelete = null;
+                List<RecordingEntry> candidate;
+                lock (_sync)
+                {
+                    var idx = _entries.FindIndex(e => string.Equals(e.Id, id, StringComparison.Ordinal));
+                    if (idx < 0)
+                    {
+                        return new HistoryOperationResult(false);
+                    }
+
+                    if (deleteAudioFile)
+                    {
+                        audioPathToDelete = ResolveAudioPath(_entries[idx]);
+                    }
+
+                    candidate = _entries.Where((_, i) => i != idx).Select(e => e.Clone()).ToList();
+                }
+
+                var writeRes = WriteIndexToDisk(candidate);
+                if (!writeRes.Success)
+                {
+                    return writeRes;
+                }
+
+                lock (_sync)
+                {
+                    _entries = candidate;
+                }
+
+                if (deleteAudioFile && !string.IsNullOrWhiteSpace(audioPathToDelete))
+                {
+                    TryDeleteFile(audioPathToDelete);
+                }
+
+                return new HistoryOperationResult(true);
+            }
+            finally
+            {
+                TryReleaseIoGate();
+            }
+        }).ConfigureAwait(false);
+    }
+
+    public async Task<HistoryOperationResult> ClearAsync(bool deleteAudioFiles = true)
+    {
+        if (_disposed)
+        {
+            return new HistoryOperationResult(false, "RecordingHistoryService has been disposed.");
+        }
+
+        return await Task.Run(async () =>
+        {
+            if (!await TryEnterIoGateAsync().ConfigureAwait(false))
+            {
+                return new HistoryOperationResult(false, "RecordingHistoryService has been disposed.");
+            }
+
+            try
+            {
+                List<string> pathsToDelete = [];
+                lock (_sync)
+                {
+                    if (deleteAudioFiles)
+                    {
+                        foreach (var e in _entries)
                         {
-                            return new HistoryOperationResult(true);
+                            var p = ResolveAudioPath(e);
+                            if (!string.IsNullOrWhiteSpace(p)) pathsToDelete.Add(p);
                         }
                     }
                 }
+
+                var writeRes = WriteIndexToDisk([]);
+                if (!writeRes.Success)
+                {
+                    return writeRes;
+                }
+
+                lock (_sync)
+                {
+                    _entries.Clear();
+                }
+
+                if (deleteAudioFiles && pathsToDelete.Count > 0)
+                {
+                    foreach (var p in pathsToDelete)
+                    {
+                        TryDeleteFile(p);
+                    }
+                }
+
+                return new HistoryOperationResult(true);
             }
             finally
             {
@@ -432,6 +531,16 @@ public sealed class RecordingHistoryService : IDisposable
 
     private HistoryOperationResult WriteIndexToDisk(List<RecordingEntry> snapshot)
     {
+        var tempPath = IndexFilePath + ".tmp";
+
+        if (_pendingCorruptBackup)
+        {
+            if (!File.Exists(IndexFilePath) || !string.IsNullOrWhiteSpace(TryBackupCorruptIndexFile()))
+            {
+                _pendingCorruptBackup = false;
+            }
+        }
+
         if (snapshot.Count == 0)
         {
             try
@@ -441,6 +550,8 @@ public sealed class RecordingHistoryService : IDisposable
                     File.Delete(IndexFilePath);
                 }
 
+                TryDeleteFile(tempPath);
+                _pendingCorruptBackup = false;
                 return new HistoryOperationResult(true);
             }
             catch (Exception ex)
@@ -449,7 +560,6 @@ public sealed class RecordingHistoryService : IDisposable
             }
         }
 
-        var tempPath = IndexFilePath + ".tmp";
         try
         {
             Directory.CreateDirectory(ConfigDirectory);
@@ -462,6 +572,7 @@ public sealed class RecordingHistoryService : IDisposable
 
             File.WriteAllText(tempPath, encrypted);
             File.Move(tempPath, IndexFilePath, overwrite: true);
+            _pendingCorruptBackup = false;
             return new HistoryOperationResult(true);
         }
         catch (Exception ex)
@@ -471,8 +582,10 @@ public sealed class RecordingHistoryService : IDisposable
         }
     }
 
-    private List<RecordingEntry> LoadFromDisk()
+    private List<RecordingEntry> LoadFromDisk(out string? errorMessage, out bool needsBackup)
     {
+        errorMessage = null;
+        needsBackup = false;
         try
         {
             if (!File.Exists(IndexFilePath))
@@ -480,19 +593,35 @@ public sealed class RecordingHistoryService : IDisposable
                 return [];
             }
 
-            var raw = File.ReadAllText(IndexFilePath).Trim();
-            if (string.IsNullOrWhiteSpace(raw) || !raw.StartsWith("dpapi:", StringComparison.Ordinal))
+            var raw = ReadAllTextWithRetry(IndexFilePath).Trim();
+            if (string.IsNullOrWhiteSpace(raw))
             {
+                return [];
+            }
+
+            if (!raw.StartsWith("dpapi:", StringComparison.Ordinal))
+            {
+                errorMessage = "Recordings index format is invalid.";
+                needsBackup = true;
                 return [];
             }
 
             var decrypted = CredentialProtector.Unprotect(raw);
             if (string.IsNullOrWhiteSpace(decrypted))
             {
+                errorMessage = "Failed to decrypt recordings index.";
+                needsBackup = true;
                 return [];
             }
 
-            var list = JsonSerializer.Deserialize<List<RecordingEntry>>(decrypted, JsonOptions) ?? [];
+            var list = JsonSerializer.Deserialize<List<RecordingEntry>>(decrypted, JsonOptions);
+            if (list is null)
+            {
+                errorMessage = "Failed to parse recordings index.";
+                needsBackup = true;
+                return [];
+            }
+
             return list
                 .Where(e => e is not null && IsSafeAudioFileName(e.AudioFileName))
                 .Select(e =>
@@ -504,9 +633,54 @@ public sealed class RecordingHistoryService : IDisposable
                 .OrderByDescending(e => e.CreatedAtUtc)
                 .ToList();
         }
+        catch (Exception ex)
+        {
+            errorMessage = ex.Message;
+            needsBackup = File.Exists(IndexFilePath);
+            return [];
+        }
+    }
+
+    private static string ReadAllTextWithRetry(string path)
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                return File.ReadAllText(path);
+            }
+            catch (IOException) when (attempt < 2)
+            {
+                Thread.Sleep(60 * (attempt + 1));
+            }
+        }
+
+        return File.ReadAllText(path);
+    }
+
+    private string? TryBackupCorruptIndexFile()
+    {
+        try
+        {
+            if (!File.Exists(IndexFilePath))
+            {
+                return null;
+            }
+
+            var info = new FileInfo(IndexFilePath);
+            if (info.Length == 0)
+            {
+                return null;
+            }
+
+            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            var backupPath = Path.Combine(ConfigDirectory, $"recordings.dat.corrupt.{stamp}");
+            File.Copy(IndexFilePath, backupPath, overwrite: true);
+            return backupPath;
+        }
         catch
         {
-            return [];
+            return null;
         }
     }
 

@@ -3284,6 +3284,252 @@ internal static class Program
             }
         });
 
+        // 27. v1.0.13 Review Fixes: RecordingHistory Atomicity & Backup, Elevated Staging Boundary & Restored Transcript Dedup
+        await RunTest("v1.0.13 Review Fixes: RecordingHistory Atomicity, Staging Boundary & Transcript Dedup", async () =>
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), "TrayText_RecFixTest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                // 27a. Corrupt recordings.dat backup + LastLoadWarning
+                var corruptCfgDir = Path.Combine(tempDir, "corrupt-cfg");
+                Directory.CreateDirectory(corruptCfgDir);
+                var corruptIndexPath = Path.Combine(corruptCfgDir, "recordings.dat");
+                await File.WriteAllTextAsync(corruptIndexPath, "not-dpapi-corrupt-payload");
+
+                using (var corruptSvc = new RecordingHistoryService(corruptCfgDir))
+                {
+                    var loaded = corruptSvc.Load();
+                    AssertEqual(0, loaded.Count, "Corrupt recordings index must load as empty list");
+                    AssertTrue(!string.IsNullOrWhiteSpace(corruptSvc.LastLoadWarning), "Corrupt recordings index must set LastLoadWarning");
+                    var backups = Directory.GetFiles(corruptCfgDir, "recordings.dat.corrupt.*");
+                    AssertTrue(backups.Length >= 1, "Corrupt recordings.dat must be backed up before recovery");
+                }
+
+                // 27b. Atomic consistency & SaveRecordedFileAsync source preservation when recordings.dat is locked
+                var lockCfgDir = Path.Combine(tempDir, "lock-cfg");
+                using (var lockSvc = new RecordingHistoryService(lockCfgDir))
+                {
+                    lockSvc.Load();
+                    var src1 = Path.Combine(tempDir, "rec1.wav");
+                    await File.WriteAllBytesAsync(src1, Encoding.UTF8.GetBytes("AUDIO-1"));
+                    var (res1, entry1) = await lockSvc.SaveRecordedFileAsync(src1, "Meeting One", TimeSpan.FromSeconds(30), 2, isDualRoleStereo: true);
+                    AssertTrue(res1.Success && entry1 is not null, "Initial SaveRecordedFileAsync should succeed");
+                    AssertTrue(!File.Exists(src1), "Temp source audio should be cleaned up after SaveRecordedFileAsync succeeds");
+                    var persistedAudio1 = lockSvc.ResolveAudioPath(entry1!);
+                    AssertTrue(File.Exists(persistedAudio1), "Persisted audio must exist");
+
+                    using (var fileLock = new FileStream(lockSvc.IndexFilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                    {
+                        var renameFail = await lockSvc.RenameAsync(entry1!.Id, "Should Not Persist");
+                        AssertTrue(!renameFail.Success, "RenameAsync must fail when recordings.dat is locked");
+                        AssertEqual("Meeting One", lockSvc.GetById(entry1.Id)!.Title, "Failed RenameAsync must not mutate in-memory title");
+
+                        var removeFail = await lockSvc.RemoveAsync(entry1.Id, deleteAudioFile: true);
+                        AssertTrue(!removeFail.Success, "RemoveAsync must fail when recordings.dat is locked");
+                        AssertEqual(1, lockSvc.Count, "Failed RemoveAsync must not remove in-memory entry");
+                        AssertTrue(File.Exists(persistedAudio1), "Failed RemoveAsync must not delete audio file");
+
+                        var src2 = Path.Combine(tempDir, "rec2.wav");
+                        await File.WriteAllBytesAsync(src2, Encoding.UTF8.GetBytes("AUDIO-2"));
+                        var beforeFiles = Directory.GetFiles(lockSvc.RecordingsDirectory).Length;
+                        var (saveFail, entry2) = await lockSvc.SaveRecordedFileAsync(src2, "Meeting Two", TimeSpan.FromSeconds(15), 2, isDualRoleStereo: true);
+                        AssertTrue(!saveFail.Success && entry2 is null, "SaveRecordedFileAsync must fail when recordings.dat is locked");
+                        AssertTrue(File.Exists(src2), "Failed SaveRecordedFileAsync must preserve sourceAudioPath for fallback");
+                        AssertEqual(beforeFiles, Directory.GetFiles(lockSvc.RecordingsDirectory).Length, "Failed SaveRecordedFileAsync must not leave orphan file in recordings dir");
+
+                        var clearFail = await lockSvc.ClearAsync(deleteAudioFiles: true);
+                        AssertTrue(!clearFail.Success, "ClearAsync must fail when recordings.dat is locked");
+                        AssertEqual(1, lockSvc.Count, "Failed ClearAsync must keep in-memory entries");
+                        AssertTrue(File.Exists(persistedAudio1), "Failed ClearAsync must not delete audio files");
+                    }
+
+                    // Write dummy .tmp and verify ClearAsync deletes both index and .tmp
+                    await File.WriteAllTextAsync(lockSvc.IndexFilePath + ".tmp", "stale-tmp");
+                    var clearOk = await lockSvc.ClearAsync(deleteAudioFiles: true);
+                    AssertTrue(clearOk.Success, "ClearAsync should succeed once lock is released");
+                    AssertEqual(0, lockSvc.Count);
+                    AssertTrue(!File.Exists(lockSvc.IndexFilePath), "ClearAsync must remove recordings.dat");
+                    AssertTrue(!File.Exists(lockSvc.IndexFilePath + ".tmp"), "ClearAsync must remove stale recordings.dat.tmp");
+                    AssertTrue(!File.Exists(persistedAudio1), "ClearAsync must remove persisted audio file");
+                }
+
+                // 27c. Tightened IsValidElevatedStagingPath boundary checks
+                var currentUserStagingDir = InPlaceUpdateService.GetUserFallbackStagingDirectory();
+                AssertTrue(
+                    InPlaceUpdateService.IsValidElevatedStagingPath(Path.Combine(currentUserStagingDir, "TrayText.exe")),
+                    "Direct child inside current user fallback staging dir must be accepted");
+                AssertTrue(
+                    !InPlaceUpdateService.IsValidElevatedStagingPath(Path.Combine(currentUserStagingDir, "sub", "TrayText.exe")),
+                    "Nested subfolder inside current user fallback staging dir must be rejected");
+                AssertTrue(
+                    !InPlaceUpdateService.IsValidElevatedStagingPath(@"\\attacker\share\Users\alice\AppData\Local\TrayText\.traytext-update-staging\TrayText.exe"),
+                    "UNC staging path must be rejected");
+                AssertTrue(
+                    !InPlaceUpdateService.IsValidElevatedStagingPath(@"D:\tmp\AppData\Local\TrayText\.traytext-update-staging\TrayText.exe"),
+                    "Non-Users-root drive path must be rejected");
+                AssertTrue(
+                    !InPlaceUpdateService.IsValidElevatedStagingPath(@"C:\Users\alice\fake\AppData\Local\TrayText\.traytext-update-staging\TrayText.exe"),
+                    "Nested folder under user profile must be rejected");
+                AssertTrue(
+                    !InPlaceUpdateService.IsValidElevatedStagingPath(@"C:\Users\alice\AppData\Local\TrayText\.traytext-update-staging\sub\TrayText.exe"),
+                    "Nested subfolder inside staging dir must be rejected");
+                AssertTrue(
+                    !InPlaceUpdateService.IsValidElevatedStagingPath(@"C:\Users\alice\AppData\Local\TrayText\.traytext-update-staging\TrayText.bat"),
+                    "Non-executable staging extension must be rejected");
+
+                // 27d. BuildInputWithTranscript deduplication (including edited pre-filled transcript)
+                var transcriptSample = "[Me]: Ship v1.0.14 today.";
+                AssertEqual(
+                    transcriptSample,
+                    MainWindow.BuildInputWithTranscript(transcriptSample, null, transcriptSample),
+                    "Identical InputTextBox and cached transcript must not duplicate transcript");
+                AssertEqual(
+                    "[Me]: Edited transcript.",
+                    MainWindow.BuildInputWithTranscript("[Me]: Edited transcript.", null, transcriptSample, preferInputAsTranscript: true),
+                    "Edited pre-filled transcript must not append original cached transcript");
+                AssertEqual(
+                    "Focus on action items\n\n" + transcriptSample,
+                    MainWindow.BuildInputWithTranscript("Focus on action items", null, transcriptSample),
+                    "Custom instruction should prepend cached transcript once");
+
+                // 27e. End-to-end RunActionAsync on restored recording with existing transcript must NOT re-call STT or duplicate transcript
+                await RunOnStaThread(() =>
+                {
+                    var uiDir = Path.Combine(tempDir, "ui-dedup");
+                    Directory.CreateDirectory(uiDir);
+                    var settingsSvc = new SettingsService(uiDir);
+                    using var histSvc = new HistoryService(uiDir);
+                    using var recSvc = new RecordingHistoryService(uiDir);
+                    recSvc.Load();
+
+                    var recAudio = Path.Combine(tempDir, "restored.wav");
+                    using (var writer = new NAudio.Wave.WaveFileWriter(recAudio, new NAudio.Wave.WaveFormat(16000, 16, 2)))
+                    {
+                        writer.Write(new byte[1600 * 4], 0, 1600 * 4);
+                    }
+
+                    var (saveOk, savedEntry) = recSvc.SaveRecordedFileAsync(recAudio, "Restored Sync", TimeSpan.FromSeconds(12), 2, isDualRoleStereo: true)
+                        .GetAwaiter().GetResult();
+                    AssertTrue(saveOk.Success && savedEntry is not null, "Recording setup should succeed");
+
+                    const string originalTranscript = "[Me]: UniqueMarkerTranscriptLine123";
+                    recSvc.UpdateContentAsync(savedEntry!.Id, originalTranscript, "Old Summary", "Summarize", "gpt-4o-mini")
+                        .GetAwaiter().GetResult();
+
+                    var port = GetFreePort();
+                    var sttCalls = 0;
+                    var chatBodies = new List<string>();
+                    using var server = new HttpListener();
+                    server.Prefixes.Add($"http://127.0.0.1:{port}/");
+                    server.Start();
+                    using var serverCts = new CancellationTokenSource();
+                    var serverTask = Task.Run(async () =>
+                    {
+                        while (!serverCts.IsCancellationRequested)
+                        {
+                            HttpListenerContext ctx;
+                            try { ctx = await server.GetContextAsync(); }
+                            catch { break; }
+
+                            var path = ctx.Request.Url!.AbsolutePath;
+                            using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                            var reqBody = await reader.ReadToEndAsync();
+
+                            if (path.StartsWith("/stt/", StringComparison.OrdinalIgnoreCase))
+                            {
+                                Interlocked.Increment(ref sttCalls);
+                                ctx.Response.StatusCode = 500;
+                                ctx.Response.Close();
+                            }
+                            else if (path.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+                            {
+                                lock (chatBodies) { chatBodies.Add(reqBody); }
+                                ctx.Response.ContentType = "text/event-stream; charset=utf-8";
+                                var sse = Encoding.UTF8.GetBytes("data: {\"choices\":[{\"delta\":{\"content\":\"Translated OK\"}}]}\n\ndata: [DONE]\n\n");
+                                await ctx.Response.OutputStream.WriteAsync(sse);
+                                ctx.Response.Close();
+                            }
+                            else
+                            {
+                                ctx.Response.StatusCode = 404;
+                                ctx.Response.Close();
+                            }
+                        }
+                    });
+
+                    try
+                    {
+                        var settings = new AppSettings
+                        {
+                            BaseUrl = $"http://127.0.0.1:{port}/ai/v1",
+                            ApiKey = "k",
+                            Model = "gpt-4o-mini",
+                            SttProvider = SttProvider.Mistral,
+                            SttBaseUrl = $"http://127.0.0.1:{port}/stt/v1",
+                            SttApiKey = "stt-k",
+                            SttModel = "voxtral-mini-transcribe-3",
+                            ProxyMode = ProxyMode.Direct,
+                            UiLanguage = "en-US",
+                            HistoryMaxCount = 20,
+                            PersistHistory = false
+                        };
+                        var actions = TextAction.CreateDefaults();
+                        using var ai = new OpenAiCompatibleClient();
+                        using var updSvc = new UpdateService();
+
+                        var win = new MainWindow(settingsSvc, histSvc, ai, updSvc, settings, actions, recSvc);
+                        win.RestoreRecordingEntry(savedEntry);
+
+                        var runMethod = typeof(MainWindow).GetMethod("RunActionAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                        var runTask = (Task)runMethod.Invoke(win, [actions[0]])!;
+                        while (!runTask.IsCompleted)
+                        {
+                            PumpDispatcher();
+                            Thread.Sleep(15);
+                        }
+                        runTask.GetAwaiter().GetResult();
+
+                        AssertEqual(0, sttCalls, "Non-STT action on restored recording with cached transcript must NOT re-call STT API");
+                        AssertEqual(1, chatBodies.Count, "Main AI chat endpoint should be called once");
+                        var firstIdx = chatBodies[0].IndexOf("UniqueMarkerTranscriptLine123", StringComparison.Ordinal);
+                        var lastIdx = chatBodies[0].LastIndexOf("UniqueMarkerTranscriptLine123", StringComparison.Ordinal);
+                        AssertTrue(firstIdx >= 0 && firstIdx == lastIdx, "Restored transcript must appear exactly once in AI prompt");
+                        AssertEqual("Translated OK", recSvc.GetById(savedEntry.Id)!.SummaryText, "SummaryText must update with new action output");
+                        AssertEqual(originalTranscript, recSvc.GetById(savedEntry.Id)!.TranscriptText, "Cached TranscriptText must remain preserved");
+
+                        // Edit restored pre-filled transcript and verify unedited cached transcript is NOT appended
+                        ((TextBox)win.FindName("InputTextBox")).Text = "[Me]: EditedMarkerTranscript456";
+                        var editRunTask = (Task)runMethod.Invoke(win, [actions[0]])!;
+                        while (!editRunTask.IsCompleted)
+                        {
+                            PumpDispatcher();
+                            Thread.Sleep(15);
+                        }
+                        editRunTask.GetAwaiter().GetResult();
+
+                        AssertEqual(0, sttCalls, "Edited restored transcript must still NOT re-call STT API");
+                        AssertEqual(2, chatBodies.Count, "Second AI chat call should complete");
+                        AssertTrue(chatBodies[1].Contains("EditedMarkerTranscript456", StringComparison.Ordinal), "Edited transcript must be sent to AI");
+                        AssertTrue(!chatBodies[1].Contains("UniqueMarkerTranscriptLine123", StringComparison.Ordinal), "Unedited cached transcript must NOT be duplicated alongside edited transcript");
+
+                        win.PrepareForExit();
+                        win.Close();
+                    }
+                    finally
+                    {
+                        serverCts.Cancel();
+                        server.Stop();
+                        try { serverTask.Wait(TimeSpan.FromSeconds(3)); } catch { }
+                    }
+                });
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        });
+
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
         return failed == 0 ? 0 : 1;
     }

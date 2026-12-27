@@ -103,10 +103,12 @@ public partial class MainWindow : Window
     private bool _themeRenderPending;
     private HistoryEntry? _reclickCandidateEntry;
     private RecordingEntry? _reclickCandidateRecording;
+    private string? _restoredTranscriptPrefilledRecordingId;
     private ImageInput? _attachedImage;
     private BitmapSource? _attachedImageThumb;
     private AudioAttachment? _attachedAudio;
     private bool _isStoppingRecording;
+    private bool _isExportingAudio;
     private RecordingState _lastReportedRecordingState = RecordingState.Idle;
     private int _imageLoadGeneration;
 
@@ -185,9 +187,20 @@ public partial class MainWindow : Window
         ApplyLocalization();
         ApplySettingsToUi();
         RebuildActionButtons();
+        var loadWarnings = new List<string>(2);
         if (!string.IsNullOrWhiteSpace(_settingsService.LastLoadWarning))
         {
-            SetStatus(L.Format("Main.Failed", _settingsService.LastLoadWarning), isError: true);
+            loadWarnings.Add(_settingsService.LastLoadWarning);
+        }
+
+        if (!string.IsNullOrWhiteSpace(_recordingHistoryService.LastLoadWarning))
+        {
+            loadWarnings.Add(_recordingHistoryService.LastLoadWarning);
+        }
+
+        if (loadWarnings.Count > 0)
+        {
+            SetStatus(L.Format("Main.Failed", string.Join("; ", loadWarnings)), isError: true);
         }
         else
         {
@@ -872,7 +885,7 @@ public partial class MainWindow : Window
         }
 
         UpdateConfigBadge();
-        RefreshHistoryList();
+        RefreshHistoryList(forcePopulate: _activeHistoryTab == 0);
     }
 
     private void UpdateOutputTitleText()
@@ -1049,7 +1062,11 @@ public partial class MainWindow : Window
         var isPureOcrAction = action.Id == TextAction.BuiltInOcrActionId && attachedImage is not null;
         var isPureSttAction = action.Id == TextAction.BuiltInSttActionId && attachedAudio is not null;
         var useDedicatedOcr = attachedImage is not null && !isPureSttAction && _settings.OcrProvider != OcrProvider.SameAsCurrent;
-        var useAudioStt = attachedAudio is not null && !isPureOcrAction;
+        var cachedRecordingTranscript = !isPureSttAction && !isPureOcrAction && attachedAudio is { RecordingId.Length: > 0 }
+            ? _recordingHistoryService.GetById(attachedAudio.RecordingId)?.TranscriptText?.Trim()
+            : null;
+        var hasReusableTranscript = !string.IsNullOrWhiteSpace(cachedRecordingTranscript);
+        var useAudioStt = attachedAudio is not null && !isPureOcrAction && !hasReusableTranscript;
 
         if (useAudioStt && _settings.NeedsSttSetup())
         {
@@ -1164,25 +1181,29 @@ public partial class MainWindow : Window
                 sttTranscript = transcript;
                 HandleChunk(new StreamChunk(transcript, string.Empty));
             }
-            else if (useAudioStt)
+            else if (useAudioStt || hasReusableTranscript)
             {
-                // 附带音频 + 文本操作（总结/翻译/润色等）：先用 STT 模型转写为带说话人标记的文字稿，再交由主 AI 模型提炼
-                SetStatus(L.Format("Main.RunningSttStep", GetActiveSttDisplayLabel()), isBusy: true);
-                var slices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(
-                    attachedAudio!, _settings.SttProvider, ct, splitStereoChannels: shouldSplitChannels);
-                var transcript = await _sttClient.TranscribeSlicesAsync(
-                    _settings,
-                    slices,
-                    progressMsg => Dispatcher.BeginInvoke(() => SetStatus(progressMsg, isBusy: true)),
-                    ct);
-                sttTranscript = transcript;
-
-                var extraParts = new List<string>();
-                if (!string.IsNullOrWhiteSpace(inputText))
+                // 附带音频 + 文本操作（总结/翻译/润色等）：
+                // 若该持久化录音已有转写稿且非显式重转写，直接复用已有文字稿；否则先调用 STT 转写，再交由主 AI 模型提炼
+                string transcript;
+                if (useAudioStt)
                 {
-                    extraParts.Add(inputText.Trim());
+                    SetStatus(L.Format("Main.RunningSttStep", GetActiveSttDisplayLabel()), isBusy: true);
+                    var slices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(
+                        attachedAudio!, _settings.SttProvider, ct, splitStereoChannels: shouldSplitChannels);
+                    transcript = await _sttClient.TranscribeSlicesAsync(
+                        _settings,
+                        slices,
+                        progressMsg => Dispatcher.BeginInvoke(() => SetStatus(progressMsg, isBusy: true)),
+                        ct);
+                    sttTranscript = transcript;
+                }
+                else
+                {
+                    transcript = cachedRecordingTranscript!;
                 }
 
+                string? ocrExtracted = null;
                 if (attachedImage is not null && useDedicatedOcr)
                 {
                     SetStatus(L.Format("Main.RunningOcrStep", GetActiveOcrDisplayLabel()), isBusy: true);
@@ -1202,13 +1223,21 @@ public partial class MainWindow : Window
                     var extracted = ocrText.ToString().Trim();
                     if (!string.IsNullOrWhiteSpace(extracted))
                     {
-                        extraParts.Add(extracted);
+                        ocrExtracted = extracted;
                     }
                 }
 
-                extraParts.Add(transcript);
-                var combinedInput = string.Join("\n\n", extraParts);
-                _lastDiffSourceText = transcript;
+                var inputHasPrefilledRestoredTranscript =
+                    !string.IsNullOrWhiteSpace(inputText) &&
+                    attachedAudio is { RecordingId.Length: > 0 } &&
+                    string.Equals(_restoredTranscriptPrefilledRecordingId, attachedAudio.RecordingId, StringComparison.Ordinal);
+
+                var combinedInput = BuildInputWithTranscript(
+                    inputText,
+                    ocrExtracted,
+                    transcript,
+                    preferInputAsTranscript: inputHasPrefilledRestoredTranscript);
+                _lastDiffSourceText = inputHasPrefilledRestoredTranscript ? inputText : transcript;
 
                 SetStatus(L.Format("Main.RunningAction", displayName), isBusy: true);
                 await _aiClient.StreamActionAsync(
@@ -1297,11 +1326,11 @@ public partial class MainWindow : Window
                         transcriptText: finalAnswer,
                         model: effectiveHistoryModel);
                 }
-                else if (useAudioStt)
+                else if (useAudioStt || hasReusableTranscript)
                 {
                     await _recordingHistoryService.UpdateContentAsync(
                         persistentAudio.RecordingId,
-                        transcriptText: sttTranscript,
+                        transcriptText: useAudioStt ? sttTranscript : null,
                         summaryText: finalAnswer,
                         summaryActionName: displayName,
                         model: effectiveHistoryModel);
@@ -1373,6 +1402,39 @@ public partial class MainWindow : Window
             FlushOutputToUi();
             SetStreamingState(false, L.Format("Main.Failed", ex.Message), isError: true);
         }
+    }
+
+    internal static string BuildInputWithTranscript(
+        string inputText,
+        string? ocrText,
+        string transcript,
+        bool preferInputAsTranscript = false)
+    {
+        var extraParts = new List<string>(3);
+        var trimmedInput = (inputText ?? string.Empty).Trim();
+        if (!string.IsNullOrWhiteSpace(trimmedInput))
+        {
+            extraParts.Add(trimmedInput);
+        }
+
+        if (!string.IsNullOrWhiteSpace(ocrText))
+        {
+            extraParts.Add(ocrText.Trim());
+        }
+
+        var trimmedTranscript = (transcript ?? string.Empty).Trim();
+        var shouldSkipTranscript =
+            (preferInputAsTranscript && !string.IsNullOrWhiteSpace(trimmedInput)) ||
+            (!string.IsNullOrWhiteSpace(trimmedInput) &&
+             !string.IsNullOrWhiteSpace(trimmedTranscript) &&
+             trimmedInput.Contains(trimmedTranscript, StringComparison.Ordinal));
+
+        if (!string.IsNullOrWhiteSpace(trimmedTranscript) && !shouldSkipTranscript)
+        {
+            extraParts.Add(trimmedTranscript);
+        }
+
+        return string.Join("\n\n", extraParts);
     }
 
     private static string BuildHistoryInputSummary(string inputText, ImageInput? attachedImage, AudioAttachment? attachedAudio = null)
@@ -1527,7 +1589,7 @@ public partial class MainWindow : Window
         _reclickCandidateEntry = null;
         _reclickCandidateRecording = null;
         UpdateHistoryTabVisuals();
-        RefreshHistoryList();
+        RefreshHistoryList(forcePopulate: true);
     }
 
     private void UpdateHistoryTabVisuals()
@@ -1566,7 +1628,7 @@ public partial class MainWindow : Window
 
         if (open)
         {
-            RefreshHistoryList();
+            RefreshHistoryList(forcePopulate: true);
             HistorySearchTextBox.Focus();
         }
     }
@@ -1622,12 +1684,17 @@ public partial class MainWindow : Window
         }
     }
 
-    private void RefreshHistoryList()
+    private void RefreshHistoryList(bool forcePopulate = false)
     {
         UpdateHistoryHeaderAndFooter();
 
         var query = HistorySearchTextBox.Text;
         HistorySearchPlaceholder.Visibility = string.IsNullOrEmpty(query) ? Visibility.Visible : Visibility.Collapsed;
+
+        if (!_isHistoryDrawerOpen && !forcePopulate)
+        {
+            return;
+        }
 
         if (_activeHistoryTab == 1)
         {
@@ -1689,10 +1756,37 @@ public partial class MainWindow : Window
         var missingLabel = L.Get("Main.RecordingAudioMissing");
         var notTranscribedLabel = L.Get("Main.RecordingNotTranscribed");
 
+        HashSet<string>? existingFiles = null;
+        if (matched.Count > 0)
+        {
+            try
+            {
+                existingFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (Directory.Exists(_recordingHistoryService.RecordingsDirectory))
+                {
+                    foreach (var filePath in Directory.EnumerateFiles(_recordingHistoryService.RecordingsDirectory))
+                    {
+                        var fileName = Path.GetFileName(filePath);
+                        if (!string.IsNullOrEmpty(fileName))
+                        {
+                            existingFiles.Add(fileName);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                existingFiles = null;
+            }
+        }
+
         var items = matched
             .Select(e =>
             {
-                var hasFile = _recordingHistoryService.AudioFileExists(e);
+                var hasFile = RecordingHistoryService.IsSafeAudioFileName(e.AudioFileName) &&
+                              (existingFiles is not null
+                                  ? existingFiles.Contains(e.AudioFileName)
+                                  : _recordingHistoryService.AudioFileExists(e));
                 var audioMeta = hasFile
                     ? FormatRecordingAudioMeta(e)
                     : missingLabel;
@@ -1890,6 +1984,7 @@ public partial class MainWindow : Window
         _speechService.Stop();
         ClearAttachedImage();
         HideVisionWarning();
+        _restoredTranscriptPrefilledRecordingId = null;
         InputTextBox.Text = entry.InputText;
         InputTextBox.CaretIndex = InputTextBox.Text.Length;
         _lastDiffSourceText = entry.InputText;
@@ -1956,6 +2051,9 @@ public partial class MainWindow : Window
         {
             InputTextBox.Text = latest.TranscriptText ?? string.Empty;
             InputTextBox.CaretIndex = InputTextBox.Text.Length;
+            _restoredTranscriptPrefilledRecordingId = !string.IsNullOrWhiteSpace(latest.TranscriptText)
+                ? latest.Id
+                : null;
             _lastDiffSourceText = latest.TranscriptText;
             lock (_answerBuilder)
             {
@@ -1973,6 +2071,7 @@ public partial class MainWindow : Window
         else if (!string.IsNullOrWhiteSpace(latest.TranscriptText))
         {
             InputTextBox.Clear();
+            _restoredTranscriptPrefilledRecordingId = null;
             _lastDiffSourceText = string.Empty;
             lock (_answerBuilder)
             {
@@ -1988,6 +2087,7 @@ public partial class MainWindow : Window
         else
         {
             InputTextBox.Clear();
+            _restoredTranscriptPrefilledRecordingId = null;
             _lastDiffSourceText = string.Empty;
             lock (_answerBuilder)
             {
@@ -2057,6 +2157,7 @@ public partial class MainWindow : Window
         e.Handled = true;
         try
         {
+            if (_isStreaming || _isStoppingRecording) return;
             if (sender is Button { Tag: RecordingEntry entry })
             {
                 await RenameRecordingWithDialogAsync(entry.Id, entry.Title);
@@ -2073,7 +2174,7 @@ public partial class MainWindow : Window
         e.Handled = true;
         try
         {
-            if (_isStreaming || _isStoppingRecording) return;
+            if (_isStreaming || _isStoppingRecording || _isExportingAudio) return;
             if (sender is Button { Tag: RecordingEntry entry })
             {
                 var latest = _recordingHistoryService.GetById(entry.Id) ?? entry;
@@ -2099,6 +2200,7 @@ public partial class MainWindow : Window
         e.Handled = true;
         try
         {
+            if (_isStreaming || _isStoppingRecording) return;
             if (sender is Button { Tag: RecordingEntry entry })
             {
                 var latest = _recordingHistoryService.GetById(entry.Id) ?? entry;
@@ -2108,13 +2210,14 @@ public partial class MainWindow : Window
                     L.Get("Main.RecordingDeleteConfirmTitle"),
                     MessageBoxButton.YesNo,
                     MessageBoxImage.Question);
-                if (confirm != MessageBoxResult.Yes)
+                if (confirm != MessageBoxResult.Yes || _isStreaming || _isStoppingRecording)
                 {
                     return;
                 }
 
                 var res = await _recordingHistoryService.RemoveAsync(latest.Id, deleteAudioFile: true);
-                if (_attachedAudio is not null && string.Equals(_attachedAudio.RecordingId, latest.Id, StringComparison.Ordinal))
+                if (res.Success && _attachedAudio is not null &&
+                    string.Equals(_attachedAudio.RecordingId, latest.Id, StringComparison.Ordinal))
                 {
                     ClearAttachedAudio();
                 }
@@ -2262,6 +2365,7 @@ public partial class MainWindow : Window
         {
             if (_activeHistoryTab == 1)
             {
+                if (_isStreaming || _isStoppingRecording) return;
                 var recCount = _recordingHistoryService.Count;
                 if (recCount == 0) return;
 
@@ -2271,14 +2375,14 @@ public partial class MainWindow : Window
                     L.Get("Main.RecordingsClearConfirmTitle"),
                     MessageBoxButton.YesNo,
                     MessageBoxImage.Question);
-                if (confirmRec != MessageBoxResult.Yes)
+                if (confirmRec != MessageBoxResult.Yes || _isStreaming || _isStoppingRecording)
                 {
                     return;
                 }
 
                 ClearHistoryButton.IsEnabled = false;
                 var recRes = await _recordingHistoryService.ClearAsync(deleteAudioFiles: true);
-                if (_attachedAudio is { RecordingId.Length: > 0 })
+                if (recRes.Success && _attachedAudio is { RecordingId.Length: > 0 })
                 {
                     ClearAttachedAudio();
                 }
@@ -2545,6 +2649,10 @@ public partial class MainWindow : Window
     private void InputTextBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         var len = InputTextBox.Text.Length;
+        if (string.IsNullOrWhiteSpace(InputTextBox.Text))
+        {
+            _restoredTranscriptPrefilledRecordingId = null;
+        }
         InputCharCountText.Text = L.Format("Main.CharCount", len);
         InputPlaceholderText.Visibility = len == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -2824,6 +2932,11 @@ public partial class MainWindow : Window
             CleanupTemporaryAudioFile(_attachedAudio);
         }
 
+        if (!string.Equals(_restoredTranscriptPrefilledRecordingId, audio.RecordingId, StringComparison.Ordinal))
+        {
+            _restoredTranscriptPrefilledRecordingId = null;
+        }
+
         _attachedAudio = audio;
         RefreshAttachedAudioUi();
         UpdateInputPlaceholderText();
@@ -2831,6 +2944,7 @@ public partial class MainWindow : Window
 
     internal void ClearAttachedAudio()
     {
+        _restoredTranscriptPrefilledRecordingId = null;
         if (_attachedAudio is null)
         {
             return;
@@ -2892,7 +3006,7 @@ public partial class MainWindow : Window
         TranscribeAudioButton.IsEnabled = canInteract;
         RenameAudioButton.Visibility = isPersistedRecording ? Visibility.Visible : Visibility.Collapsed;
         RenameAudioButton.IsEnabled = canInteract && isPersistedRecording;
-        ExportAudioButton.IsEnabled = canInteract;
+        ExportAudioButton.IsEnabled = canInteract && !_isExportingAudio;
         RemoveAudioButton.IsEnabled = canInteract;
         AudioAttachmentBorder.Visibility = Visibility.Visible;
         UpdateRecordMeetingButtonState();
@@ -2919,7 +3033,7 @@ public partial class MainWindow : Window
     {
         try
         {
-            if (_attachedAudio is null || _isStreaming || _isStoppingRecording)
+            if (_attachedAudio is null || _isStreaming || _isStoppingRecording || _isExportingAudio)
             {
                 return;
             }
@@ -2935,46 +3049,56 @@ public partial class MainWindow : Window
 
     private async Task ExportAudioFileWithDialogAsync(string sourcePath, string? suggestedTitle)
     {
-        var baseName = SanitizeExportFileName(suggestedTitle);
-        if (string.IsNullOrWhiteSpace(baseName))
-        {
-            baseName = $"TrayText-Meeting-{DateTime.Now:yyyyMMdd-HHmm}";
-        }
-
-        var dlg = new SaveFileDialog
-        {
-            Title = L.Get("Main.AudioExportTitle"),
-            Filter = L.Get("Main.AudioExportFilter"),
-            FileName = $"{baseName}.m4a",
-            AddExtension = true,
-            OverwritePrompt = true
-        };
-
-        if (dlg.ShowDialog(this) != true)
+        if (_isExportingAudio)
         {
             return;
         }
 
-        var mode = dlg.FilterIndex switch
-        {
-            2 => AudioExportMode.SplitStereoM4a,
-            3 => AudioExportMode.LosslessWav,
-            _ => AudioExportMode.BalancedMonoM4a
-        };
-
-        ExportAudioButton.IsEnabled = false;
-        SetStatus(L.Get("Main.EncodingAudio"), isBusy: true);
+        _isExportingAudio = true;
         try
         {
-            await MeetingAudioRecorder.ExportAudioAsync(sourcePath, dlg.FileName, mode);
-            SetStatus(L.Format("Main.AudioExported", Path.GetFileName(dlg.FileName)));
-        }
-        catch (Exception ex)
-        {
-            SetStatus(L.Format("Main.AudioExportFailed", ex.Message), isError: true);
+            var baseName = SanitizeExportFileName(suggestedTitle);
+            if (string.IsNullOrWhiteSpace(baseName))
+            {
+                baseName = $"TrayText-Meeting-{DateTime.Now:yyyyMMdd-HHmm}";
+            }
+
+            var dlg = new SaveFileDialog
+            {
+                Title = L.Get("Main.AudioExportTitle"),
+                Filter = L.Get("Main.AudioExportFilter"),
+                FileName = $"{baseName}.m4a",
+                AddExtension = true,
+                OverwritePrompt = true
+            };
+
+            if (dlg.ShowDialog(this) != true)
+            {
+                return;
+            }
+
+            var mode = dlg.FilterIndex switch
+            {
+                2 => AudioExportMode.SplitStereoM4a,
+                3 => AudioExportMode.LosslessWav,
+                _ => AudioExportMode.BalancedMonoM4a
+            };
+
+            ExportAudioButton.IsEnabled = false;
+            SetStatus(L.Get("Main.EncodingAudio"), isBusy: true);
+            try
+            {
+                await MeetingAudioRecorder.ExportAudioAsync(sourcePath, dlg.FileName, mode);
+                SetStatus(L.Format("Main.AudioExported", Path.GetFileName(dlg.FileName)));
+            }
+            catch (Exception ex)
+            {
+                SetStatus(L.Format("Main.AudioExportFailed", ex.Message), isError: true);
+            }
         }
         finally
         {
+            _isExportingAudio = false;
             RefreshAttachedAudioUi();
         }
     }
@@ -3395,6 +3519,9 @@ public partial class MainWindow : Window
 
         ClearAttachedImage();
         HideVisionWarning();
+        _restoredTranscriptPrefilledRecordingId = _lastOutputAction?.Id == TextAction.BuiltInSttActionId
+            ? _attachedAudio?.RecordingId
+            : null;
         InputTextBox.Text = text;
         InputTextBox.CaretIndex = text.Length;
         InputTextBox.Focus();

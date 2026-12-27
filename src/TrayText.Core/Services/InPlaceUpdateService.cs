@@ -262,7 +262,7 @@ public static class InPlaceUpdateService
 
     /// <summary>
     /// 允许当前用户的 LocalAppData 暂存目录，同时兼容标准用户通过 UAC 切换到另一个管理员账号时
-    /// 暂存文件位于原用户 AppData\Local\TrayText\.traytext-update-staging 目录下的情况。
+    /// 暂存文件位于本机系统盘 Users\&lt;原用户&gt;\AppData\Local\TrayText\.traytext-update-staging 目录下的情况。
     /// </summary>
     internal static bool IsValidElevatedStagingPath(string fullStagedExePath)
     {
@@ -281,7 +281,22 @@ public static class InPlaceUpdateService
             return false;
         }
 
-        if (IsPathWithinDirectory(resolved, GetUserFallbackStagingDirectory()))
+        // 拒绝 UNC 网络共享与设备路径，且要求是 .exe 文件
+        if (resolved.StartsWith(@"\\", StringComparison.Ordinal) ||
+            (Uri.TryCreate(resolved, UriKind.Absolute, out var uri) && uri.IsUnc) ||
+            !resolved.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var userStagingDir = GetUserFallbackStagingDirectory();
+        var resolvedDir = Path.GetDirectoryName(resolved);
+        if (!string.IsNullOrWhiteSpace(resolvedDir) &&
+            !string.IsNullOrWhiteSpace(userStagingDir) &&
+            string.Equals(
+                TrimTrailingSeparators(Path.GetFullPath(resolvedDir)),
+                TrimTrailingSeparators(Path.GetFullPath(userStagingDir)),
+                StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
@@ -289,29 +304,95 @@ public static class InPlaceUpdateService
         try
         {
             var dir = Path.GetDirectoryName(resolved);
-            if (string.IsNullOrWhiteSpace(dir)) return false;
-            var stagingFolderName = Path.GetFileName(dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-            if (!string.Equals(stagingFolderName, StagingDirectoryName, StringComparison.OrdinalIgnoreCase))
+            if (!FolderNameEquals(dir, StagingDirectoryName))
             {
                 return false;
             }
 
-            var parentDir = Path.GetDirectoryName(dir);
-            if (string.IsNullOrWhiteSpace(parentDir)) return false;
-            var parentName = Path.GetFileName(parentDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-            if (!string.Equals(parentName, "TrayText", StringComparison.OrdinalIgnoreCase))
+            var trayTextDir = Path.GetDirectoryName(dir);
+            if (!FolderNameEquals(trayTextDir, "TrayText"))
             {
                 return false;
             }
 
-            var normalized = resolved.Replace('/', '\\');
-            return normalized.Contains(@"\AppData\Local\TrayText\.traytext-update-staging\", StringComparison.OrdinalIgnoreCase);
+            var localDir = Path.GetDirectoryName(trayTextDir);
+            if (!FolderNameEquals(localDir, "Local"))
+            {
+                return false;
+            }
+
+            var appDataDir = Path.GetDirectoryName(localDir);
+            if (!FolderNameEquals(appDataDir, "AppData"))
+            {
+                return false;
+            }
+
+            var profileDir = Path.GetDirectoryName(appDataDir);
+            var profileName = GetLeafFolderName(profileDir);
+            if (string.IsNullOrWhiteSpace(profileName) || profileName is "." or "..")
+            {
+                return false;
+            }
+
+            var usersRoot = Path.GetDirectoryName(profileDir);
+            if (string.IsNullOrWhiteSpace(usersRoot))
+            {
+                return false;
+            }
+
+            var expectedUsersRoot = GetExpectedUsersRootDirectory();
+            if (string.IsNullOrWhiteSpace(expectedUsersRoot))
+            {
+                return false;
+            }
+
+            return string.Equals(
+                TrimTrailingSeparators(Path.GetFullPath(usersRoot)),
+                TrimTrailingSeparators(Path.GetFullPath(expectedUsersRoot)),
+                StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
             return false;
         }
     }
+
+    private static string? GetExpectedUsersRootDirectory()
+    {
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            var parent = Path.GetDirectoryName(TrimTrailingSeparators(Path.GetFullPath(userProfile)));
+            if (!string.IsNullOrWhiteSpace(parent))
+            {
+                return parent;
+            }
+        }
+
+        var windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        var root = !string.IsNullOrWhiteSpace(windowsDir) ? Path.GetPathRoot(windowsDir) : null;
+        return string.IsNullOrWhiteSpace(root) ? null : Path.Combine(root, "Users");
+    }
+
+    private static bool FolderNameEquals(string? dirPath, string expectedName)
+    {
+        var leaf = GetLeafFolderName(dirPath);
+        return !string.IsNullOrWhiteSpace(leaf) &&
+               string.Equals(leaf, expectedName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? GetLeafFolderName(string? dirPath)
+    {
+        if (string.IsNullOrWhiteSpace(dirPath))
+        {
+            return null;
+        }
+
+        return Path.GetFileName(TrimTrailingSeparators(dirPath));
+    }
+
+    private static string TrimTrailingSeparators(string path)
+        => path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
     private static void RetryFileOperation(Action operation, int maxAttempts = 5, int delayMs = 150)
     {
