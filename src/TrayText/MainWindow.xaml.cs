@@ -839,7 +839,6 @@ public partial class MainWindow : Window
         RenameAudioButton.ToolTip = L.Get("Main.RecordingRenameTip");
         ExportAudioLabel.Text = L.Get("Main.ExportAudio");
         ExportAudioButton.ToolTip = L.Get("Main.ExportAudioTip");
-        RemoveAudioButton.ToolTip = L.Get("Main.RemoveAudioTip");
         RefreshAttachedAudioUi();
 
         ExtractImageTextLabel.Text = L.Get("Main.ExtractImageText");
@@ -1533,7 +1532,6 @@ public partial class MainWindow : Window
         TranscribeAudioButton.IsEnabled = !streaming && _attachedAudio is not null && !_isStoppingRecording;
         RenameAudioButton.IsEnabled = !streaming && _attachedAudio is { RecordingId.Length: > 0 } && !_isStoppingRecording;
         ExportAudioButton.IsEnabled = !streaming && _attachedAudio is not null && !_isStoppingRecording;
-        RemoveAudioButton.IsEnabled = !streaming && !_isStoppingRecording;
         SetStatus(status, isError, isBusy: streaming);
         RebuildActionButtons();
         if (wasStreaming && !streaming && _showDiff)
@@ -2990,7 +2988,6 @@ public partial class MainWindow : Window
         RenameAudioButton.Visibility = isPersistedRecording ? Visibility.Visible : Visibility.Collapsed;
         RenameAudioButton.IsEnabled = canInteract && isPersistedRecording;
         ExportAudioButton.IsEnabled = canInteract && !_isExportingAudio;
-        RemoveAudioButton.IsEnabled = canInteract;
         AudioAttachmentBorder.Visibility = Visibility.Visible;
         UpdateRecordMeetingButtonState();
     }
@@ -3098,18 +3095,6 @@ public partial class MainWindow : Window
 
         var cleaned = sb.ToString().Trim(' ', '.');
         return cleaned.Length > 80 ? cleaned[..80].TrimEnd(' ', '.') : cleaned;
-    }
-
-    private void RemoveAudioButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (_isStreaming || _isStoppingRecording)
-        {
-            return;
-        }
-
-        ClearAttachedAudio();
-        SetStatus(L.Get("Main.Ready"));
-        InputTextBox.Focus();
     }
 
     private async Task LoadAndAttachAudioFileAsync(string filePath)

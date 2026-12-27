@@ -454,7 +454,6 @@
                                         <Button x:Name="ExportAudioButton"
                                                 Style="{StaticResource GhostButtonStyle}"
                                                 Padding="8,5"
-                                                Margin="0,0,2,0"
                                                 Click="ExportAudioButton_Click">
                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                 <Viewbox Width="12.5" Height="12.5" Margin="0,0,4,0">
@@ -465,16 +464,6 @@
                                                 </Viewbox>
                                                 <TextBlock x:Name="ExportAudioLabel" FontSize="12" VerticalAlignment="Center" />
                                             </StackPanel>
-                                        </Button>
-                                        <Button x:Name="RemoveAudioButton"
-                                                Style="{StaticResource GhostButtonStyle}"
-                                                Padding="6,5"
-                                                Click="RemoveAudioButton_Click">
-                                            <Viewbox Width="11.5" Height="11.5">
-                                                <Path Data="{StaticResource IconClose}"
-                                                      Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
-                                                      StrokeThickness="2" StrokeStartLineCap="Round" />
-                                            </Viewbox>
                                         </Button>
                                     </StackPanel>
                                 </Grid>

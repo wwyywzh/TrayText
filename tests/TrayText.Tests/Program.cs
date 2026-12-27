@@ -1074,6 +1074,7 @@ internal static class Program
                     var audioBar = (Border)recWin.FindName("AudioAttachmentBorder");
                     var attachedAudioName = (TextBlock)recWin.FindName("AttachedAudioNameText");
                     AssertTrue(recWinBtn.IsEnabled, "RecordMeetingButton must remain enabled after restoring a meeting recording");
+                    AssertTrue(recWin.FindName("RemoveAudioButton") is null, "Audio attachment bar must not include a separate remove (X) button");
                     AssertEqual(Visibility.Visible, audioBar.Visibility, "AudioAttachmentBorder must appear for restored recording");
                     AssertEqual(Visibility.Visible, renameAudioBtn.Visibility, "RenameAudioButton must appear for persisted recordings");
                     AssertEqual("Q4 Architecture Review", attachedAudioName.Text);
