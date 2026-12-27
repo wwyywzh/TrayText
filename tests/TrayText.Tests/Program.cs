@@ -3558,7 +3558,7 @@ internal static class Program
         });
 
         // 28. Email/Meeting Summary Templates, Legacy Upgrade Action Seeding & Unified Upload/Paste UI
-        await RunTest("Email & Meeting Summary Templates, Upgrade Action Seeding & Unified Upload/Paste UI", () =>
+        await RunTest("Email & Meeting Summary Templates, Upgrade Action Seeding & Unified Upload/Paste UI", async () =>
         {
             var tempDir = Path.Combine(Path.GetTempPath(), "TrayTextTests_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tempDir);
@@ -3605,7 +3605,7 @@ internal static class Program
                            zhFilter.Contains("*.mp3", StringComparison.OrdinalIgnoreCase),
                     "Unified upload dialog filter must include both image and audio extensions");
 
-                RunOnSta(() =>
+                await RunOnStaThread(() =>
                 {
                     var histSvc = new HistoryService(tempDir);
                     var recSvc = new RecordingHistoryService(tempDir);
@@ -3633,7 +3633,6 @@ internal static class Program
             {
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
             }
-            return Task.CompletedTask;
         });
 
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
