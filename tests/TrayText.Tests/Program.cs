@@ -3214,6 +3214,7 @@ internal static class Program
                 // 26c. STT "does not support" phrasing triggers targeted downgrade retry
                 var port = GetFreePort();
                 var attempts = 0;
+                var retryOmittedDiarize = false;
                 using var server = new HttpListener();
                 server.Prefixes.Add($"http://127.0.0.1:{port}/");
                 server.Start();
@@ -3231,7 +3232,7 @@ internal static class Program
                         var n = Interlocked.Increment(ref attempts);
 
                         ctx.Response.ContentType = "application/json";
-                        if (n == 1 && body.Contains("name=\"diarize\"", StringComparison.Ordinal))
+                        if (n == 1 && body.Contains("diarize", StringComparison.OrdinalIgnoreCase))
                         {
                             ctx.Response.StatusCode = 400;
                             var err = Encoding.UTF8.GetBytes("{\"error\":{\"message\":\"This model does not support 'diarize' parameter.\"}}");
@@ -3239,6 +3240,10 @@ internal static class Program
                         }
                         else
                         {
+                            if (n == 2)
+                            {
+                                retryOmittedDiarize = !body.Contains("diarize", StringComparison.OrdinalIgnoreCase);
+                            }
                             ctx.Response.StatusCode = 200;
                             var ok = Encoding.UTF8.GetBytes("{\"text\":\"Does-not-support downgrade ok\"}");
                             await ctx.Response.OutputStream.WriteAsync(ok);
@@ -3264,6 +3269,7 @@ internal static class Program
                     var text = await stt.TranscribeSingleSliceAsync(sttSettings, slice, CancellationToken.None);
                     AssertEqual("Does-not-support downgrade ok", text);
                     AssertEqual(2, attempts, "'does not support' error must downgrade and retry once");
+                    AssertTrue(retryOmittedDiarize, "Retry request must omit diarize field");
                 }
                 finally
                 {
