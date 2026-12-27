@@ -1006,12 +1006,28 @@ internal static class Program
                     sttCombo.SelectedIndex = 3;
                     AssertEqual(string.Empty, sttPwd.Password, "Unconfigured OpenRouter STT must show empty key");
                     sttPwd.Password = "stt-openrouter-ui-444";
+                    sttCombo.SelectedIndex = 4; // Magpie
+                    var sttHint = (TextBlock)ppWin.FindName("SttProviderHintText");
+                    AssertEqual(L.Get("Settings.SttProviderMagpie"), sttCombo.SelectedItem as string, "STT index 4 must map to Magpie");
+                    AssertEqual(L.Get("Settings.SttHintMagpie"), sttHint.Text, "Magpie STT hint must be displayed");
+                    AssertEqual(string.Empty, sttPwd.Password, "Unconfigured Magpie STT must show empty key");
+                    AssertEqual(string.Empty, sttUrl.Text, "Unconfigured Magpie STT must show empty Base URL");
+                    sttUrl.Text = "https://magpie.example/v1";
+                    sttPwd.Password = "stt-magpie-key-271";
+                    sttCombo.SelectedIndex = 5; // Custom
+                    AssertEqual(L.Get("Settings.SttProviderCustom"), sttCombo.SelectedItem as string, "STT index 5 must map to Custom");
+                    AssertEqual(AppSettings.DefaultOpenAiBaseUrl, sttUrl.Text, "Unconfigured Custom STT must show default OpenAI-compatible Base URL");
+                    AssertEqual(string.Empty, sttPwd.Password, "Unconfigured Custom STT must show empty key");
                     sttCombo.SelectedIndex = 0;
                     AssertEqual("stt-deepgram-ui-111", sttPwd.Password, "Deepgram STT key must restore on switch");
                     sttCombo.SelectedIndex = 1;
                     AssertEqual("stt-mistral-ui-222", sttPwd.Password, "Mistral STT key must restore on switch");
                     sttCombo.SelectedIndex = 2;
                     AssertEqual("stt-xai-ui-333", sttPwd.Password, "xAI STT key must restore on switch");
+                    sttCombo.SelectedIndex = 4;
+                    AssertEqual("stt-magpie-key-271", sttPwd.Password, "Magpie STT key must restore on switch");
+                    AssertEqual("https://magpie.example/v1", sttUrl.Text, "Magpie STT Base URL must restore on switch");
+                    sttCombo.SelectedIndex = 2;
 
                     var buildMethod = typeof(SettingsWindow).GetMethod("BuildSettingsFromControls", BindingFlags.NonPublic | BindingFlags.Instance)!;
                     var built = (AppSettings)buildMethod.Invoke(ppWin, null)!;
@@ -1027,6 +1043,8 @@ internal static class Program
                     AssertEqual("stt-mistral-ui-222", verified.GetSttProviderConfig(SttProvider.Mistral).ApiKey);
                     AssertEqual("stt-xai-ui-333", verified.GetSttProviderConfig(SttProvider.Xai).ApiKey);
                     AssertEqual("stt-openrouter-ui-444", verified.GetSttProviderConfig(SttProvider.OpenRouter).ApiKey);
+                    AssertEqual("stt-magpie-key-271", verified.GetSttProviderConfig(SttProvider.Magpie).ApiKey);
+                    AssertEqual("https://magpie.example/v1", verified.GetSttProviderConfig(SttProvider.Magpie).BaseUrl);
                     AssertEqual(string.Empty, verified.GetSttProviderConfig(SttProvider.Custom).ApiKey);
 
                     var sttSplitCheck = (CheckBox)ppWin.FindName("SttLocalChannelSplitCheckBox");
@@ -2239,6 +2257,18 @@ internal static class Program
                 AudioTranscriptionClient.ResolveTranscriptionUrl(SttProvider.OpenRouter, AppSettings.OpenRouterBaseUrl, isEnglish: true));
             AssertEqual("https://openrouter.ai/api/v1/audio/transcriptions/models",
                 AudioTranscriptionClient.ResolveModelsUrl(SttProvider.OpenRouter, AppSettings.OpenRouterBaseUrl, isEnglish: true));
+            AssertEqual("https://gw.example/v1/audio/transcriptions",
+                AudioTranscriptionClient.ResolveTranscriptionUrl(SttProvider.Magpie, "https://gw.example/v1", isEnglish: true));
+            AssertEqual("https://gw.example/v1/models?kind=transcription",
+                AudioTranscriptionClient.ResolveModelsUrl(SttProvider.Magpie, "https://gw.example/v1", isEnglish: true));
+            AssertEqual("https://gw.example/v1/models?kind=transcription",
+                AudioTranscriptionClient.ResolveModelsUrl(SttProvider.Magpie, "https://gw.example/v1/audio/transcriptions", isEnglish: true));
+            AssertEqual("https://gw.example/v1/models?api-version=1&kind=transcription",
+                AudioTranscriptionClient.ResolveModelsUrl(SttProvider.Magpie, "https://gw.example/v1?api-version=1", isEnglish: true));
+            var magpieEmptyUrlThrew = false;
+            try { _ = AudioTranscriptionClient.ResolveTranscriptionUrl(SttProvider.Magpie, string.Empty, isEnglish: true); }
+            catch (OpenAiClientException) { magpieEmptyUrlThrew = true; }
+            AssertTrue(magpieEmptyUrlThrew, "Magpie must require an explicit Base URL");
 
             // C. STT DPAPI Settings persistence & Clone
             var tempCfg = Path.Combine(Path.GetTempPath(), "TrayTextSttCfg_" + Guid.NewGuid().ToString("N")[..8]);
@@ -2293,6 +2323,10 @@ internal static class Program
             string? orAuth = null;
             string? orReferer = null;
             string? orBody = null;
+            string? magpieAuth = null;
+            string? magpieBody = null;
+            string? magpieModelsAuth = null;
+            string? magpieModelsQuery = null;
 
             using var cts = new CancellationTokenSource();
             var serverTask = Task.Run(async () =>
@@ -2342,6 +2376,37 @@ internal static class Program
                     else if (path.EndsWith("/audio/transcriptions/models", StringComparison.OrdinalIgnoreCase))
                     {
                         var resp = """{"data":[{"id":"openai/gpt-transcribe"},{"id":"google/chirp-3"}]}""";
+                        var bytes = Encoding.UTF8.GetBytes(resp);
+                        ctx.Response.ContentType = "application/json";
+                        await ctx.Response.OutputStream.WriteAsync(bytes);
+                        ctx.Response.Close();
+                    }
+                    else if (path.EndsWith("/models", StringComparison.OrdinalIgnoreCase) &&
+                             ctx.Request.Url.Query.Contains("kind=transcription", StringComparison.OrdinalIgnoreCase))
+                    {
+                        magpieModelsAuth = ctx.Request.Headers["Authorization"];
+                        magpieModelsQuery = ctx.Request.Url.Query;
+
+                        var resp = """{"data":[{"id":"mistral/voxtral-mini-transcribe-3"},{"id":"workbuddy/workbuddy-transcribe"}]}""";
+                        var bytes = Encoding.UTF8.GetBytes(resp);
+                        ctx.Response.ContentType = "application/json";
+                        await ctx.Response.OutputStream.WriteAsync(bytes);
+                        ctx.Response.Close();
+                    }
+                    else if (path.Contains("/magpie/", StringComparison.OrdinalIgnoreCase) &&
+                             path.EndsWith("/audio/transcriptions", StringComparison.OrdinalIgnoreCase))
+                    {
+                        magpieAuth = ctx.Request.Headers["Authorization"];
+                        using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                        magpieBody = await sr.ReadToEndAsync();
+
+                        var resp = """
+                        {
+                          "segments": [
+                            { "start": 0.0, "end": 1.5, "speaker_id": "speaker_1", "text": "Magpie gateway transcript ok." }
+                          ]
+                        }
+                        """;
                         var bytes = Encoding.UTF8.GetBytes(resp);
                         ctx.Response.ContentType = "application/json";
                         await ctx.Response.OutputStream.WriteAsync(bytes);
@@ -2478,6 +2543,41 @@ internal static class Program
                 var orModels = await sttClient.TestConnectionAndListModelsAsync(orSettings, CancellationToken.None);
                 AssertTrue(orModels.Success && orModels.Models.Contains("openai/gpt-transcribe") && orModels.Models.Contains("google/chirp-3"),
                     "OpenRouter STT models test should return discovered STT models");
+
+                // 5. Magpie OpenAI-compatible aggregation gateway: /models?kind=transcription + Mistral-style multipart
+                var magpieSettings = new AppSettings
+                {
+                    ProxyMode = ProxyMode.Direct,
+                    UiLanguage = "en-US",
+                    SttProvider = SttProvider.Magpie,
+                    SttBaseUrl = $"http://127.0.0.1:{port}/magpie/v1",
+                    SttApiKey = "magpie-stt-key",
+                    SttModel = "mistral/voxtral-mini-transcribe-3",
+                    SttDiarize = true
+                };
+                var magpieText = await sttClient.TranscribeSlicesAsync(magpieSettings, [fakeM4a with { Offset = TimeSpan.Zero }], null, CancellationToken.None);
+                AssertEqual("Bearer magpie-stt-key", magpieAuth, "Magpie must use Bearer auth");
+                AssertTrue(magpieBody is not null &&
+                           magpieBody.Contains("mistral/voxtral-mini-transcribe-3", StringComparison.OrdinalIgnoreCase) &&
+                           IndexOfFormField(magpieBody, "model") >= 0,
+                    "Magpie multipart must include the selected model");
+                AssertTrue(magpieBody is not null &&
+                           IndexOfFormField(magpieBody, "diarize") >= 0 &&
+                           IndexOfFormField(magpieBody, "timestamp_granularities") >= 0 &&
+                           magpieBody.Contains("segment", StringComparison.OrdinalIgnoreCase),
+                    "Magpie multipart must request diarize=true and timestamp_granularities=segment");
+                AssertTrue(magpieBody is not null && IndexOfFormField(magpieBody, "file") >= 0,
+                    "Magpie multipart must include the audio file part");
+                AssertTrue(magpieText.Contains("Magpie gateway transcript ok."), "Magpie transcript mismatch: " + magpieText);
+
+                var magpieModels = await sttClient.TestConnectionAndListModelsAsync(magpieSettings, CancellationToken.None);
+                AssertEqual("Bearer magpie-stt-key", magpieModelsAuth, "Magpie model discovery must use Bearer auth");
+                AssertTrue(magpieModelsQuery is not null && magpieModelsQuery.Contains("kind=transcription", StringComparison.OrdinalIgnoreCase),
+                    "Magpie model discovery must query kind=transcription");
+                AssertTrue(magpieModels.Success &&
+                           magpieModels.Models.Contains("mistral/voxtral-mini-transcribe-3") &&
+                           magpieModels.Models.Contains("workbuddy/workbuddy-transcribe"),
+                    "Magpie STT models test should return transcription models");
             }
             finally
             {

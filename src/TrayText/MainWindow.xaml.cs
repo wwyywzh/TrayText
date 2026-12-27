@@ -1026,6 +1026,7 @@ public partial class MainWindow : Window
             SttProvider.Mistral => "Mistral",
             SttProvider.Xai => "xAI",
             SttProvider.OpenRouter => "OpenRouter",
+            SttProvider.Magpie => "Magpie",
             _ => "STT"
         };
         var model = _settings.ResolveEffectiveSttModel();

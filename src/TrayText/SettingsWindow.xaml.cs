@@ -1317,6 +1317,7 @@ public partial class SettingsWindow : Window
                 L.Get("Settings.SttProviderMistral"),
                 L.Get("Settings.SttProviderXai"),
                 L.Get("Settings.SttProviderOpenRouter"),
+                L.Get("Settings.SttProviderMagpie"),
                 L.Get("Settings.SttProviderCustom")
             };
             SttProviderComboBox.SelectedIndex = selected switch
@@ -1324,7 +1325,8 @@ public partial class SettingsWindow : Window
                 SttProvider.Mistral => 1,
                 SttProvider.Xai => 2,
                 SttProvider.OpenRouter => 3,
-                SttProvider.Custom => 4,
+                SttProvider.Magpie => 4,
+                SttProvider.Custom => 5,
                 _ => 0
             };
         }
@@ -1342,7 +1344,8 @@ public partial class SettingsWindow : Window
             1 => SttProvider.Mistral,
             2 => SttProvider.Xai,
             3 => SttProvider.OpenRouter,
-            4 => SttProvider.Custom,
+            4 => SttProvider.Magpie,
+            5 => SttProvider.Custom,
             _ => SttProvider.Deepgram
         };
     }
@@ -1427,6 +1430,7 @@ public partial class SettingsWindow : Window
             SttProvider.Mistral => L.Get("Settings.SttHintMistral"),
             SttProvider.Xai => L.Get("Settings.SttHintXai"),
             SttProvider.OpenRouter => L.Get("Settings.SttHintOpenRouter"),
+            SttProvider.Magpie => L.Get("Settings.SttHintMagpie"),
             SttProvider.Custom => L.Get("Settings.SttHintCustom"),
             _ => L.Get("Settings.SttHintDeepgram")
         };

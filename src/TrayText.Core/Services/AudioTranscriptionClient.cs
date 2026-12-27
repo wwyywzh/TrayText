@@ -14,6 +14,7 @@ namespace TrayText.Core.Services;
 /// - Mistral (/v1/audio/transcriptions，支持 Voxtral 与 diarize=true)
 /// - xAI (/v1/stt 与 /v1/audio/transcriptions，支持 Grok Voice Transcribe 与 diarize=true，file 字段严格置尾)
 /// - OpenRouter (/api/v1/audio/transcriptions JSON Base64 input_audio + 专用 STT 模型发现)
+/// - Magpie (/audio/transcriptions multipart，兼容 Voxtral diarize + segment 时间戳，/models?kind=transcription 模型发现)
 /// - 自定义 OpenAI 兼容 /audio/transcriptions 接口
 /// </summary>
 public sealed class AudioTranscriptionClient
@@ -131,6 +132,29 @@ public sealed class AudioTranscriptionClient
             else
             {
                 builder.Path = path + "/audio/transcriptions/models";
+            }
+
+            return builder.Uri.ToString();
+        }
+
+        if (provider == SttProvider.Magpie)
+        {
+            if (path.EndsWith("/audio/transcriptions", StringComparison.OrdinalIgnoreCase))
+            {
+                builder.Path = path[..^"/audio/transcriptions".Length] + "/models";
+            }
+            else
+            {
+                builder.Path = path + "/models";
+            }
+
+            // 保留 Base URL 中已有的查询参数，仅追加 kind=transcription
+            var existingQuery = builder.Query.TrimStart('?');
+            if (!existingQuery.Contains("kind=", StringComparison.OrdinalIgnoreCase))
+            {
+                builder.Query = string.IsNullOrEmpty(existingQuery)
+                    ? "kind=transcription"
+                    : existingQuery + "&kind=transcription";
             }
 
             return builder.Uri.ToString();
@@ -403,7 +427,7 @@ public sealed class AudioTranscriptionClient
             SttProvider.Deepgram => await TranscribeDeepgramAsync(client, settings, endpoint, model, slice, cancellationToken),
             SttProvider.OpenRouter => await TranscribeOpenRouterAsync(client, settings, endpoint, model, slice, cancellationToken),
             SttProvider.Xai => await TranscribeXaiAsync(client, settings, endpoint, model, slice, cancellationToken),
-            SttProvider.Mistral => await TranscribeMistralAsync(client, settings, endpoint, model, slice, cancellationToken),
+            SttProvider.Mistral or SttProvider.Magpie => await TranscribeMistralAsync(client, settings, endpoint, model, slice, cancellationToken),
             _ => await TranscribeOpenAiCompatibleAsync(client, settings, endpoint, model, slice, cancellationToken)
         };
     }

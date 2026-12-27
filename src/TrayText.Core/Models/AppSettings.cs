@@ -62,6 +62,7 @@ public enum SttProvider
     Mistral,
     Xai,
     OpenRouter,
+    Magpie,
     Custom
 }
 
@@ -104,6 +105,7 @@ public sealed class AppSettings
     public const string DefaultMistralSttModel = "voxtral-mini-transcribe-3";
     public const string DefaultXaiSttModel = "grok-voice-transcribe-2.0";
     public const string DefaultOpenRouterSttModel = "openai/gpt-transcribe";
+    public const string DefaultMagpieSttModel = "mistral/voxtral-mini-transcribe-3";
     public const int MinHistoryMaxCount = 0;
     public const int MaxHistoryMaxCount = 20;
     public const int DefaultHistoryMaxCount = 20;
@@ -487,6 +489,7 @@ public sealed class AppSettings
         SttProvider.Mistral => MistralBaseUrl,
         SttProvider.Xai => XaiBaseUrl,
         SttProvider.OpenRouter => OpenRouterBaseUrl,
+        SttProvider.Magpie => string.Empty,
         _ => DefaultOpenAiBaseUrl
     };
 
@@ -496,6 +499,7 @@ public sealed class AppSettings
         SttProvider.Mistral => DefaultMistralSttModel,
         SttProvider.Xai => DefaultXaiSttModel,
         SttProvider.OpenRouter => DefaultOpenRouterSttModel,
+        SttProvider.Magpie => DefaultMagpieSttModel,
         _ => "whisper-1"
     };
 
@@ -505,6 +509,7 @@ public sealed class AppSettings
         SttProvider.Mistral => [DefaultMistralSttModel, "voxtral-mini-latest"],
         SttProvider.Xai => [DefaultXaiSttModel, "grok-stt"],
         SttProvider.OpenRouter => [DefaultOpenRouterSttModel, "openai/whisper-1", "cohere/transcribe-2", "google/chirp-3"],
+        SttProvider.Magpie => [DefaultMagpieSttModel, "mistral/voxtral-small-transcribe-3", "workbuddy/workbuddy-transcribe"],
         _ => ["whisper-1", "gpt-4o-mini-transcribe", "gpt-4o-transcribe"]
     };
 
