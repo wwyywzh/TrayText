@@ -3710,6 +3710,131 @@ internal static class Program
             }
         }));
 
+        // 30. Proxy Connectivity Test (Unreachable, Mock OK, 407 Auth Fail, Probe URI & Settings UI)
+        await RunTest("Proxy Connectivity Test & SettingsWindow Proxy Test UI", async () =>
+        {
+            // A. BypassProxyOnLocal=true with loopback BaseUrl must NOT probe loopback directly when testing Custom proxy
+            var customBypassSettings = new AppSettings
+            {
+                ProxyMode = ProxyMode.Custom,
+                BypassProxyOnLocal = true,
+                BaseUrl = "http://127.0.0.1:11434/v1"
+            };
+            var resolvedProbe = ProxyHttpClientFactory.ResolveProbeUri(customBypassSettings);
+            AssertTrue(!resolvedProbe.IsLoopback, $"Custom proxy probe URI must not bypass via loopback (got {resolvedProbe})");
+
+            // B. Unreachable proxy port fails cleanly at TCP stage
+            var deadPort = GetFreePort();
+            var deadSettings = new AppSettings
+            {
+                ProxyMode = ProxyMode.Custom,
+                ProxyProtocol = ProxyProtocol.Http,
+                ProxyHost = "127.0.0.1",
+                ProxyPort = deadPort,
+                UiLanguage = "en-US"
+            };
+            var deadResult = await ProxyHttpClientFactory.TestProxyAsync(
+                deadSettings,
+                CancellationToken.None,
+                new Uri("http://example.invalid/ping"));
+            AssertTrue(!deadResult.Success && deadResult.Message.Contains(deadPort.ToString(), StringComparison.Ordinal),
+                "Unreachable proxy must report failure with host/port: " + deadResult.Message);
+
+            // C. Mock HTTP proxy returning 200 OK then 407 ProxyAuthenticationRequired
+            var proxyPort = GetFreePort();
+            using var mockProxy = new HttpListener();
+            mockProxy.Prefixes.Add($"http://127.0.0.1:{proxyPort}/");
+            mockProxy.Start();
+            var reqCount = 0;
+            using var proxyCts = new CancellationTokenSource();
+            var proxyTask = Task.Run(async () =>
+            {
+                while (!proxyCts.IsCancellationRequested)
+                {
+                    HttpListenerContext ctx;
+                    try { ctx = await mockProxy.GetContextAsync(); }
+                    catch { break; }
+
+                    var idx = Interlocked.Increment(ref reqCount);
+                    ctx.Response.StatusCode = idx == 1 ? 200 : 407;
+                    ctx.Response.Close();
+                }
+            });
+
+            try
+            {
+                var okSettings = new AppSettings
+                {
+                    ProxyMode = ProxyMode.Custom,
+                    ProxyProtocol = ProxyProtocol.Http,
+                    ProxyHost = "127.0.0.1",
+                    ProxyPort = proxyPort,
+                    BypassProxyOnLocal = false,
+                    UiLanguage = "en-US"
+                };
+
+                var okResult = await ProxyHttpClientFactory.TestProxyAsync(
+                    okSettings,
+                    CancellationToken.None,
+                    new Uri("http://example.invalid/ping"));
+                AssertTrue(okResult.Success && okResult.Message.Contains("200", StringComparison.Ordinal),
+                    "Reachable mock proxy returning 200 must succeed: " + okResult.Message);
+
+                var authFailResult = await ProxyHttpClientFactory.TestProxyAsync(
+                    okSettings,
+                    CancellationToken.None,
+                    new Uri("http://example.invalid/ping"));
+                AssertTrue(!authFailResult.Success && authFailResult.Message.Contains("407", StringComparison.Ordinal),
+                    "Proxy returning 407 must report auth failure: " + authFailResult.Message);
+            }
+            finally
+            {
+                proxyCts.Cancel();
+                mockProxy.Stop();
+                try { proxyTask.Wait(TimeSpan.FromSeconds(2)); } catch { }
+            }
+
+            // D. SettingsWindow UI localization & invalid port validation
+            await RunOnStaThread(() =>
+            {
+                var tempDir = Path.Combine(Path.GetTempPath(), "TrayTextTests_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(tempDir);
+                try
+                {
+                    L.SetLanguage("zh-CN");
+                    var settings = new AppSettings
+                    {
+                        ProxyMode = ProxyMode.Custom,
+                        ProxyHost = "127.0.0.1",
+                        ProxyPort = 7890,
+                        UiLanguage = "zh-CN"
+                    };
+                    var actions = TextAction.CreateDefaults("zh-CN");
+                    using var ai = new OpenAiCompatibleClient();
+                    var updSvc = new UpdateService();
+                    var histSvc = new HistoryService(tempDir);
+
+                    var sw = new SettingsWindow(settings, actions, ai, updSvc, histSvc, "1.0.17", initialSectionIndex: 1);
+                    var testProxyBtn = (Button)sw.FindName("TestProxyButton");
+                    var proxyResultText = (TextBlock)sw.FindName("ProxyTestResultText");
+                    AssertEqual("测试代理", testProxyBtn.Content?.ToString(), "TestProxyButton must localize in zh-CN");
+
+                    ((TextBox)sw.FindName("ProxyPortTextBox")).Text = "99999";
+                    var clickMethod = typeof(SettingsWindow).GetMethod("TestProxyButton_Click", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                    clickMethod.Invoke(sw, [testProxyBtn, new RoutedEventArgs()]);
+                    AssertEqual(Visibility.Visible, proxyResultText.Visibility, "ProxyTestResultText must show validation error");
+                    AssertEqual(L.Get("Settings.ProxyPortInvalid"), proxyResultText.Text, "Invalid port must report ProxyPortInvalid");
+
+                    sw.Close();
+                }
+                finally
+                {
+                    L.SetLanguage("zh-CN");
+                    if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+                }
+            });
+        });
+
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
         return failed == 0 ? 0 : 1;
     }

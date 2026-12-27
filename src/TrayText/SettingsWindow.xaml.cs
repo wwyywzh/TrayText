@@ -25,6 +25,7 @@ public partial class SettingsWindow : Window
     private CancellationTokenSource? _testCts;
     private CancellationTokenSource? _ocrTestCts;
     private CancellationTokenSource? _sttTestCts;
+    private CancellationTokenSource? _proxyTestCts;
     private CancellationTokenSource? _updateCts;
     private bool _suppressActionEditorEvents;
     private bool _suppressLanguageEvent;
@@ -187,6 +188,7 @@ public partial class SettingsWindow : Window
         ProxyUserTextBox.ToolTip = L.Get("Settings.ProxyUserTip");
         ProxyPasswordBox.ToolTip = L.Get("Settings.ProxyPassTip");
         BypassLocalCheckBox.Content = L.Get("Settings.BypassLocal");
+        TestProxyButton.Content = L.Get("Settings.TestProxy");
 
         ThemeLabel.Text = L.Get("Settings.ThemeLabel");
         ThemeDescText.Text = L.Get("Settings.ThemeDesc");
@@ -856,6 +858,68 @@ public partial class SettingsWindow : Window
         var isCustom = ProxyCustomRadio.IsChecked == true;
         CustomProxyPanel.IsEnabled = isCustom;
         CustomProxyPanel.Opacity = isCustom ? 1.0 : 0.45;
+    }
+
+    private async void TestProxyButton_Click(object sender, RoutedEventArgs e)
+    {
+        _proxyTestCts?.Cancel();
+        _proxyTestCts?.Dispose();
+        var currentCts = new CancellationTokenSource();
+        _proxyTestCts = currentCts;
+
+        if (ProxyCustomRadio.IsChecked == true)
+        {
+            var rawHost = ProxyHostTextBox.Text.Trim();
+            if (!rawHost.Contains("://", StringComparison.Ordinal))
+            {
+                var rawPort = ProxyPortTextBox.Text.Trim();
+                if (!int.TryParse(rawPort, out var parsedPort) || parsedPort is < 1 or > 65535)
+                {
+                    ProxyTestResultText.Visibility = Visibility.Visible;
+                    ProxyTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+                    ProxyTestResultText.Text = L.Get("Settings.ProxyPortInvalid");
+                    return;
+                }
+            }
+        }
+
+        var candidate = BuildSettingsFromControls();
+        TestProxyButton.IsEnabled = false;
+        ProxyTestResultText.Visibility = Visibility.Visible;
+        ProxyTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+        ProxyTestResultText.Text = L.Get("Settings.TestingProxy");
+
+        try
+        {
+            var result = await ProxyHttpClientFactory.TestProxyAsync(candidate, currentCts.Token);
+            if (!ReferenceEquals(_proxyTestCts, currentCts))
+            {
+                return;
+            }
+
+            ProxyTestResultText.Text = result.Message;
+            ProxyTestResultText.SetResourceReference(
+                TextBlock.ForegroundProperty,
+                result.Success ? "SuccessFgBrush" : "ErrorFgBrush");
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(_proxyTestCts, currentCts))
+            {
+                ProxyTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+                ProxyTestResultText.Text = ex.Message;
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_proxyTestCts, currentCts))
+            {
+                TestProxyButton.IsEnabled = true;
+            }
+        }
     }
 
     private async void TestConnectionButton_Click(object sender, RoutedEventArgs e)
@@ -1998,6 +2062,7 @@ public partial class SettingsWindow : Window
         _testCts?.Cancel();
         _ocrTestCts?.Cancel();
         _sttTestCts?.Cancel();
+        _proxyTestCts?.Cancel();
         _updateCts?.Cancel();
         DialogResult = false;
     }
@@ -2021,6 +2086,9 @@ public partial class SettingsWindow : Window
         _sttTestCts?.Cancel();
         _sttTestCts?.Dispose();
         _sttTestCts = null;
+        _proxyTestCts?.Cancel();
+        _proxyTestCts?.Dispose();
+        _proxyTestCts = null;
         _updateCts?.Cancel();
         _updateCts?.Dispose();
         _updateCts = null;
