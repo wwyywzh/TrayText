@@ -1,6 +1,7 @@
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
+using TrayText.Core.Models;
 using Drawing = System.Drawing;
 using WinForms = System.Windows.Forms;
 
@@ -9,8 +10,10 @@ namespace TrayText.Services;
 public sealed class TrayIconService : IDisposable
 {
     private readonly WinForms.NotifyIcon _notifyIcon;
-    private readonly Drawing.Icon _normalIcon;
-    private readonly Drawing.Icon _recordingIcon;
+    private Drawing.Icon _normalIcon;
+    private Drawing.Icon _recordingIcon;
+    private AppColorTheme _iconColorTheme;
+    private bool _iconIsDark;
     private readonly WinForms.ToolStripMenuItem _openItem;
     private readonly WinForms.ToolStripMenuItem _recordItem;
     private readonly WinForms.ToolStripMenuItem _settingsItem;
@@ -26,7 +29,9 @@ public sealed class TrayIconService : IDisposable
 
     public TrayIconService()
     {
-        _normalIcon = LoadAppIcon();
+        _iconColorTheme = ThemeService.CurrentColorTheme;
+        _iconIsDark = ThemeService.IsDark;
+        _normalIcon = CreateThemedAppIcon(_iconColorTheme, _iconIsDark);
         _recordingIcon = CreateRecordingBadgeIcon(_normalIcon);
 
         var menu = new WinForms.ContextMenuStrip();
@@ -71,11 +76,41 @@ public sealed class TrayIconService : IDisposable
 
         RefreshLocalization();
         L.LanguageChanged += OnLanguageChanged;
+        ThemeService.ThemeChanged += OnThemeChanged;
     }
 
     private void OnLanguageChanged(object? sender, EventArgs e)
     {
         RefreshLocalization();
+    }
+
+    private void OnThemeChanged(object? sender, EventArgs e)
+    {
+        var theme = ThemeService.CurrentColorTheme;
+        var dark = ThemeService.IsDark;
+        if (theme == _iconColorTheme && dark == _iconIsDark)
+        {
+            return;
+        }
+
+        _iconColorTheme = theme;
+        _iconIsDark = dark;
+
+        var oldNormal = _normalIcon;
+        var oldRecording = _recordingIcon;
+        _normalIcon = CreateThemedAppIcon(theme, dark);
+        _recordingIcon = CreateRecordingBadgeIcon(_normalIcon);
+
+        try
+        {
+            _notifyIcon.Icon = _recordingState == RecordingState.Idle ? _normalIcon : _recordingIcon;
+        }
+        catch
+        {
+        }
+
+        oldRecording.Dispose();
+        oldNormal.Dispose();
     }
 
     public void SetRecordingState(RecordingState state)
@@ -118,6 +153,87 @@ public sealed class TrayIconService : IDisposable
         catch
         {
         }
+    }
+
+    private static Drawing.Icon CreateThemedAppIcon(AppColorTheme theme, bool dark)
+    {
+        try
+        {
+            var palette = ThemeService.GetIconPalette(theme, dark);
+            var topLeft = Drawing.Color.FromArgb(palette.TopLeft.R, palette.TopLeft.G, palette.TopLeft.B);
+            var bottomRight = Drawing.Color.FromArgb(palette.BottomRight.R, palette.BottomRight.G, palette.BottomRight.B);
+            var borderColor = Drawing.Color.FromArgb(95, palette.BorderTint.R, palette.BorderTint.G, palette.BorderTint.B);
+
+            using var bmp = new Drawing.Bitmap(32, 32);
+            using (var g = Drawing.Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.Clear(Drawing.Color.Transparent);
+
+                using var path = CreateRoundedRectPath(1f, 1f, 30f, 30f, 7f);
+                using var bgBrush = new Drawing.Drawing2D.LinearGradientBrush(
+                    new Drawing.PointF(0f, 0f),
+                    new Drawing.PointF(32f, 32f),
+                    topLeft,
+                    bottomRight);
+                g.FillPath(bgBrush, path);
+
+                using var rimPen = new Drawing.Pen(borderColor, 1f);
+                g.DrawPath(rimPen, path);
+
+                using var arrowPen = new Drawing.Pen(Drawing.Color.White, 3.0f)
+                {
+                    StartCap = Drawing.Drawing2D.LineCap.Round,
+                    EndCap = Drawing.Drawing2D.LineCap.Round,
+                    LineJoin = Drawing.Drawing2D.LineJoin.Round
+                };
+
+                // Top arrow pointing right (→)
+                g.DrawLine(arrowPen, 7f, 10.75f, 24f, 10.75f);
+                g.DrawLines(arrowPen,
+                [
+                    new Drawing.PointF(19.75f, 6.5f),
+                    new Drawing.PointF(24.25f, 10.75f),
+                    new Drawing.PointF(19.75f, 15f)
+                ]);
+
+                // Bottom arrow pointing left (←)
+                g.DrawLine(arrowPen, 25f, 21.25f, 8f, 21.25f);
+                g.DrawLines(arrowPen,
+                [
+                    new Drawing.PointF(12.25f, 17f),
+                    new Drawing.PointF(7.75f, 21.25f),
+                    new Drawing.PointF(12.25f, 25.5f)
+                ]);
+            }
+
+            var hIcon = bmp.GetHicon();
+            try
+            {
+                using var temp = Drawing.Icon.FromHandle(hIcon);
+                return (Drawing.Icon)temp.Clone();
+            }
+            finally
+            {
+                DestroyIcon(hIcon);
+            }
+        }
+        catch
+        {
+            return LoadAppIcon();
+        }
+    }
+
+    private static Drawing.Drawing2D.GraphicsPath CreateRoundedRectPath(float x, float y, float w, float h, float r)
+    {
+        var path = new Drawing.Drawing2D.GraphicsPath();
+        var d = r * 2f;
+        path.AddArc(x, y, d, d, 180, 90);
+        path.AddArc(x + w - d, y, d, d, 270, 90);
+        path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+        path.AddArc(x, y + h - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
     }
 
     private static Drawing.Icon LoadAppIcon()
@@ -178,6 +294,7 @@ public sealed class TrayIconService : IDisposable
     public void Dispose()
     {
         L.LanguageChanged -= OnLanguageChanged;
+        ThemeService.ThemeChanged -= OnThemeChanged;
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
         _recordingIcon.Dispose();

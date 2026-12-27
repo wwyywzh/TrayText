@@ -32,7 +32,14 @@ public partial class ApiSetupWindow : Window
         ModelComboBox.Text = UpdatedSettings.Model;
 
         ThemeService.ApplyWindowChrome(this);
+        AppLogoImage.Source = ThemeService.GetThemedAppIconImageSource();
+        ThemeService.ThemeChanged += OnThemeChanged;
         ApplyLocalization();
+    }
+
+    private void OnThemeChanged(object? sender, EventArgs e)
+    {
+        AppLogoImage.Source = ThemeService.GetThemedAppIconImageSource();
     }
 
     private void ApplyLocalization()
@@ -203,6 +210,7 @@ public partial class ApiSetupWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        ThemeService.ThemeChanged -= OnThemeChanged;
         _cts?.Cancel();
         _cts?.Dispose();
         base.OnClosed(e);

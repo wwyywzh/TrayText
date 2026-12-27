@@ -1,7 +1,9 @@
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using TrayText.Core.Models;
 using Microsoft.Win32;
 
@@ -22,6 +24,7 @@ public static class ThemeService
     private static bool _themeApplied;
     private static bool _fontSizeApplied;
     private static bool _watcherStarted;
+    private static readonly Dictionary<(AppColorTheme Theme, bool Dark), ImageSource> IconCache = [];
 
     internal static Func<bool>? SystemDarkThemeDetectorOverride { get; set; }
 
@@ -66,7 +69,7 @@ public static class ThemeService
         _fontSizeApplied = true;
         var m = GetFontMetrics(preset);
 
-        if (Application.Current is { Resources: { } resources })
+        if (Application.Current is { Resources: { } resources } app && app.Dispatcher.CheckAccess())
         {
             resources["EditorFontSize"] = m.Editor;
             resources["PlaceholderFontSize"] = m.Placeholder;
@@ -177,7 +180,7 @@ public static class ThemeService
             return;
         }
 
-        if (Application.Current is { Resources: { } resources })
+        if (Application.Current is { Resources: { } resources } app && app.Dispatcher.CheckAccess())
         {
             if (dark)
             {
@@ -188,7 +191,7 @@ public static class ThemeService
                 ApplyLightResources(resources);
             }
 
-            foreach (Window win in Application.Current.Windows)
+            foreach (Window win in app.Windows)
             {
                 ApplyWindowChrome(win);
             }
@@ -199,6 +202,8 @@ public static class ThemeService
 
     public static void ApplyWindowChrome(Window window)
     {
+        ApplyWindowIcon(window);
+
         if (!OperatingSystem.IsWindows())
         {
             return;
@@ -257,12 +262,140 @@ public static class ThemeService
         }
 
         _currentColorTheme = colorTheme;
-        if (Application.Current is { Resources: { } resources })
+        if (Application.Current is { Resources: { } resources } app && app.Dispatcher.CheckAccess())
         {
             ApplyAccentPalette(resources, _currentColorTheme, _isDark);
+            foreach (Window win in app.Windows)
+            {
+                ApplyWindowIcon(win);
+            }
         }
 
         ThemeChanged?.Invoke(null, EventArgs.Empty);
+    }
+
+    public readonly record struct AppIconPalette(
+        Color TopLeft,
+        Color BottomRight,
+        Color BorderTint);
+
+    public static AppIconPalette GetIconPalette(AppColorTheme theme, bool dark)
+    {
+        return theme switch
+        {
+            AppColorTheme.Azure => dark
+                ? new AppIconPalette(Color.FromRgb(0x38, 0xBD, 0xF8), Color.FromRgb(0x02, 0x84, 0xC7), Color.FromRgb(0xE0, 0xF2, 0xFE))
+                : new AppIconPalette(Color.FromRgb(0x0E, 0xA5, 0xE9), Color.FromRgb(0x02, 0x84, 0xC7), Color.FromRgb(0xBA, 0xE6, 0xFD)),
+            AppColorTheme.Emerald => dark
+                ? new AppIconPalette(Color.FromRgb(0x34, 0xD3, 0x99), Color.FromRgb(0x05, 0x96, 0x69), Color.FromRgb(0xD1, 0xFA, 0xE5))
+                : new AppIconPalette(Color.FromRgb(0x10, 0xB9, 0x81), Color.FromRgb(0x05, 0x96, 0x69), Color.FromRgb(0xA7, 0xF3, 0xD0)),
+            AppColorTheme.Violet => dark
+                ? new AppIconPalette(Color.FromRgb(0xA7, 0x8B, 0xFA), Color.FromRgb(0x7C, 0x3A, 0xED), Color.FromRgb(0xED, 0xE9, 0xFE))
+                : new AppIconPalette(Color.FromRgb(0x8B, 0x5C, 0xF6), Color.FromRgb(0x7C, 0x3A, 0xED), Color.FromRgb(0xDD, 0xD6, 0xFE)),
+            AppColorTheme.Rose => dark
+                ? new AppIconPalette(Color.FromRgb(0xFB, 0x71, 0x85), Color.FromRgb(0xE1, 0x1D, 0x48), Color.FromRgb(0xFF, 0xE4, 0xE6))
+                : new AppIconPalette(Color.FromRgb(0xF4, 0x3F, 0x5E), Color.FromRgb(0xE1, 0x1D, 0x48), Color.FromRgb(0xFE, 0xCD, 0xD3)),
+            AppColorTheme.Slate => dark
+                ? new AppIconPalette(Color.FromRgb(0x94, 0xA3, 0xB8), Color.FromRgb(0x47, 0x55, 0x69), Color.FromRgb(0xE2, 0xE8, 0xF0))
+                : new AppIconPalette(Color.FromRgb(0x64, 0x74, 0x8B), Color.FromRgb(0x47, 0x55, 0x69), Color.FromRgb(0xCB, 0xD5, 0xE1)),
+            _ => dark
+                ? new AppIconPalette(Color.FromRgb(0xFB, 0xBF, 0x24), Color.FromRgb(0xD9, 0x77, 0x06), Color.FromRgb(0xFE, 0xF3, 0xC7))
+                : new AppIconPalette(Color.FromRgb(0xF5, 0x9E, 0x0B), Color.FromRgb(0xD9, 0x77, 0x06), Color.FromRgb(0xFD, 0xE6, 0x8A))
+        };
+    }
+
+    public static ImageSource GetThemedAppIconImageSource() =>
+        GetThemedAppIconImageSource(_currentColorTheme, _isDark);
+
+    public static ImageSource GetThemedAppIconImageSource(AppColorTheme theme, bool dark)
+    {
+        lock (IconCache)
+        {
+            if (IconCache.TryGetValue((theme, dark), out var cached))
+            {
+                return cached;
+            }
+
+            var rendered = RenderThemedAppIcon(theme, dark);
+            IconCache[(theme, dark)] = rendered;
+            return rendered;
+        }
+    }
+
+    public static void ApplyWindowIcon(Window window)
+    {
+        try
+        {
+            window.Icon = GetThemedAppIconImageSource();
+        }
+        catch
+        {
+        }
+    }
+
+    private static ImageSource RenderThemedAppIcon(AppColorTheme theme, bool dark)
+    {
+        const int size = 64;
+        var palette = GetIconPalette(theme, dark);
+
+        var bgBrush = new LinearGradientBrush(palette.TopLeft, palette.BottomRight, new Point(0, 0), new Point(1, 1));
+        bgBrush.Freeze();
+
+        var rimBrush = new SolidColorBrush(Color.FromArgb(95, palette.BorderTint.R, palette.BorderTint.G, palette.BorderTint.B));
+        rimBrush.Freeze();
+        var rimPen = new Pen(rimBrush, 1.5);
+        rimPen.Freeze();
+
+        var arrowPen = new Pen(Brushes.White, 6.0)
+        {
+            StartLineCap = PenLineCap.Round,
+            EndLineCap = PenLineCap.Round,
+            LineJoin = PenLineJoin.Round
+        };
+        arrowPen.Freeze();
+
+        var visual = new DrawingVisual();
+        using (var dc = visual.RenderOpen())
+        {
+            dc.DrawRoundedRectangle(bgBrush, rimPen, new Rect(2, 2, size - 4, size - 4), 14, 14);
+
+            // Top arrow pointing right (→)
+            dc.DrawLine(arrowPen, new Point(14, 21.5), new Point(48, 21.5));
+            var rightHead = new StreamGeometry();
+            using (var ctx = rightHead.Open())
+            {
+                ctx.BeginFigure(new Point(39.5, 13), isFilled: false, isClosed: false);
+                ctx.LineTo(new Point(48.5, 21.5), isStroked: true, isSmoothJoin: true);
+                ctx.LineTo(new Point(39.5, 30), isStroked: true, isSmoothJoin: true);
+            }
+            rightHead.Freeze();
+            dc.DrawGeometry(null, arrowPen, rightHead);
+
+            // Bottom arrow pointing left (←)
+            dc.DrawLine(arrowPen, new Point(50, 42.5), new Point(16, 42.5));
+            var leftHead = new StreamGeometry();
+            using (var ctx = leftHead.Open())
+            {
+                ctx.BeginFigure(new Point(24.5, 34), isFilled: false, isClosed: false);
+                ctx.LineTo(new Point(15.5, 42.5), isStroked: true, isSmoothJoin: true);
+                ctx.LineTo(new Point(24.5, 51), isStroked: true, isSmoothJoin: true);
+            }
+            leftHead.Freeze();
+            dc.DrawGeometry(null, arrowPen, leftHead);
+        }
+
+        var rtb = new RenderTargetBitmap(size, size, 96, 96, PixelFormats.Pbgra32);
+        rtb.Render(visual);
+
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(rtb));
+        using var ms = new MemoryStream();
+        encoder.Save(ms);
+        ms.Position = 0;
+
+        var frame = BitmapFrame.Create(ms, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+        frame.Freeze();
+        return frame;
     }
 
     private static void ApplyLightResources(ResourceDictionary r)

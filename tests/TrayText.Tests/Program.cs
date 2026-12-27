@@ -645,6 +645,14 @@ internal static class Program
                     "ConfigStatusDot.Fill must dynamically update on theme switch");
                 ThemeService.ApplyTheme(AppThemeMode.Light);
 
+                // Color-themed top-left window icon live sync across open windows
+                ThemeService.ApplyColorTheme(AppColorTheme.Azure);
+                AssertTrue(ReferenceEquals(mainWin.Icon, ThemeService.GetThemedAppIconImageSource(AppColorTheme.Azure, ThemeService.IsDark)),
+                    "MainWindow.Icon must update live when ColorTheme changes to Azure");
+                ThemeService.ApplyColorTheme(AppColorTheme.Amber);
+                AssertTrue(ReferenceEquals(mainWin.Icon, ThemeService.GetThemedAppIconImageSource(AppColorTheme.Amber, ThemeService.IsDark)),
+                    "MainWindow.Icon must revert live when ColorTheme changes back to Amber");
+
                 // Markdown rebuild count test (Finding #5):
                 // 1) Re-applying unchanged Theme/FontSize must cause 0 rebuilds.
                 // 2) Applying both Dark + Large together must coalesce to 1 rebuild.
@@ -3634,6 +3642,73 @@ internal static class Program
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
             }
         });
+
+        // 29. Color-Themed Top-Left Window Icon, Setup Logo & Live Color Theme Sync
+        await RunTest("Color-Themed Top-Left Window Icon & Live Color Theme Sync", () => RunOnStaThread(() =>
+        {
+            static (byte B, byte G, byte R, byte A) SamplePixel(BitmapSource bmp, int x, int y)
+            {
+                var px = new byte[4];
+                bmp.CopyPixels(new Int32Rect(x, y, 1, 1), px, 4, 0);
+                return (px[0], px[1], px[2], px[3]);
+            }
+
+            var amberBmp = (BitmapSource)ThemeService.GetThemedAppIconImageSource(AppColorTheme.Amber, dark: false);
+            var azureBmp = (BitmapSource)ThemeService.GetThemedAppIconImageSource(AppColorTheme.Azure, dark: false);
+            var emeraldBmp = (BitmapSource)ThemeService.GetThemedAppIconImageSource(AppColorTheme.Emerald, dark: false);
+            var roseBmp = (BitmapSource)ThemeService.GetThemedAppIconImageSource(AppColorTheme.Rose, dark: false);
+
+            AssertEqual(64, amberBmp.PixelWidth, "Themed icon width must be 64px");
+            AssertEqual(64, amberBmp.PixelHeight, "Themed icon height must be 64px");
+
+            // Sample top-left background region inside rounded square (away from arrows at y=21.5/42.5)
+            var amberPx = SamplePixel(amberBmp, 10, 8);
+            var azurePx = SamplePixel(azureBmp, 10, 8);
+            var emeraldPx = SamplePixel(emeraldBmp, 10, 8);
+            var rosePx = SamplePixel(roseBmp, 10, 8);
+            AssertTrue(amberPx.A > 200 && amberPx.R > amberPx.B, $"Amber icon must have warm red/amber dominance (got R={amberPx.R}, B={amberPx.B})");
+            AssertTrue(azurePx.A > 200 && azurePx.B > azurePx.R, $"Azure icon must have blue dominance (got R={azurePx.R}, B={azurePx.B})");
+            AssertTrue(emeraldPx.A > 200 && emeraldPx.G > emeraldPx.R && emeraldPx.G > emeraldPx.B, $"Emerald icon must have green dominance (got R={emeraldPx.R}, G={emeraldPx.G}, B={emeraldPx.B})");
+            AssertTrue(rosePx.A > 200 && rosePx.R > rosePx.G && rosePx.R > rosePx.B, $"Rose icon must have rose/red dominance (got R={rosePx.R}, G={rosePx.G}, B={rosePx.B})");
+
+            // Live sync across open MainWindow, ApiSetupWindow & SettingsWindow cancel revert
+            var tempDir = Path.Combine(Path.GetTempPath(), "TrayTextTests_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            var origColor = ThemeService.CurrentColorTheme;
+            try
+            {
+                ThemeService.ApplyColorTheme(AppColorTheme.Amber);
+                var svc = new SettingsService(tempDir);
+                var histSvc = new HistoryService(tempDir);
+                var recSvc = new RecordingHistoryService(tempDir);
+                var settings = new AppSettings { ColorTheme = AppColorTheme.Amber, Model = "gpt-4o" };
+                var actions = TextAction.CreateDefaults("zh-CN");
+                using var ai = new OpenAiCompatibleClient();
+                var updSvc = new UpdateService();
+
+                var win = new MainWindow(svc, histSvc, ai, updSvc, settings, actions, recSvc);
+                AssertTrue(ReferenceEquals(win.Icon, ThemeService.GetThemedAppIconImageSource(AppColorTheme.Amber, ThemeService.IsDark)),
+                    "MainWindow.Icon must initialize with Amber themed icon");
+
+                var setup = new ApiSetupWindow(settings, ai);
+                var logo = (Image)setup.FindName("AppLogoImage");
+                AssertTrue(ReferenceEquals(logo.Source, ThemeService.GetThemedAppIconImageSource(AppColorTheme.Amber, ThemeService.IsDark)),
+                    "ApiSetupWindow logo must match Amber themed icon");
+
+                ThemeService.ApplyColorTheme(AppColorTheme.Violet);
+                AssertTrue(ReferenceEquals(logo.Source, ThemeService.GetThemedAppIconImageSource(AppColorTheme.Violet, ThemeService.IsDark)),
+                    "ApiSetupWindow logo must update live when ColorTheme changes to Violet");
+
+                setup.Close();
+                win.PrepareForExit();
+                win.Close();
+            }
+            finally
+            {
+                ThemeService.ApplyColorTheme(origColor);
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }));
 
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
         return failed == 0 ? 0 : 1;
