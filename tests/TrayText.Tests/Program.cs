@@ -4830,6 +4830,68 @@ internal static class Program
             });
         });
 
+        // MainWindow Default Width & History Drawer Dock/Overlay Threshold
+        await RunTest("MainWindow Default Width Keeps Workspace Spacious With History Drawer Open", async () =>
+        {
+            await RunOnStaThread(() =>
+            {
+                var tempDir = Path.Combine(Path.GetTempPath(), $"TrayText-width-ui-{Guid.NewGuid():N}");
+                Directory.CreateDirectory(tempDir);
+                var settingsSvc = new SettingsService(tempDir);
+                var settings = new AppSettings
+                {
+                    BaseUrl = "https://api.openai.com/v1",
+                    ApiKey = "sk-test",
+                    Model = "gpt-4o",
+                    HasCompletedInitialSetup = true,
+                    UiLanguage = "zh-CN"
+                };
+                settingsSvc.SaveSettings(settings);
+                var win = new MainWindow(
+                    settingsSvc,
+                    new HistoryService(tempDir),
+                    new OpenAiCompatibleClient(),
+                    new UpdateService(),
+                    settings,
+                    TextAction.CreateDefaults("zh-CN"),
+                    new RecordingHistoryService(tempDir));
+                try
+                {
+                    AssertTrue(win.Width >= 1040, $"Default MainWindow width should be >= 1040, got {win.Width}");
+                    var mainRoot = (UIElement)win.Content;
+                    var historyColumn = (ColumnDefinition)win.FindName("HistoryColumn")!;
+                    var historyDrawer = (Border)win.FindName("HistoryDrawerBorder")!;
+                    var setOpenMethod = typeof(MainWindow).GetMethod("SetHistoryDrawerOpen", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+                    // At default width (1040), opening history drawer docks side-by-side and leaves >= 700px for main area
+                    mainRoot.Measure(new Size(win.Width, win.Height));
+                    mainRoot.Arrange(new Rect(0, 0, win.Width, win.Height));
+                    mainRoot.UpdateLayout();
+
+                    setOpenMethod.Invoke(win, [true]);
+                    AssertEqual(MainWindow.HistoryDrawerDockedWidth, historyColumn.Width.Value,
+                        "Default width should dock history drawer side-by-side");
+                    AssertEqual(1, Grid.GetColumn(historyDrawer), "Docked history drawer must live in column 1");
+                    var remainingWorkspace = win.Width - historyColumn.Width.Value;
+                    AssertTrue(remainingWorkspace >= 700,
+                        $"Main workspace must retain >= 700px with history drawer docked, got {remainingWorkspace:F0}px");
+
+                    // When shrunk below dock threshold (e.g. 820px), history drawer switches to overlay so workspace never squishes
+                    win.Width = 820;
+                    var updateLayoutMethod = typeof(MainWindow).GetMethod("UpdateHistoryDrawerLayout", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                    updateLayoutMethod.Invoke(win, null);
+                    AssertEqual(0d, historyColumn.Width.Value,
+                        "Narrower window below dock threshold must overlay history drawer instead of shrinking workspace");
+                    AssertEqual(0, Grid.GetColumn(historyDrawer), "Overlay history drawer must sit in column 0");
+                }
+                finally
+                {
+                    win.Close();
+                    if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+                }
+            });
+        });
+
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
         return failed == 0 ? 0 : 1;
     }

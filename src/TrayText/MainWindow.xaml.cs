@@ -1717,6 +1717,9 @@ public partial class MainWindow : Window
         }
     }
 
+    internal const double HistoryDrawerDockedWidth = 298;
+    internal const double HistoryDrawerDockMinWidth = 920;
+
     private void UpdateHistoryDrawerLayout()
     {
         if (!_isHistoryDrawerOpen)
@@ -1728,10 +1731,11 @@ public partial class MainWindow : Window
             return;
         }
 
-        // 宽屏并排停靠，窄屏右侧覆盖，保证主输入输出卡片始终舒适可读
-        if (ActualWidth >= 760)
+        // 宽屏并排停靠（保证主区至少保留 ~620px 避免挤压变形），窄屏改为右侧覆盖
+        var effectiveWidth = ActualWidth > 0 ? ActualWidth : Width;
+        if (effectiveWidth >= HistoryDrawerDockMinWidth)
         {
-            HistoryColumn.Width = new GridLength(298);
+            HistoryColumn.Width = new GridLength(HistoryDrawerDockedWidth);
             Grid.SetColumn(HistoryDrawerBorder, 1);
             HistoryDrawerBorder.HorizontalAlignment = HorizontalAlignment.Stretch;
             HistoryDrawerBorder.Width = double.NaN;
