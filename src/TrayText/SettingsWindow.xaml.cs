@@ -184,6 +184,7 @@ public partial class SettingsWindow : Window
         SttSuppressBleedCheckBox.Content = L.Get("Settings.SttSuppressBleed");
         PopulateSttProviderComboBox(GetSelectedSttProvider());
         UpdateSttProviderUi();
+        UpdateSttResolvedUrlPreview();
 
         SectionProxyTitle.Text = L.Get("Settings.SectionProxy");
         ProxyDirectRadio.Content = L.Get("Settings.ProxyDirect");
@@ -1324,6 +1325,7 @@ public partial class SettingsWindow : Window
                 L.Get("Settings.SttProviderXai"),
                 L.Get("Settings.SttProviderOpenRouter"),
                 L.Get("Settings.SttProviderMagpie"),
+                L.Get("Settings.SttProviderHexLocal"),
                 L.Get("Settings.SttProviderCustom")
             };
             SttProviderComboBox.SelectedIndex = selected switch
@@ -1332,7 +1334,8 @@ public partial class SettingsWindow : Window
                 SttProvider.Xai => 2,
                 SttProvider.OpenRouter => 3,
                 SttProvider.Magpie => 4,
-                SttProvider.Custom => 5,
+                SttProvider.HexLocal => 5,
+                SttProvider.Custom => 6,
                 _ => 0
             };
         }
@@ -1351,7 +1354,8 @@ public partial class SettingsWindow : Window
             2 => SttProvider.Xai,
             3 => SttProvider.OpenRouter,
             4 => SttProvider.Magpie,
-            5 => SttProvider.Custom,
+            5 => SttProvider.HexLocal,
+            6 => SttProvider.Custom,
             _ => SttProvider.Deepgram
         };
     }
@@ -1431,15 +1435,28 @@ public partial class SettingsWindow : Window
     {
         if (SttProviderHintText is null) return;
         var provider = GetSelectedSttProvider();
+        var isHexLocal = provider == SttProvider.HexLocal;
         SttProviderHintText.Text = provider switch
         {
             SttProvider.Mistral => L.Get("Settings.SttHintMistral"),
             SttProvider.Xai => L.Get("Settings.SttHintXai"),
             SttProvider.OpenRouter => L.Get("Settings.SttHintOpenRouter"),
             SttProvider.Magpie => L.Get("Settings.SttHintMagpie"),
+            SttProvider.HexLocal => L.Get("Settings.SttHintHexLocal"),
             SttProvider.Custom => L.Get("Settings.SttHintCustom"),
             _ => L.Get("Settings.SttHintDeepgram")
         };
+
+        if (SttBaseUrlLabel is not null)
+        {
+            SttBaseUrlLabel.Text = isHexLocal
+                ? L.Get("Settings.SttHexCliPath")
+                : L.Get("Settings.BaseUrl");
+        }
+
+        var apiKeyVisibility = isHexLocal ? Visibility.Collapsed : Visibility.Visible;
+        if (SttApiKeyLabel is not null) SttApiKeyLabel.Visibility = apiKeyVisibility;
+        if (SttApiKeyPanel is not null) SttApiKeyPanel.Visibility = apiKeyVisibility;
 
         if (SttLocalChannelSplitCheckBox is not null)
         {
@@ -1495,6 +1512,23 @@ public partial class SettingsWindow : Window
     {
         if (SttResolvedUrlPreviewText is null) return;
         var provider = GetSelectedSttProvider();
+
+        if (provider == SttProvider.HexLocal)
+        {
+            var detected = HexCliTranscriptionService.TryFindHexExecutable(SttBaseUrlTextBox.Text);
+            if (!string.IsNullOrWhiteSpace(detected))
+            {
+                SttResolvedUrlPreviewText.Text = L.Format("Settings.SttHexCliDetected", detected);
+                SttResolvedUrlPreviewText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+            }
+            else
+            {
+                SttResolvedUrlPreviewText.Text = L.Get("Settings.SttHexCliNotFound");
+                SttResolvedUrlPreviewText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+            }
+
+            return;
+        }
 
         try
         {
@@ -1812,7 +1846,25 @@ public partial class SettingsWindow : Window
             candidate.SyncActiveOcrToProviderMap();
         }
 
-        if (!string.IsNullOrWhiteSpace(candidate.SttBaseUrl) || !string.IsNullOrWhiteSpace(candidate.SttApiKey))
+        if (candidate.SttProvider == SttProvider.HexLocal)
+        {
+            if (!string.IsNullOrWhiteSpace(candidate.SttBaseUrl))
+            {
+                try
+                {
+                    _ = HexCliTranscriptionService.ResolveHexExecutableOrThrow(candidate.SttBaseUrl, L.IsEnglish);
+                }
+                catch (OpenAiClientException ex)
+                {
+                    SelectSection(SectionConnection);
+                    MessageBox.Show(this, ex.Message, L.Get("Settings.ValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+            }
+
+            candidate.SyncActiveSttToProviderMap();
+        }
+        else if (!string.IsNullOrWhiteSpace(candidate.SttBaseUrl) || !string.IsNullOrWhiteSpace(candidate.SttApiKey))
         {
             var effectiveSttUrl = candidate.ResolveEffectiveSttBaseUrl();
             try

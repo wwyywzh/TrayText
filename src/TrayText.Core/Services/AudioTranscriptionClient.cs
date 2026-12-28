@@ -15,12 +15,20 @@ namespace TrayText.Core.Services;
 /// - xAI (/v1/stt 与 /v1/audio/transcriptions，支持 Grok Voice Transcribe 与 diarize=true，file 字段严格置尾)
 /// - OpenRouter (/api/v1/audio/transcriptions JSON Base64 input_audio + 专用 STT 模型发现)
 /// - Magpie (/audio/transcriptions multipart，兼容 Voxtral diarize + segment 时间戳，/models?kind=transcription 模型发现)
+/// - HexLocal（调用本机 Hex CLI `hex transcribe --json`，完全离线免费）
 /// - 自定义 OpenAI 兼容 /audio/transcriptions 接口
 /// </summary>
 public sealed class AudioTranscriptionClient
 {
     public const long DefaultMaxMultipartChunkBytes = 18L * 1024 * 1024;
     public const long OpenRouterMaxChunkBytes = 10L * 1024 * 1024;
+
+    private readonly HexCliTranscriptionService _hexCliService;
+
+    public AudioTranscriptionClient(HexCliTranscriptionService? hexCliService = null)
+    {
+        _hexCliService = hexCliService ?? new HexCliTranscriptionService();
+    }
 
     public static long GetRecommendedMaxSliceBytes(SttProvider provider) => provider switch
     {
@@ -42,6 +50,11 @@ public sealed class AudioTranscriptionClient
 
     public static string ResolveTranscriptionUrl(SttProvider provider, string? baseUrl, bool isEnglish = false)
     {
+        if (provider == SttProvider.HexLocal)
+        {
+            return HexCliTranscriptionService.ResolveHexExecutableOrThrow(baseUrl, isEnglish);
+        }
+
         var raw = (baseUrl ?? string.Empty).Trim();
         if (string.IsNullOrWhiteSpace(raw))
         {
@@ -115,6 +128,11 @@ public sealed class AudioTranscriptionClient
 
     public static string ResolveModelsUrl(SttProvider provider, string? baseUrl, bool isEnglish = false)
     {
+        if (provider == SttProvider.HexLocal)
+        {
+            return HexCliTranscriptionService.ResolveHexExecutableOrThrow(baseUrl, isEnglish);
+        }
+
         var endpoint = ResolveTranscriptionUrl(provider, baseUrl, isEnglish);
         var uri = new Uri(endpoint);
         var builder = new UriBuilder(uri);
@@ -193,6 +211,14 @@ public sealed class AudioTranscriptionClient
     {
         var en = settings.IsEnglishUi;
         var provider = settings.SttProvider;
+
+        if (provider == SttProvider.HexLocal)
+        {
+            return await _hexCliService.TestAndListInstalledModelsAsync(
+                settings.SttBaseUrl,
+                en,
+                cancellationToken);
+        }
 
         string probeUrl;
         try
@@ -335,8 +361,10 @@ public sealed class AudioTranscriptionClient
             throw new OpenAiClientException(settings.IsEnglishUi ? "Audio file is empty." : "音频内容为空。");
         }
 
-        // 所有切片复用同一个 HttpClient（共享 TLS/HTTP2 连接池）
-        using var client = CreateTranscriptionHttpClient(settings);
+        // 仅 HTTP 服务商需要创建 HttpClient（共享 TLS/HTTP2 连接池），本地 Hex CLI 不走网络与代理
+        using var client = settings.SttProvider == SttProvider.HexLocal
+            ? null
+            : CreateTranscriptionHttpClient(settings);
 
         var allUtterances = new List<TranscriptUtterance>();
         var hasSplitRoles = slices.Any(s => s.ChannelRole != AudioChannelRole.Mixed);
@@ -395,7 +423,9 @@ public sealed class AudioTranscriptionClient
         AudioChunkSlice slice,
         CancellationToken cancellationToken)
     {
-        using var client = CreateTranscriptionHttpClient(settings);
+        using var client = settings.SttProvider == SttProvider.HexLocal
+            ? null
+            : CreateTranscriptionHttpClient(settings);
         var utterances = await TranscribeSingleSliceUtterancesWithClientAsync(client, settings, slice, cancellationToken);
         if (settings.SttSuppressBleed && utterances.Any(u => u.ChannelRole != AudioChannelRole.Mixed))
         {
@@ -413,8 +443,8 @@ public sealed class AudioTranscriptionClient
         return client;
     }
 
-    private static async Task<List<TranscriptUtterance>> TranscribeSingleSliceUtterancesWithClientAsync(
-        HttpClient client,
+    private async Task<List<TranscriptUtterance>> TranscribeSingleSliceUtterancesWithClientAsync(
+        HttpClient? client,
         AppSettings settings,
         AudioChunkSlice slice,
         CancellationToken cancellationToken)
@@ -422,6 +452,38 @@ public sealed class AudioTranscriptionClient
         var en = settings.IsEnglishUi;
         var provider = settings.SttProvider;
         var model = settings.ResolveEffectiveSttModel();
+
+        if (provider == SttProvider.HexLocal)
+        {
+            var timeout = TimeSpan.FromSeconds(Math.Max(180, Math.Clamp(settings.TimeoutSeconds, 10, 600)));
+            var text = await _hexCliService.TranscribeSliceAsync(
+                settings.SttBaseUrl,
+                model,
+                slice,
+                timeout,
+                en,
+                cancellationToken);
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return [];
+            }
+
+            var hasTimestamp = slice.Duration.HasValue;
+            var end = slice.Duration.HasValue
+                ? slice.Offset + slice.Duration.Value
+                : slice.Offset + TimeSpan.FromSeconds(1.5);
+            return
+            [
+                new TranscriptUtterance(
+                    Start: slice.Offset,
+                    End: end,
+                    ChannelRole: slice.ChannelRole,
+                    SpeakerLabel: GetDefaultRoleLabel(slice.ChannelRole, en),
+                    Text: text,
+                    HasTimestamp: hasTimestamp)
+            ];
+        }
+
         var baseUrl = settings.ResolveEffectiveSttBaseUrl();
 
         if (string.IsNullOrWhiteSpace(model))
@@ -435,11 +497,11 @@ public sealed class AudioTranscriptionClient
 
         return provider switch
         {
-            SttProvider.Deepgram => await TranscribeDeepgramAsync(client, settings, endpoint, model, slice, cancellationToken),
-            SttProvider.OpenRouter => await TranscribeOpenRouterAsync(client, settings, endpoint, model, slice, cancellationToken),
-            SttProvider.Xai => await TranscribeXaiAsync(client, settings, endpoint, model, slice, cancellationToken),
-            SttProvider.Mistral or SttProvider.Magpie => await TranscribeMistralAsync(client, settings, endpoint, model, slice, cancellationToken),
-            _ => await TranscribeOpenAiCompatibleAsync(client, settings, endpoint, model, slice, cancellationToken)
+            SttProvider.Deepgram => await TranscribeDeepgramAsync(client!, settings, endpoint, model, slice, cancellationToken),
+            SttProvider.OpenRouter => await TranscribeOpenRouterAsync(client!, settings, endpoint, model, slice, cancellationToken),
+            SttProvider.Xai => await TranscribeXaiAsync(client!, settings, endpoint, model, slice, cancellationToken),
+            SttProvider.Mistral or SttProvider.Magpie => await TranscribeMistralAsync(client!, settings, endpoint, model, slice, cancellationToken),
+            _ => await TranscribeOpenAiCompatibleAsync(client!, settings, endpoint, model, slice, cancellationToken)
         };
     }
 

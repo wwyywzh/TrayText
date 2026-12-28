@@ -1025,8 +1025,11 @@ internal static class Program
                     AssertEqual(string.Empty, sttUrl.Text, "Unconfigured Magpie STT must show empty Base URL");
                     sttUrl.Text = "https://magpie.example/v1";
                     sttPwd.Password = "stt-magpie-key-271";
-                    sttCombo.SelectedIndex = 5; // Custom
-                    AssertEqual(L.Get("Settings.SttProviderCustom"), sttCombo.SelectedItem as string, "STT index 5 must map to Custom");
+                    sttCombo.SelectedIndex = 5; // HexLocal
+                    AssertEqual(L.Get("Settings.SttProviderHexLocal"), sttCombo.SelectedItem as string, "STT index 5 must map to HexLocal");
+                    AssertEqual(L.Get("Settings.SttHintHexLocal"), sttHint.Text, "HexLocal STT hint must be displayed");
+                    sttCombo.SelectedIndex = 6; // Custom
+                    AssertEqual(L.Get("Settings.SttProviderCustom"), sttCombo.SelectedItem as string, "STT index 6 must map to Custom");
                     AssertEqual(AppSettings.DefaultOpenAiBaseUrl, sttUrl.Text, "Unconfigured Custom STT must show default OpenAI-compatible Base URL");
                     AssertEqual(string.Empty, sttPwd.Password, "Unconfigured Custom STT must show empty key");
                     sttCombo.SelectedIndex = 0;
@@ -4528,6 +4531,303 @@ internal static class Program
             }
 
             return Task.CompletedTask;
+        });
+
+        // HexLocal STT: Settings, CLI Parsing, Mocked Dual-Channel Transcription & Bleed Suppression
+        await RunTest("HexLocal STT Provider, CLI Parsing & Dual-Channel Bleed Suppression", async () =>
+        {
+            var settings = new AppSettings
+            {
+                SttProvider = SttProvider.HexLocal,
+                SttBaseUrl = string.Empty,
+                SttApiKey = string.Empty,
+                SttModel = string.Empty,
+                SttDiarize = true,
+                SttLocalChannelSplit = true,
+                SttSuppressBleed = true,
+                // Deliberately invalid custom proxy to confirm HexLocal never touches HTTP/proxy stack
+                ProxyMode = ProxyMode.Custom,
+                ProxyHost = "invalid proxy host ::::",
+                ProxyPort = 0
+            };
+            AssertTrue(!settings.NeedsSttSetup(), "HexLocal should not require Base URL, API key, or model to be pre-filled");
+            AssertEqual(string.Empty, AppSettings.GetDefaultSttBaseUrl(SttProvider.HexLocal));
+            AssertEqual(string.Empty, AppSettings.GetDefaultSttModel(SttProvider.HexLocal));
+
+            // Provider map roundtrip
+            settings.SttModel = "nemotron_3_5_asr";
+            settings.SttCachedModels = ["nemotron_3_5_asr", "qwen3_asr06_b"];
+            settings.SwitchSttProvider(SttProvider.Deepgram);
+            AssertEqual(SttProvider.Deepgram, settings.SttProvider);
+            settings.SwitchSttProvider(SttProvider.HexLocal);
+            AssertEqual("nemotron_3_5_asr", settings.SttModel, "Switching back to HexLocal should restore saved model");
+            AssertEqual(2, settings.SttCachedModels.Count, "Switching back to HexLocal should restore cached models");
+
+            // Model list JSON parsing (installed only, selected first)
+            const string modelListJson = """
+            {
+              "version": 6,
+              "status": "models",
+              "models": [
+                { "id": "parakeet_v3", "installed": false, "selected": false },
+                { "id": "qwen3_asr06_b", "installed": true, "selected": false },
+                { "id": "nemotron_3_5_asr", "installed": true, "selected": true }
+              ]
+            }
+            """;
+            var parsedModels = HexCliTranscriptionService.ParseInstalledModelsJson(modelListJson, out var parseErr);
+            AssertTrue(string.IsNullOrWhiteSpace(parseErr), "Valid model list JSON must not emit error");
+            AssertEqual(2, parsedModels.Count, "Only installed models should be returned");
+            AssertEqual("nemotron_3_5_asr", parsedModels[0], "Selected model should be placed first");
+            AssertEqual("qwen3_asr06_b", parsedModels[1]);
+
+            // Transcribe output parsing: transcript / no-speech / error
+            AssertEqual("你好，世界",
+                HexCliTranscriptionService.ParseTranscribeOutput(
+                    new HexCliCommandResult(0, """{"version":6,"status":"transcript","text":"  你好，世界  "}""", string.Empty),
+                    isEnglish: false));
+            AssertEqual(string.Empty,
+                HexCliTranscriptionService.ParseTranscribeOutput(
+                    new HexCliCommandResult(1, """{"version":6,"status":"error","code":"no-speech","message":"no speech was heard"}""", string.Empty),
+                    isEnglish: false),
+                "no-speech must return empty string without throwing");
+
+            var threwOnRealError = false;
+            try
+            {
+                _ = HexCliTranscriptionService.ParseTranscribeOutput(
+                    new HexCliCommandResult(1, """{"version":6,"status":"error","code":"model-missing","message":"model not installed"}""", string.Empty),
+                    isEnglish: true);
+            }
+            catch (OpenAiClientException ex)
+            {
+                threwOnRealError = ex.Message.Contains("model not installed", StringComparison.OrdinalIgnoreCase);
+            }
+            AssertTrue(threwOnRealError, "Real Hex CLI error must throw OpenAiClientException with details");
+
+            // Create a fake executable file so ResolveHexExecutableOrThrow succeeds deterministically in CI
+            var tempDir = Path.Combine(Path.GetTempPath(), $"TrayText-hex-test-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var fakeHexPath = Path.Combine(tempDir, "hex.com");
+                File.WriteAllText(fakeHexPath, "stub");
+                settings.SttBaseUrl = fakeHexPath;
+
+                var capturedCalls = new List<IReadOnlyList<string>>();
+                var mockService = new HexCliTranscriptionService((exe, args, _, _) =>
+                {
+                    AssertEqual(fakeHexPath, exe);
+                    capturedCalls.Add(args.ToArray());
+
+                    if (args.Count >= 2 && args[0] == "model" && args[1] == "list")
+                    {
+                        return Task.FromResult(new HexCliCommandResult(0, modelListJson, string.Empty));
+                    }
+
+                    if (args.Count >= 2 && args[0] == "transcribe")
+                    {
+                        var tempAudioPath = args[^1];
+                        AssertTrue(File.Exists(tempAudioPath), "Temp audio slice file must exist during hex transcribe invocation");
+                        var content = File.ReadAllBytes(tempAudioPath);
+                        var tag = Encoding.ASCII.GetString(content);
+                        return tag switch
+                        {
+                            "REMOTE1" => Task.FromResult(new HexCliCommandResult(0,
+                                """{"version":6,"status":"transcript","text":"我们今天先确认下季度的发布计划"}""", string.Empty)),
+                            "MIC_BLEED" => Task.FromResult(new HexCliCommandResult(0,
+                                """{"version":6,"status":"transcript","text":"我们今天先确认下季度的发布计划"}""", string.Empty)),
+                            "SILENT" => Task.FromResult(new HexCliCommandResult(1,
+                                """{"version":6,"status":"error","code":"no-speech","message":"no speech"}""", string.Empty)),
+                            "MIC_REAL" => Task.FromResult(new HexCliCommandResult(0,
+                                """{"version":6,"status":"transcript","text":"好的，我这边后端接口本周五可以冻结。"}""", string.Empty)),
+                            _ => Task.FromResult(new HexCliCommandResult(0, """{"version":6,"status":"transcript","text":""}""", string.Empty))
+                        };
+                    }
+
+                    throw new InvalidOperationException("Unexpected CLI invocation");
+                });
+
+                var client = new AudioTranscriptionClient(mockService);
+
+                // 1) Test connection & model discovery
+                var testResult = await client.TestConnectionAndListModelsAsync(settings, CancellationToken.None);
+                AssertTrue(testResult.Success, $"HexLocal test should succeed: {testResult.Message}");
+                AssertEqual(2, testResult.Models.Count);
+                AssertEqual("nemotron_3_5_asr", testResult.Models[0]);
+
+                // 2) Dual-channel timestamped slices with echo bleed + no-speech skip
+                var slices = new List<AudioChunkSlice>
+                {
+                    new(Encoding.ASCII.GetBytes("REMOTE1"), "r1.wav", "wav", "audio/wav", 1,
+                        TimeSpan.FromSeconds(2), AudioChannelRole.RemoteSpeaker, Duration: TimeSpan.FromSeconds(4)),
+                    new(Encoding.ASCII.GetBytes("MIC_BLEED"), "m1.wav", "wav", "audio/wav", 1,
+                        TimeSpan.FromSeconds(2.2), AudioChannelRole.LocalMic, Duration: TimeSpan.FromSeconds(3.8)),
+                    new(Encoding.ASCII.GetBytes("SILENT"), "m2.wav", "wav", "audio/wav", 1,
+                        TimeSpan.FromSeconds(7), AudioChannelRole.LocalMic, Duration: TimeSpan.FromSeconds(1)),
+                    new(Encoding.ASCII.GetBytes("MIC_REAL"), "m3.wav", "wav", "audio/wav", 1,
+                        TimeSpan.FromSeconds(9), AudioChannelRole.LocalMic, Duration: TimeSpan.FromSeconds(3.5))
+                };
+
+                var transcript = await client.TranscribeSlicesAsync(settings, slices, null, CancellationToken.None);
+                AssertTrue(transcript.Contains("[00:02] 对方: 我们今天先确认下季度的发布计划", StringComparison.Ordinal),
+                    $"Expected remote utterance with timestamp, got:\n{transcript}");
+                AssertTrue(transcript.Contains("[00:09] 我: 好的，我这边后端接口本周五可以冻结。", StringComparison.Ordinal),
+                    $"Expected local utterance with timestamp, got:\n{transcript}");
+                AssertTrue(!transcript.Contains("[00:02] 我:", StringComparison.Ordinal),
+                    $"Echo bleed on mic track should be suppressed, got:\n{transcript}");
+
+                // Confirm --model was passed when SttModel is set
+                var firstTranscribeArgs = capturedCalls.First(c => c[0] == "transcribe");
+                AssertTrue(firstTranscribeArgs.Contains("--model") && firstTranscribeArgs.Contains("nemotron_3_5_asr"),
+                    "Explicit SttModel should be forwarded via --model");
+
+                // Confirm --model is omitted when SttModel is blank
+                settings.SttModel = string.Empty;
+                capturedCalls.Clear();
+                var single = await client.TranscribeSingleSliceAsync(
+                    settings,
+                    new AudioChunkSlice(Encoding.ASCII.GetBytes("MIC_REAL"), "one.wav", "wav", "audio/wav", 1, TimeSpan.Zero),
+                    CancellationToken.None);
+                AssertEqual("好的，我这边后端接口本周五可以冻结。", single);
+                AssertTrue(!capturedCalls[0].Contains("--model"), "Blank SttModel should omit --model to use Hex default");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        });
+
+        // SpeechSegmentDetector & HexLocal Stereo Turn Slicing
+        await RunTest("SpeechSegmentDetector & HexLocal Segmented Stereo Slicing", async () =>
+        {
+            const int sr = 16000;
+
+            // 1) Pure silence -> 0 segments
+            var silence = new float[sr * 3];
+            AssertEqual(0, SpeechSegmentDetector.DetectSegments(silence, sr).Count, "Pure silence must yield 0 segments");
+
+            // 2) Two bursts separated by 1.5s silence -> 2 segments
+            var twoBursts = new float[sr * 6];
+            for (var i = sr / 2; i < sr * 2; i++) twoBursts[i] = 0.25f * MathF.Sin(2f * MathF.PI * 440f * i / sr);
+            for (var i = (int)(sr * 3.5); i < sr * 5; i++) twoBursts[i] = 0.25f * MathF.Sin(2f * MathF.PI * 520f * i / sr);
+            var segs = SpeechSegmentDetector.DetectSegments(twoBursts, sr);
+            AssertEqual(2, segs.Count, "Two speech bursts separated by 1.5s silence should produce 2 segments");
+            AssertTrue(segs[0].StartFrame < sr && segs[0].EndFrame >= sr * 2, "First segment bounds mismatch");
+            AssertTrue(segs[1].StartFrame < (int)(sr * 3.6) && segs[1].EndFrame >= sr * 5, "Second segment bounds mismatch");
+
+            // 3) Continuous 40s speech without pauses -> splits safely under maxSegmentSeconds
+            var longSpeech = new float[sr * 40];
+            for (var i = 0; i < longSpeech.Length; i++)
+            {
+                longSpeech[i] = 0.2f * MathF.Sin(2f * MathF.PI * 300f * i / sr);
+            }
+            var longSegs = SpeechSegmentDetector.DetectSegments(longSpeech, sr, maxSegmentSeconds: 15.0);
+            AssertTrue(longSegs.Count >= 3, $"40s continuous speech with 15s max should produce >=3 segments, got {longSegs.Count}");
+            foreach (var s in longSegs)
+            {
+                AssertTrue(s.FrameCount <= sr * 16, $"Segment exceeded max duration: {s.FrameCount / (double)sr:F2}s");
+            }
+
+            // 4) End-to-end stereo WAV slicing via MeetingAudioRecorder for HexLocal
+            var tempDir = Path.Combine(Path.GetTempPath(), $"TrayText-hex-slice-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var stereoWav = Path.Combine(tempDir, "meeting.wav");
+                var leftSamples = new float[sr * 6];
+                var rightSamples = new float[sr * 6];
+                // Left (Me) speaks 0.5s..1.8s; Right (Remote) speaks 3.2s..4.8s
+                for (var i = (int)(sr * 0.5); i < (int)(sr * 1.8); i++) leftSamples[i] = 0.3f * MathF.Sin(2f * MathF.PI * 440f * i / sr);
+                for (var i = (int)(sr * 3.2); i < (int)(sr * 4.8); i++) rightSamples[i] = 0.3f * MathF.Sin(2f * MathF.PI * 660f * i / sr);
+
+                using (var writer = new NAudio.Wave.WaveFileWriter(stereoWav, new NAudio.Wave.WaveFormat(sr, 16, 2)))
+                {
+                    var interleaved = AudioStreamJoiner.InterleaveStereo16(leftSamples, rightSamples);
+                    writer.Write(interleaved, 0, interleaved.Length);
+                }
+
+                var attachment = new AudioAttachment(
+                    FilePath: stereoWav,
+                    DisplayName: "meeting.wav",
+                    Duration: TimeSpan.FromSeconds(6),
+                    ByteLength: new FileInfo(stereoWav).Length,
+                    Channels: 2,
+                    IsTemporaryRecording: true,
+                    IsDualRoleStereo: true);
+
+                var slices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(
+                    attachment,
+                    SttProvider.HexLocal,
+                    CancellationToken.None,
+                    splitStereoChannels: true);
+
+                AssertEqual(2, slices.Count, "Stereo meeting with 1 Me turn + 1 Remote turn should yield 2 slices");
+                AssertEqual(AudioChannelRole.LocalMic, slices[0].ChannelRole);
+                AssertEqual(AudioChannelRole.RemoteSpeaker, slices[1].ChannelRole);
+                AssertTrue(slices[0].Offset < slices[1].Offset, "Slices must be ordered chronologically");
+                AssertTrue(slices[0].Duration is { TotalSeconds: >= 1.0 and <= 2.5 },
+                    $"Unexpected Me slice duration: {slices[0].Duration}");
+                AssertTrue(slices[1].Duration is { TotalSeconds: >= 1.3 and <= 2.8 },
+                    $"Unexpected Remote slice duration: {slices[1].Duration}");
+                AssertEqual("wav", slices[0].Format);
+                AssertTrue(slices[0].Bytes.Length > 44 && slices[0].Bytes[0] == (byte)'R' && slices[0].Bytes[1] == (byte)'I',
+                    "Slice payload should be valid RIFF WAV");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        });
+
+        // SettingsWindow UI: HexLocal hides API key controls and shows CLI path label
+        await RunTest("SettingsWindow HexLocal STT Provider UI Toggle", async () =>
+        {
+            await RunOnStaThread(() =>
+            {
+                var settings = new AppSettings
+                {
+                    UiLanguage = "zh-CN",
+                    SttProvider = SttProvider.HexLocal,
+                    SttBaseUrl = string.Empty,
+                    SttModel = "nemotron_3_5_asr"
+                };
+                var tempDir = Path.Combine(Path.GetTempPath(), $"TrayText-hex-ui-{Guid.NewGuid():N}");
+                Directory.CreateDirectory(tempDir);
+                var win = new SettingsWindow(
+                    settings,
+                    TextAction.CreateDefaults("zh-CN"),
+                    new OpenAiCompatibleClient(),
+                    new UpdateService(),
+                    new HistoryService(tempDir),
+                    "1.0.22");
+                try
+                {
+                    var sttBaseUrlLabel = (TextBlock)win.FindName("SttBaseUrlLabel")!;
+                    var sttApiKeyLabel = (TextBlock)win.FindName("SttApiKeyLabel")!;
+                    var sttApiKeyPanel = (FrameworkElement)win.FindName("SttApiKeyPanel")!;
+                    var sttSplitCheck = (CheckBox)win.FindName("SttLocalChannelSplitCheckBox")!;
+                    var sttProviderCombo = (ComboBox)win.FindName("SttProviderComboBox")!;
+
+                    AssertEqual(5, sttProviderCombo.SelectedIndex, "HexLocal should select index 5");
+                    AssertEqual(Visibility.Collapsed, sttApiKeyLabel.Visibility, "API Key label must be hidden for HexLocal");
+                    AssertEqual(Visibility.Collapsed, sttApiKeyPanel.Visibility, "API Key panel must be hidden for HexLocal");
+                    AssertEqual(Visibility.Visible, sttSplitCheck.Visibility, "Local channel split must remain visible for HexLocal");
+                    AssertTrue(sttBaseUrlLabel.Text.Contains("Hex", StringComparison.OrdinalIgnoreCase),
+                        $"Expected Hex CLI Path label, got '{sttBaseUrlLabel.Text}'");
+
+                    // Switch back to Deepgram -> API key controls visible again, split hidden
+                    sttProviderCombo.SelectedIndex = 0;
+                    AssertEqual(Visibility.Visible, sttApiKeyLabel.Visibility, "API Key label must reappear for Deepgram");
+                    AssertEqual(Visibility.Visible, sttApiKeyPanel.Visibility, "API Key panel must reappear for Deepgram");
+                    AssertEqual(Visibility.Collapsed, sttSplitCheck.Visibility, "Local channel split must hide for Deepgram");
+                }
+                finally
+                {
+                    win.Close();
+                    if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+                }
+            });
         });
 
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

@@ -1047,6 +1047,7 @@ public partial class MainWindow : Window
             SttProvider.Xai => "xAI",
             SttProvider.OpenRouter => "OpenRouter",
             SttProvider.Magpie => "Magpie",
+            SttProvider.HexLocal => "Hex",
             _ => "STT"
         };
         var model = _settings.ResolveEffectiveSttModel();
@@ -1183,7 +1184,10 @@ public partial class MainWindow : Window
 
             if (isPureSttAction)
             {
-                effectiveHistoryModel = _settings.ResolveEffectiveSttModel();
+                var sttModelName = _settings.ResolveEffectiveSttModel();
+                effectiveHistoryModel = string.IsNullOrWhiteSpace(sttModelName)
+                    ? GetActiveSttDisplayLabel()
+                    : sttModelName;
                 SetStatus(L.Format("Main.RunningSttStep", GetActiveSttDisplayLabel()), isBusy: true);
                 var slices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(
                     attachedAudio!, _settings.SttProvider, ct,

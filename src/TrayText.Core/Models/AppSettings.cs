@@ -63,6 +63,7 @@ public enum SttProvider
     Xai,
     OpenRouter,
     Magpie,
+    HexLocal,
     Custom
 }
 
@@ -490,6 +491,7 @@ public sealed class AppSettings
         SttProvider.Xai => XaiBaseUrl,
         SttProvider.OpenRouter => OpenRouterBaseUrl,
         SttProvider.Magpie => string.Empty,
+        SttProvider.HexLocal => string.Empty,
         _ => DefaultOpenAiBaseUrl
     };
 
@@ -500,6 +502,7 @@ public sealed class AppSettings
         SttProvider.Xai => DefaultXaiSttModel,
         SttProvider.OpenRouter => DefaultOpenRouterSttModel,
         SttProvider.Magpie => DefaultMagpieSttModel,
+        SttProvider.HexLocal => string.Empty,
         _ => "whisper-1"
     };
 
@@ -510,6 +513,7 @@ public sealed class AppSettings
         SttProvider.Xai => [DefaultXaiSttModel, "grok-stt"],
         SttProvider.OpenRouter => [DefaultOpenRouterSttModel, "openai/whisper-1", "cohere/transcribe-2", "google/chirp-3"],
         SttProvider.Magpie => [DefaultMagpieSttModel, "mistral/voxtral-small-transcribe-3", "workbuddy/workbuddy-transcribe"],
+        SttProvider.HexLocal => [],
         _ => ["whisper-1", "gpt-4o-mini-transcribe", "gpt-4o-transcribe"]
     };
 
@@ -529,6 +533,12 @@ public sealed class AppSettings
 
     public bool NeedsSttSetup()
     {
+        // 本机 Hex CLI 支持自动检测 hex.com 路径与当前选中模型，无需必填 Base URL 或 API Key
+        if (SttProvider == SttProvider.HexLocal)
+        {
+            return false;
+        }
+
         if (string.IsNullOrWhiteSpace(ResolveEffectiveSttBaseUrl()) ||
             string.IsNullOrWhiteSpace(ResolveEffectiveSttModel()))
         {
