@@ -1442,15 +1442,23 @@ public partial class MainWindow : Window
             return true;
         }
 
-        // 长度接近原文稿通常视为对文字稿的编辑（例如局部改写）；短指令则仍需附上完整文字稿
-        var lengthThreshold = Math.Max(16, (int)Math.Ceiling(source.Length * 0.6));
-        if (input.Length >= lengthThreshold)
+        var prefix = CommonPrefixLength(input, source);
+        var suffix = CommonSuffixLength(input, source);
+
+        // 保留说话人/时间戳等前缀或后缀的改写视为文字稿编辑
+        if (input.Length >= 12 && (prefix >= 4 || suffix >= 4))
         {
-            return true;
+            var minimumDerivedLength = Math.Max(12, (int)Math.Ceiling(source.Length * 0.25));
+            if (input.Length >= minimumDerivedLength || prefix >= 8 || suffix >= 8)
+            {
+                return true;
+            }
         }
 
-        // 保留说话人/时间戳等前缀的较长改写也视为文字稿编辑
-        return input.Length >= 12 && CommonPrefixLength(input, source) >= 6;
+        // 与原文字稿长度相近的整篇改写也视为文字稿编辑；短指令或长指令则应另附完整文字稿
+        return input.Length >= 16 &&
+               input.Length >= (int)Math.Ceiling(source.Length * 0.85) &&
+               input.Length <= source.Length * 1.5;
     }
 
     private static int CommonPrefixLength(string a, string b)
@@ -1458,6 +1466,18 @@ public partial class MainWindow : Window
         var max = Math.Min(a.Length, b.Length);
         var i = 0;
         while (i < max && char.ToLowerInvariant(a[i]) == char.ToLowerInvariant(b[i]))
+        {
+            i++;
+        }
+
+        return i;
+    }
+
+    private static int CommonSuffixLength(string a, string b)
+    {
+        var max = Math.Min(a.Length, b.Length);
+        var i = 0;
+        while (i < max && char.ToLowerInvariant(a[a.Length - 1 - i]) == char.ToLowerInvariant(b[b.Length - 1 - i]))
         {
             i++;
         }

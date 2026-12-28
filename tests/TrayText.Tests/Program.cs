@@ -3690,9 +3690,11 @@ internal static class Program
                         // Replacing the pre-filled transcript with a short instruction must still include the cached transcript
                         AssertTrue(!MainWindow.IsTranscriptDerivedInput("只提取行动项", originalTranscript),
                             "Short instruction must not be mistaken for an edited transcript");
+                        AssertTrue(!MainWindow.IsTranscriptDerivedInput("Extract action items only", originalTranscript),
+                            "English instruction must not be mistaken for an edited transcript");
                         AssertTrue(MainWindow.IsTranscriptDerivedInput("[Me]: EditedMarkerTranscript456", originalTranscript),
                             "Comparable-length edited transcript must still be recognized as transcript-derived");
-                        ((TextBox)win.FindName("InputTextBox")).Text = "只提取行动项";
+                        ((TextBox)win.FindName("InputTextBox")).Text = "Action items";
                         var instructionRunTask = (Task)runMethod.Invoke(win, [actions[0]])!;
                         while (!instructionRunTask.IsCompleted)
                         {
@@ -3703,7 +3705,7 @@ internal static class Program
 
                         AssertEqual(0, sttCalls, "Short instruction with cached transcript must still NOT re-call STT API");
                         AssertEqual(3, chatBodies.Count, "Third AI chat call should complete");
-                        AssertTrue(chatBodies[2].Contains("只提取行动项", StringComparison.Ordinal),
+                        AssertTrue(chatBodies[2].Contains("Action items", StringComparison.Ordinal),
                             "Short instruction must be sent to AI");
                         AssertTrue(chatBodies[2].Contains("UniqueMarkerTranscriptLine123", StringComparison.Ordinal),
                             "Cached transcript must be appended when input was replaced by a short instruction");
