@@ -601,8 +601,13 @@ internal static class Program
                 settingsRoot.UpdateLayout();
 
                 var actionNameBox = (TextBox)sw.FindName("ActionNameTextBox");
+                var actionPromptBox = (TextBox)sw.FindName("ActionPromptTextBox");
                 AssertTrue(actionNameBox.ActualWidth >= 150,
                     $"English SettingsWindow at MinWidth=700 must keep ActionNameTextBox wide enough to edit, got {actionNameBox.ActualWidth:F1}");
+                AssertEqual(actionNameBox.FontSize, actionPromptBox.FontSize,
+                    "Action prompt font size must match the rest of SettingsWindow text inputs");
+                AssertEqual(13.5, actionPromptBox.FontSize,
+                    "Action prompt must use the standard settings input font size instead of the main editor preset");
 
                 var countBox = (TextBox)sw.FindName("HistoryMaxCountTextBox");
                 countBox.Text = "50";
@@ -611,6 +616,8 @@ internal static class Program
                 // Selecting Large in Settings previews live, closing without Save reverts to original Normal
                 ((RadioButton)sw.FindName("FontLargeRadio")).IsChecked = true;
                 AssertEqual(AppFontSizePreset.Large, ThemeService.CurrentFontSizePreset, "FontLargeRadio should live-preview Large");
+                AssertEqual(actionNameBox.FontSize, actionPromptBox.FontSize,
+                    "Action prompt font size must stay aligned with settings UI under the Large preset");
                 sw.Close();
                 AssertEqual(AppFontSizePreset.Normal, ThemeService.CurrentFontSizePreset, "Closing Settings without Save must revert font preset");
 

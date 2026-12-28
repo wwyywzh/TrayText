@@ -621,7 +621,6 @@
                             <TextBox x:Name="ActionPromptTextBox"
                                      Grid.Row="4"
                                      Style="{StaticResource ModernTextBoxStyle}"
-                                     FontSize="{DynamicResource EditorFontSize}"
                                      AcceptsReturn="True"
                                      TextWrapping="Wrap"
                                      VerticalScrollBarVisibility="Auto"
