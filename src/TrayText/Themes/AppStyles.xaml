@@ -66,6 +66,9 @@
     <StreamGeometry x:Key="IconMic">M12,2 A3,3 0 0,1 15,5 L15,11 A3,3 0 0,1 9,11 L9,5 A3,3 0 0,1 12,2 Z M19,10 A7,7 0 0,1 5,10 M12,17 L12,21 M8,21 L16,21</StreamGeometry>
     <StreamGeometry x:Key="IconAudioWave">M3,12 L3,12.01 M7,8 L7,16 M11,5 L11,19 M15,8 L15,16 M19,10 L19,14</StreamGeometry>
     <StreamGeometry x:Key="IconDownload">M21,15 L21,19 A2,2 0 0,1 19,21 L5,21 A2,2 0 0,1 3,19 L3,15 M7,10 L12,15 L17,10 M12,15 L12,3</StreamGeometry>
+    <StreamGeometry x:Key="IconPlay">M7,4 L19,12 L7,20 Z</StreamGeometry>
+    <StreamGeometry x:Key="IconPause">M7,5 L10.5,5 L10.5,19 L7,19 Z M13.5,5 L17,5 L17,19 L13.5,19 Z</StreamGeometry>
+    <StreamGeometry x:Key="IconStop">M6,6 L18,6 L18,18 L6,18 Z</StreamGeometry>
 
     <!-- Primary Accent Button -->
     <Style x:Key="PrimaryButtonStyle" TargetType="Button">

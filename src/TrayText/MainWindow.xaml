@@ -382,14 +382,19 @@
                                     Padding="8,6"
                                     Margin="0,0,0,8">
                                 <Grid>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
 
-                                    <Border Grid.Column="0"
+                                    <Border Grid.Row="0" Grid.RowSpan="2" Grid.Column="0"
                                             Width="38" Height="34"
+                                            VerticalAlignment="Center"
                                             CornerRadius="6"
                                             Background="{DynamicResource AccentSoftBgBrush}"
                                             BorderBrush="{DynamicResource AccentSoftBorderBrush}"
@@ -402,7 +407,7 @@
                                         </Viewbox>
                                     </Border>
 
-                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="10,0,8,0">
+                                    <StackPanel Grid.Row="0" Grid.Column="1" VerticalAlignment="Center" Margin="10,0,8,0">
                                         <TextBlock x:Name="AttachedAudioNameText"
                                                    FontSize="12"
                                                    FontWeight="SemiBold"
@@ -415,7 +420,7 @@
                                                    TextTrimming="CharacterEllipsis" />
                                     </StackPanel>
 
-                                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <StackPanel Grid.Row="0" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                                         <Button x:Name="TranscribeAudioButton"
                                                 Style="{StaticResource PrimaryButtonStyle}"
                                                 Padding="10,5"
@@ -455,6 +460,70 @@
                                             </StackPanel>
                                         </Button>
                                     </StackPanel>
+
+                                    <!-- Audio Playback Controls (Play/Pause, Stop, Progress & Time) -->
+                                    <Grid Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2"
+                                          Margin="10,6,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+
+                                        <Button x:Name="PlayPauseAudioButton"
+                                                Grid.Column="0"
+                                                Style="{StaticResource GhostButtonStyle}"
+                                                Padding="6,2"
+                                                Margin="0,0,4,0"
+                                                Click="PlayPauseAudioButton_Click">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Viewbox Width="10.5" Height="10.5" Margin="0,0,4,0">
+                                                    <Path x:Name="PlayPauseAudioIcon"
+                                                          Data="{StaticResource IconPlay}"
+                                                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                          StrokeThickness="0" />
+                                                </Viewbox>
+                                                <TextBlock x:Name="PlayPauseAudioLabel" FontSize="11.5" VerticalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+
+                                        <Button x:Name="StopAudioPlaybackButton"
+                                                Grid.Column="1"
+                                                Style="{StaticResource GhostButtonStyle}"
+                                                Padding="6,2"
+                                                Margin="0,0,8,0"
+                                                Click="StopAudioPlaybackButton_Click">
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Viewbox Width="10" Height="10" Margin="0,0,4,0">
+                                                    <Path Data="{StaticResource IconStop}"
+                                                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                          StrokeThickness="0" />
+                                                </Viewbox>
+                                                <TextBlock x:Name="StopAudioPlaybackLabel" FontSize="11.5" VerticalAlignment="Center" />
+                                            </StackPanel>
+                                        </Button>
+
+                                        <ProgressBar x:Name="AudioPlaybackProgressBar"
+                                                     Grid.Column="2"
+                                                     Height="4"
+                                                     Minimum="0"
+                                                     Maximum="100"
+                                                     Value="0"
+                                                     Foreground="{DynamicResource AccentBrush}"
+                                                     Background="{DynamicResource BorderBrushLight}"
+                                                     BorderThickness="0"
+                                                     VerticalAlignment="Center"
+                                                     Margin="0,0,8,0"
+                                                     IsHitTestVisible="False" />
+
+                                        <TextBlock x:Name="AudioPlaybackTimeText"
+                                                   Grid.Column="3"
+                                                   FontSize="11"
+                                                   Foreground="{DynamicResource TextMutedBrush}"
+                                                   VerticalAlignment="Center"
+                                                   Text="00:00 / 00:00" />
+                                    </Grid>
                                 </Grid>
                             </Border>
 

@@ -4134,6 +4134,177 @@ internal static class Program
             }
         });
 
+        // 32. Meeting Audio Playback State Machine & Attached Audio Bar Controls
+        await RunTest("Meeting Audio Playback State Machine & Attached Audio Bar Controls", async () =>
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), "TrayTextTests_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                // A. Service state machine with fake playback backend
+                var audioFile = Path.Combine(tempDir, "playback.wav");
+                File.WriteAllBytes(audioFile, [0x52, 0x49, 0x46, 0x46]);
+                var engine = new FakeAudioPlaybackEngine();
+                using (var service = new AudioPlaybackService(engine))
+                {
+                    var stateEvents = 0;
+                    string? lastFailure = null;
+                    service.StateChanged += (_, _) => stateEvents++;
+                    service.PlaybackFailed += (_, msg) => lastFailure = msg;
+
+                    service.SetSource(audioFile);
+                    AssertTrue(service.HasSource, "SetSource must record the attached audio path");
+                    AssertEqual(AudioPlaybackState.Stopped, service.State);
+                    AssertTrue(stateEvents >= 1, "SetSource should notify UI state change");
+
+                    service.Play();
+                    AssertEqual(AudioPlaybackState.Playing, service.State);
+                    AssertEqual(1, engine.OpenCount, "First Play must open the audio file");
+                    AssertEqual(1, engine.PlayCount, "First Play must start the backend");
+                    AssertEqual(audioFile, engine.OpenedPath);
+
+                    service.Play();
+                    AssertEqual(1, engine.PlayCount, "Play while already playing must be a no-op");
+
+                    service.Pause();
+                    AssertEqual(AudioPlaybackState.Paused, service.State);
+                    AssertEqual(1, engine.PauseCount);
+
+                    service.Play();
+                    AssertEqual(AudioPlaybackState.Playing, service.State);
+                    AssertEqual(1, engine.OpenCount, "Resuming after Pause must not reopen the file");
+                    AssertEqual(2, engine.PlayCount);
+
+                    engine.Position = TimeSpan.FromSeconds(12);
+                    AssertEqual(TimeSpan.FromSeconds(12), service.Position);
+
+                    service.Stop();
+                    AssertEqual(AudioPlaybackState.Stopped, service.State);
+                    AssertTrue(engine.IsClosed, "Stop must close the backend to release the audio file handle");
+                    AssertEqual(TimeSpan.Zero, service.Position, "Stopped playback position must reset to zero");
+
+                    service.Play();
+                    AssertEqual(AudioPlaybackState.Playing, service.State);
+                    AssertEqual(2, engine.OpenCount, "Play after Stop must reopen the audio file");
+                    engine.RaiseEnded();
+                    AssertEqual(AudioPlaybackState.Stopped, service.State);
+                    AssertTrue(engine.IsClosed, "Natural end must release the audio file");
+
+                    service.Play();
+                    AssertEqual(3, engine.OpenCount, "Play after natural end must reopen the audio file");
+                    engine.RaiseFailed("decoder error");
+                    AssertEqual(AudioPlaybackState.Stopped, service.State);
+                    AssertEqual("decoder error", lastFailure);
+
+                    service.SetSource(Path.Combine(tempDir, "missing.wav"));
+                    service.Play();
+                    AssertEqual(AudioPlaybackState.Stopped, service.State);
+                    AssertTrue(!string.IsNullOrWhiteSpace(lastFailure), "Missing audio file must report playback failure");
+
+                    var previousCloses = engine.CloseCount;
+                    service.SetSource(audioFile);
+                    service.Play();
+                    service.SetSource(Path.Combine(tempDir, "next.wav"));
+                    AssertEqual(AudioPlaybackState.Stopped, service.State);
+                    AssertEqual(previousCloses + 1, engine.CloseCount, "Switching attached audio must stop and close previous playback");
+                }
+
+                // B. MainWindow attached-audio bar exposes play/pause/stop controls and reflects live state
+                await RunOnStaThread(() =>
+                {
+                    var settingsDir = Path.Combine(tempDir, "ui-playback");
+                    Directory.CreateDirectory(settingsDir);
+                    var settingsSvc = new SettingsService(settingsDir);
+                    using var histSvc = new HistoryService(settingsDir);
+                    using var recSvc = new RecordingHistoryService(settingsDir);
+                    recSvc.Load();
+                    var uiEngine = new FakeAudioPlaybackEngine { Duration = TimeSpan.FromSeconds(58) };
+                    using var playback = new AudioPlaybackService(uiEngine);
+                    var settings = new AppSettings
+                    {
+                        BaseUrl = "https://api.openai.com/v1",
+                        ApiKey = "key",
+                        Model = "gpt-4o-mini",
+                        SttProvider = SttProvider.Magpie,
+                        SttBaseUrl = "https://magpie.example/v1",
+                        SttApiKey = "stt-key",
+                        SttModel = "mistral/voxtral-mini-transcribe-3",
+                        HistoryMaxCount = 20,
+                        UiLanguage = "en-US"
+                    };
+                    var actions = TextAction.CreateDefaults("en-US");
+                    using var ai = new OpenAiCompatibleClient();
+                    var updSvc = new UpdateService();
+                    var win = new MainWindow(settingsSvc, histSvc, ai, updSvc, settings, actions, recSvc, playback);
+
+                    var audioBar = (Border)win.FindName("AudioAttachmentBorder");
+                    var playBtn = (Button)win.FindName("PlayPauseAudioButton");
+                    var stopBtn = (Button)win.FindName("StopAudioPlaybackButton");
+                    var playLabel = (TextBlock)win.FindName("PlayPauseAudioLabel");
+                    var stopLabel = (TextBlock)win.FindName("StopAudioPlaybackLabel");
+                    var progress = (ProgressBar)win.FindName("AudioPlaybackProgressBar");
+                    var timeText = (TextBlock)win.FindName("AudioPlaybackTimeText");
+
+                    win.SetAttachedAudio(new AudioAttachment(
+                        audioFile,
+                        "Playback Test.wav",
+                        TimeSpan.FromSeconds(58),
+                        new FileInfo(audioFile).Length,
+                        1,
+                        IsTemporaryRecording: false));
+                    AssertEqual(Visibility.Visible, audioBar.Visibility, "Audio attachment bar must be visible");
+                    AssertTrue(playBtn.IsEnabled, "Play button must be enabled for attached audio");
+                    AssertTrue(!stopBtn.IsEnabled, "Stop button must be disabled before playback starts");
+                    AssertEqual(L.Get("Main.AudioPlay"), playLabel.Text);
+                    AssertEqual(L.Get("Main.AudioStop"), stopLabel.Text);
+                    AssertEqual("00:00 / 00:58", timeText.Text);
+                    AssertEqual(0.0, progress.Value);
+
+                    var playHandler = typeof(MainWindow).GetMethod("PlayPauseAudioButton_Click", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                    var stopHandler = typeof(MainWindow).GetMethod("StopAudioPlaybackButton_Click", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                    var refreshHandler = typeof(MainWindow).GetMethod("RefreshAudioPlaybackUi", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+                    playHandler.Invoke(win, [playBtn, new RoutedEventArgs()]);
+                    AssertEqual(AudioPlaybackState.Playing, playback.State);
+                    AssertEqual(L.Get("Main.AudioPause"), playLabel.Text);
+                    AssertTrue(stopBtn.IsEnabled, "Stop button must be enabled while playing");
+
+                    uiEngine.Position = TimeSpan.FromSeconds(29);
+                    refreshHandler.Invoke(win, null);
+                    AssertEqual("00:29 / 00:58", timeText.Text);
+                    AssertTrue(Math.Abs(progress.Value - 50.0) < 0.01, $"Progress should be ~50%, got {progress.Value}");
+
+                    playHandler.Invoke(win, [playBtn, new RoutedEventArgs()]);
+                    AssertEqual(AudioPlaybackState.Paused, playback.State);
+                    AssertEqual(L.Get("Main.AudioPlay"), playLabel.Text);
+                    AssertTrue(stopBtn.IsEnabled, "Stop button must remain enabled while paused");
+
+                    playHandler.Invoke(win, [playBtn, new RoutedEventArgs()]);
+                    AssertEqual(AudioPlaybackState.Playing, playback.State);
+                    AssertEqual(1, uiEngine.OpenCount, "Resuming from pause must not reopen the audio file");
+
+                    stopHandler.Invoke(win, [stopBtn, new RoutedEventArgs()]);
+                    AssertEqual(AudioPlaybackState.Stopped, playback.State);
+                    AssertEqual(L.Get("Main.AudioPlay"), playLabel.Text);
+                    AssertTrue(!stopBtn.IsEnabled, "Stop button must disable after stopping");
+                    AssertEqual("00:00 / 00:58", timeText.Text);
+                    AssertEqual(0.0, progress.Value);
+
+                    win.ClearAttachedAudio();
+                    AssertEqual(Visibility.Collapsed, audioBar.Visibility, "Clearing audio must hide the attachment bar");
+                    AssertTrue(!playback.HasSource, "Clearing audio must clear playback source");
+                    AssertTrue(!playBtn.IsEnabled, "Play button must be disabled without attached audio");
+
+                    win.PrepareForExit();
+                    win.Close();
+                });
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        });
+
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
         return failed == 0 ? 0 : 1;
     }
@@ -4197,6 +4368,48 @@ internal static class Program
     private static void AssertTrue(bool condition, string msg)
     {
         if (!condition) throw new Exception(msg);
+    }
+
+    private sealed class FakeAudioPlaybackEngine : IAudioPlaybackEngine
+    {
+        public event EventHandler? PlaybackEnded;
+        public event EventHandler<string>? PlaybackFailed;
+
+        public string? OpenedPath { get; private set; }
+        public int OpenCount { get; private set; }
+        public int PlayCount { get; private set; }
+        public int PauseCount { get; private set; }
+        public int CloseCount { get; private set; }
+        public bool IsClosed { get; private set; } = true;
+        public TimeSpan Position { get; set; }
+        public TimeSpan Duration { get; set; }
+
+        public void Open(string filePath)
+        {
+            OpenedPath = filePath;
+            OpenCount++;
+            IsClosed = false;
+            Position = TimeSpan.Zero;
+        }
+
+        public void Play() => PlayCount++;
+
+        public void Pause() => PauseCount++;
+
+        public void Close()
+        {
+            CloseCount++;
+            IsClosed = true;
+            Position = TimeSpan.Zero;
+        }
+
+        public void Dispose()
+        {
+        }
+
+        public void RaiseEnded() => PlaybackEnded?.Invoke(this, EventArgs.Empty);
+
+        public void RaiseFailed(string message) => PlaybackFailed?.Invoke(this, message);
     }
 
     private static int GetFreePort()

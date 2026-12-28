@@ -70,6 +70,9 @@ public partial class MainWindow : Window
     private readonly GlobalHotKeyManager _hotKeyManager = new();
     private readonly MemoryTrimService _memoryTrimService = new();
     private readonly SpeechService _speechService = new();
+    private readonly AudioPlaybackService _audioPlayback;
+    private readonly bool _ownsAudioPlayback;
+    private readonly DispatcherTimer _audioPlaybackTimer;
     private readonly MeetingAudioRecorder _audioRecorder = new();
     private readonly AudioTranscriptionClient _sttClient = new();
     private readonly DispatcherTimer _renderTimer;
@@ -136,7 +139,8 @@ public partial class MainWindow : Window
         UpdateService updateService,
         AppSettings settings,
         List<TextAction> actions,
-        RecordingHistoryService? recordingHistoryService = null)
+        RecordingHistoryService? recordingHistoryService = null,
+        AudioPlaybackService? audioPlaybackService = null)
     {
         InitializeComponent();
 
@@ -152,6 +156,22 @@ public partial class MainWindow : Window
             _recordingHistoryService.Load();
             _ownsRecordingHistoryService = true;
         }
+        if (audioPlaybackService is not null)
+        {
+            _audioPlayback = audioPlaybackService;
+        }
+        else
+        {
+            _audioPlayback = new AudioPlaybackService();
+            _ownsAudioPlayback = true;
+        }
+        _audioPlayback.StateChanged += OnAudioPlaybackStateChanged;
+        _audioPlayback.PlaybackFailed += OnAudioPlaybackFailed;
+        _audioPlaybackTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(200)
+        };
+        _audioPlaybackTimer.Tick += (_, _) => RefreshAudioPlaybackUi();
         _aiClient = aiClient;
         _updateService = updateService;
         _settings = settings;
@@ -256,8 +276,17 @@ public partial class MainWindow : Window
         _updateDownloadCts?.Cancel();
         _updateDownloadCts?.Dispose();
         _renderTimer.Stop();
+        _audioPlaybackTimer.Stop();
         _speechService.SpeakingChanged -= OnSpeechStateChanged;
         _speechService.Dispose();
+        _audioPlayback.StateChanged -= OnAudioPlaybackStateChanged;
+        _audioPlayback.PlaybackFailed -= OnAudioPlaybackFailed;
+        _audioPlayback.Stop();
+        _audioPlayback.SetSource(null);
+        if (_ownsAudioPlayback)
+        {
+            _audioPlayback.Dispose();
+        }
         _audioRecorder.StatusUpdated -= OnRecordingStatusUpdated;
         _audioRecorder.WarningOccurred -= OnRecordingWarningOccurred;
         _audioRecorder.Dispose();
@@ -1542,6 +1571,7 @@ public partial class MainWindow : Window
         TranscribeAudioButton.IsEnabled = !streaming && _attachedAudio is not null && !_isStoppingRecording;
         RenameAudioButton.IsEnabled = !streaming && _attachedAudio is { RecordingId.Length: > 0 } && !_isStoppingRecording;
         ExportAudioButton.IsEnabled = !streaming && _attachedAudio is not null && !_isStoppingRecording;
+        RefreshAudioPlaybackUi();
         SetStatus(status, isError, isBusy: streaming);
         RebuildActionButtons();
         if (wasStreaming && !streaming && _showDiff)
@@ -2217,6 +2247,12 @@ public partial class MainWindow : Window
                     return;
                 }
 
+                if (_attachedAudio is not null &&
+                    string.Equals(_attachedAudio.RecordingId, latest.Id, StringComparison.Ordinal))
+                {
+                    _audioPlayback.Stop();
+                }
+
                 var res = await _recordingHistoryService.RemoveAsync(latest.Id, deleteAudioFile: true);
                 if (res.Success && _attachedAudio is not null &&
                     string.Equals(_attachedAudio.RecordingId, latest.Id, StringComparison.Ordinal))
@@ -2380,6 +2416,11 @@ public partial class MainWindow : Window
                 if (confirmRec != MessageBoxResult.Yes || _isStreaming || _isStoppingRecording)
                 {
                     return;
+                }
+
+                if (_attachedAudio is { RecordingId.Length: > 0 })
+                {
+                    _audioPlayback.Stop();
                 }
 
                 ClearHistoryButton.IsEnabled = false;
@@ -2703,6 +2744,8 @@ public partial class MainWindow : Window
             return;
         }
 
+        _audioPlayback.Stop();
+
         if (!_audioRecorder.TryStart(out var error))
         {
             SetStatus(L.Format("Main.RecordingStartFailed", error ?? string.Empty), isError: true);
@@ -2917,10 +2960,21 @@ public partial class MainWindow : Window
 
     internal void SetAttachedAudio(AudioAttachment audio)
     {
-        if (_attachedAudio is not null &&
-            !string.Equals(_attachedAudio.FilePath, audio.FilePath, StringComparison.OrdinalIgnoreCase))
+        var previousAudio = _attachedAudio;
+        var samePath = previousAudio is not null &&
+                       string.Equals(previousAudio.FilePath, audio.FilePath, StringComparison.OrdinalIgnoreCase);
+        if (!samePath)
         {
-            CleanupTemporaryAudioFile(_attachedAudio);
+            // 先停止并释放上一个音频文件句柄，再清理临时录音文件
+            _audioPlayback.SetSource(audio.FilePath);
+            if (previousAudio is not null)
+            {
+                CleanupTemporaryAudioFile(previousAudio);
+            }
+        }
+        else if (!string.Equals(_audioPlayback.SourcePath, audio.FilePath, StringComparison.OrdinalIgnoreCase))
+        {
+            _audioPlayback.SetSource(audio.FilePath);
         }
 
         if (!string.Equals(_restoredTranscriptPrefilledRecordingId, audio.RecordingId, StringComparison.Ordinal))
@@ -2936,13 +2990,14 @@ public partial class MainWindow : Window
     internal void ClearAttachedAudio()
     {
         _restoredTranscriptPrefilledRecordingId = null;
-        if (_attachedAudio is null)
-        {
-            return;
-        }
-
-        CleanupTemporaryAudioFile(_attachedAudio);
+        var previousAudio = _attachedAudio;
         _attachedAudio = null;
+        // 关闭播放器以释放文件句柄，确保临时录音文件可删除
+        _audioPlayback.SetSource(null);
+        if (previousAudio is not null)
+        {
+            CleanupTemporaryAudioFile(previousAudio);
+        }
         RefreshAttachedAudioUi();
         UpdateInputPlaceholderText();
     }
@@ -2977,6 +3032,7 @@ public partial class MainWindow : Window
             RenameAudioButton.Visibility = Visibility.Collapsed;
             RenameAudioButton.IsEnabled = false;
             ExportAudioButton.IsEnabled = false;
+            RefreshAudioPlaybackUi();
             UpdateRecordMeetingButtonState();
             return;
         }
@@ -2999,7 +3055,115 @@ public partial class MainWindow : Window
         RenameAudioButton.IsEnabled = canInteract && isPersistedRecording;
         ExportAudioButton.IsEnabled = canInteract && !_isExportingAudio;
         AudioAttachmentBorder.Visibility = Visibility.Visible;
+        RefreshAudioPlaybackUi();
         UpdateRecordMeetingButtonState();
+    }
+
+    private void RefreshAudioPlaybackUi()
+    {
+        if (PlayPauseAudioButton is null || StopAudioPlaybackButton is null)
+        {
+            return;
+        }
+
+        StopAudioPlaybackLabel.Text = L.Get("Main.AudioStop");
+        StopAudioPlaybackButton.ToolTip = L.Get("Main.AudioStopTip");
+
+        if (_attachedAudio is null)
+        {
+            PlayPauseAudioLabel.Text = L.Get("Main.AudioPlay");
+            PlayPauseAudioButton.ToolTip = L.Get("Main.AudioPlayTip");
+            PlayPauseAudioIcon.Data = (Geometry)FindResource("IconPlay");
+            PlayPauseAudioButton.IsEnabled = false;
+            StopAudioPlaybackButton.IsEnabled = false;
+            AudioPlaybackProgressBar.Value = 0;
+            AudioPlaybackTimeText.Text = $"00:00 / 00:00";
+            return;
+        }
+
+        var state = _audioPlayback.State;
+        var isPlaying = state == AudioPlaybackState.Playing;
+        var isPaused = state == AudioPlaybackState.Paused;
+        var canControl = !_isStoppingRecording;
+
+        PlayPauseAudioLabel.Text = isPlaying ? L.Get("Main.AudioPause") : L.Get("Main.AudioPlay");
+        PlayPauseAudioButton.ToolTip = isPlaying
+            ? L.Get("Main.AudioPauseTip")
+            : isPaused
+                ? L.Get("Main.AudioResumeTip")
+                : L.Get("Main.AudioPlayTip");
+        PlayPauseAudioIcon.Data = (Geometry)FindResource(isPlaying ? "IconPause" : "IconPlay");
+        PlayPauseAudioButton.IsEnabled = canControl && _audioPlayback.HasSource;
+        StopAudioPlaybackButton.IsEnabled = canControl && state != AudioPlaybackState.Stopped;
+
+        var total = state == AudioPlaybackState.Stopped ? TimeSpan.Zero : _audioPlayback.Duration;
+        if (total <= TimeSpan.Zero)
+        {
+            total = _attachedAudio.Duration;
+        }
+
+        var position = state == AudioPlaybackState.Stopped ? TimeSpan.Zero : _audioPlayback.Position;
+        if (position < TimeSpan.Zero) position = TimeSpan.Zero;
+        if (total > TimeSpan.Zero && position > total) position = total;
+
+        AudioPlaybackTimeText.Text = $"{FormatDuration(position)} / {FormatDuration(total)}";
+        AudioPlaybackProgressBar.Value = total > TimeSpan.Zero
+            ? Math.Clamp(position.TotalMilliseconds / total.TotalMilliseconds * 100.0, 0, 100)
+            : 0;
+    }
+
+    private void OnAudioPlaybackStateChanged(object? sender, EventArgs e)
+    {
+        if (_isExiting) return;
+        if (_audioPlayback.State == AudioPlaybackState.Playing)
+        {
+            if (!_audioPlaybackTimer.IsEnabled)
+            {
+                _audioPlaybackTimer.Start();
+            }
+        }
+        else
+        {
+            _audioPlaybackTimer.Stop();
+        }
+
+        RefreshAudioPlaybackUi();
+    }
+
+    private void OnAudioPlaybackFailed(object? sender, string message)
+    {
+        if (_isExiting) return;
+        _audioPlaybackTimer.Stop();
+        SetStatus(L.Format("Main.AudioPlaybackFailed", message), isError: true);
+        RefreshAudioPlaybackUi();
+    }
+
+    private void PlayPauseAudioButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_attachedAudio is null || _isStoppingRecording)
+        {
+            return;
+        }
+
+        if (_audioPlayback.State == AudioPlaybackState.Playing)
+        {
+            _audioPlayback.Pause();
+        }
+        else
+        {
+            _speechService.Stop();
+            _audioPlayback.Play();
+        }
+    }
+
+    private void StopAudioPlaybackButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_attachedAudio is null)
+        {
+            return;
+        }
+
+        _audioPlayback.Stop();
     }
 
     private async void RenameAudioButton_Click(object sender, RoutedEventArgs e)
@@ -3630,6 +3794,8 @@ public partial class MainWindow : Window
             SpeakToggleButton.IsChecked = false;
             return;
         }
+
+        _audioPlayback.Stop();
 
         if (!_speechService.TrySpeak(text, out var err))
         {
