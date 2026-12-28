@@ -1335,8 +1335,13 @@ public partial class MainWindow : Window
                 isPureSttAction ? null : attachedImage,
                 isPureOcrAction ? null : attachedAudio);
 
+            // 持久化会议录音的文字稿已写回会议录音历史，无需在普通文字历史中重复保存
+            var transcriptStoredInRecording = isPureSttAction && attachedAudio is { RecordingId.Length: > 0 };
+
             var historySaveResult = new HistoryOperationResult(true);
-            if (!string.IsNullOrWhiteSpace(finalAnswer) && _settings.HistoryMaxCount > 0)
+            if (!string.IsNullOrWhiteSpace(finalAnswer) &&
+                _settings.HistoryMaxCount > 0 &&
+                !transcriptStoredInRecording)
             {
                 historySaveResult = await _historyService.AddRecordAsync(
                     new HistoryEntry

@@ -3935,6 +3935,170 @@ internal static class Program
             });
         });
 
+        // 31. Transcribing a Persisted Meeting Recording Must Not Duplicate a Text History Entry
+        await RunTest("Recording Transcription Stored Only in Recording History", async () =>
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), "TrayTextTests_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var port = GetFreePort();
+                using var server = new HttpListener();
+                server.Prefixes.Add($"http://127.0.0.1:{port}/");
+                server.Start();
+                using var cts = new CancellationTokenSource();
+                var sttCalls = 0;
+                var serverTask = Task.Run(async () =>
+                {
+                    while (!cts.IsCancellationRequested)
+                    {
+                        HttpListenerContext ctx;
+                        try { ctx = await server.GetContextAsync(); }
+                        catch { break; }
+
+                        var path = ctx.Request.Url!.AbsolutePath;
+                        if (path.EndsWith("/audio/transcriptions", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var call = Interlocked.Increment(ref sttCalls);
+                            using (var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8))
+                            {
+                                _ = await reader.ReadToEndAsync();
+                            }
+
+                            var text = call == 1
+                                ? "Persisted recording transcript"
+                                : "External audio transcript";
+                            var resp = $$"""{"segments":[{"start":0.0,"end":1.5,"speaker_id":"speaker_0","text":"{{text}}"}]}""";
+                            var bytes = Encoding.UTF8.GetBytes(resp);
+                            ctx.Response.ContentType = "application/json";
+                            await ctx.Response.OutputStream.WriteAsync(bytes);
+                            ctx.Response.Close();
+                        }
+                        else
+                        {
+                            ctx.Response.StatusCode = 404;
+                            ctx.Response.Close();
+                        }
+                    }
+                });
+
+                try
+                {
+                    await RunOnStaThread(() =>
+                    {
+                        static void WriteActiveStereoWav(string path)
+                        {
+                            using var writer = new NAudio.Wave.WaveFileWriter(path, new NAudio.Wave.WaveFormat(16000, 16, 2));
+                            var samples = new short[16000 * 2];
+                            for (var i = 0; i < 16000; i++)
+                            {
+                                samples[i * 2] = (short)(Math.Sin(2 * Math.PI * 440 * i / 16000.0) * 10000);
+                                samples[i * 2 + 1] = (short)(Math.Sin(2 * Math.PI * 880 * i / 16000.0) * 10000);
+                            }
+                            var bytes = new byte[samples.Length * 2];
+                            Buffer.BlockCopy(samples, 0, bytes, 0, bytes.Length);
+                            writer.Write(bytes, 0, bytes.Length);
+                        }
+
+                        var settingsSvc = new SettingsService(tempDir);
+                        using var histSvc = new HistoryService(tempDir);
+                        using var recSvc = new RecordingHistoryService(tempDir);
+                        recSvc.Load();
+
+                        var recAudio = Path.Combine(tempDir, "meeting.wav");
+                        WriteActiveStereoWav(recAudio);
+                        var (saveOk, savedEntry) = recSvc.SaveRecordedFileAsync(
+                            recAudio,
+                            "Recording STT Dedup",
+                            TimeSpan.FromSeconds(1),
+                            channels: 2,
+                            isDualRoleStereo: true).GetAwaiter().GetResult();
+                        AssertTrue(saveOk.Success && savedEntry is not null, "Recording setup should succeed");
+
+                        var externalAudio = Path.Combine(tempDir, "external.wav");
+                        WriteActiveStereoWav(externalAudio);
+
+                        var settings = new AppSettings
+                        {
+                            BaseUrl = $"http://127.0.0.1:{port}/ai/v1",
+                            ApiKey = "k",
+                            Model = "gpt-4o-mini",
+                            SttProvider = SttProvider.Mistral,
+                            SttBaseUrl = $"http://127.0.0.1:{port}/stt/v1",
+                            SttApiKey = "stt-k",
+                            SttModel = "voxtral-mini-transcribe-3",
+                            SttDiarize = false,
+                            SttLocalChannelSplit = false,
+                            SttSuppressBleed = false,
+                            ProxyMode = ProxyMode.Direct,
+                            UiLanguage = "en-US",
+                            HistoryMaxCount = 20,
+                            PersistHistory = true
+                        };
+                        var actions = TextAction.CreateDefaults("en-US");
+                        using var ai = new OpenAiCompatibleClient();
+                        var updSvc = new UpdateService();
+                        var win = new MainWindow(settingsSvc, histSvc, ai, updSvc, settings, actions, recSvc);
+                        var runMethod = typeof(MainWindow).GetMethod("RunActionAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                        var sttAction = TextAction.CreateAudioTranscribeAction(isEnglish: false);
+
+                        // A. Persisted recording: transcript is written back to RecordingHistory, not duplicated in text History
+                        win.RestoreRecordingEntry(savedEntry!);
+                        var firstTask = (Task)runMethod.Invoke(win, [sttAction])!;
+                        while (!firstTask.IsCompleted)
+                        {
+                            PumpDispatcher();
+                            Thread.Sleep(15);
+                        }
+                        firstTask.GetAwaiter().GetResult();
+
+                        var updated = recSvc.GetById(savedEntry!.Id)!;
+                        AssertTrue(updated.TranscriptText.Contains("Persisted recording transcript", StringComparison.Ordinal),
+                            "Recording entry must persist the transcript, got: " + updated.TranscriptText);
+                        AssertEqual(0, histSvc.Count,
+                            "Transcribing a persisted recording must not create a duplicate text history entry");
+                        AssertEqual(1, Interlocked.CompareExchange(ref sttCalls, 0, 0),
+                            "Persisted recording transcription should call STT exactly once");
+
+                        // B. External/temporary audio without a RecordingId must still be saved to text History
+                        win.ClearAttachedAudio();
+                        win.SetAttachedAudio(new AudioAttachment(
+                            externalAudio,
+                            "External.wav",
+                            TimeSpan.FromSeconds(1),
+                            new FileInfo(externalAudio).Length,
+                            2,
+                            IsTemporaryRecording: false));
+                        var secondTask = (Task)runMethod.Invoke(win, [sttAction])!;
+                        while (!secondTask.IsCompleted)
+                        {
+                            PumpDispatcher();
+                            Thread.Sleep(15);
+                        }
+                        secondTask.GetAwaiter().GetResult();
+
+                        AssertEqual(1, histSvc.Count,
+                            "Transcribing non-persistent audio must still create a text history entry");
+                        AssertTrue(histSvc.GetAll()[0].OutputText.Contains("External audio transcript", StringComparison.Ordinal),
+                            "Text history must contain the external audio transcript");
+
+                        win.PrepareForExit();
+                        win.Close();
+                    });
+                }
+                finally
+                {
+                    cts.Cancel();
+                    server.Stop();
+                    try { await serverTask.WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        });
+
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
         return failed == 0 ? 0 : 1;
     }
