@@ -637,6 +637,8 @@ internal static class Program
                 }, maxCount: 20, persistHistory: true).GetAwaiter().GetResult();
 
                 var mainWin = new MainWindow(settingsSvc, histSvc, ai, updSvc, settings, actions);
+                AssertTrue(mainWin.FindName("ThemeToggleButton") is null,
+                    "Theme quick-toggle button must not appear in the main window toolbar");
                 var statusText = (TextBlock)mainWin.FindName("StatusTextBlock");
                 var statusDot = (System.Windows.Shapes.Ellipse)mainWin.FindName("StatusDot");
                 var configDot = (System.Windows.Shapes.Ellipse)mainWin.FindName("ConfigStatusDot");

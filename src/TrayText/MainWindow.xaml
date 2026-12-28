@@ -163,19 +163,6 @@
                         </Viewbox>
                     </ToggleButton>
 
-                    <Button x:Name="ThemeToggleButton"
-                            Style="{StaticResource GhostButtonStyle}"
-                            Padding="7,5"
-                            Margin="0,0,3,0"
-                            Click="ThemeToggleButton_Click">
-                        <Viewbox Width="14" Height="14">
-                            <Path Data="{StaticResource IconTheme}"
-                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
-                                  StrokeThickness="1.9"
-                                  StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
-                        </Viewbox>
-                    </Button>
-
                     <Button x:Name="SettingsButton"
                             Style="{StaticResource GhostButtonStyle}"
                             Padding="7,5"

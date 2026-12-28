@@ -842,7 +842,6 @@ public partial class MainWindow : Window
     private void ApplyLocalization()
     {
         PinToggleButton.ToolTip = L.Get("Main.PinTip");
-        ThemeToggleButton.ToolTip = L.Get("Main.ThemeTip");
         SettingsButton.ToolTip = L.Get("Main.SettingsTip");
         ConfigBadgeButton.ToolTip = L.Get("Main.BadgeTip");
         HistoryToggleButton.ToolTip = L.Get("Main.HistoryTip");
@@ -2541,19 +2540,6 @@ public partial class MainWindow : Window
     }
 
     // --- Header & Workspace Actions ---
-
-    private void ThemeToggleButton_Click(object sender, RoutedEventArgs e)
-    {
-        _settings.ThemeMode = ThemeService.IsDark ? AppThemeMode.Light : AppThemeMode.Dark;
-        ThemeService.ApplyTheme(_settings.ThemeMode);
-        try
-        {
-            _settingsService.SaveSettings(_settings);
-        }
-        catch
-        {
-        }
-    }
 
     private void ConfigBadgeButton_Click(object sender, RoutedEventArgs e)
     {
