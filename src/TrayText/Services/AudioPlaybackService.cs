@@ -199,6 +199,12 @@ internal sealed class MediaPlayerAudioEngine : IAudioPlaybackEngine
         {
             var pendingSeek = _pendingSeek.Value;
             _pendingSeek = null;
+            var duration = Duration;
+            if (duration > TimeSpan.Zero && pendingSeek > duration)
+            {
+                pendingSeek = duration;
+            }
+
             try
             {
                 _player!.Position = pendingSeek;
@@ -298,24 +304,44 @@ public sealed class AudioPlaybackService : IDisposable
             return;
         }
 
-        if (_state == AudioPlaybackState.Paused && _sourceOpened)
+        try
         {
+            if (_state == AudioPlaybackState.Paused && _sourceOpened)
+            {
+                _engine.Play();
+                SetState(AudioPlaybackState.Playing);
+                return;
+            }
+
+            var pendingSeek = _pendingSeek;
+            _pendingSeek = null;
+            _engine.Open(_sourcePath);
+            _sourceOpened = true;
+            if (pendingSeek.HasValue && pendingSeek.Value > TimeSpan.Zero)
+            {
+                _engine.Seek(pendingSeek.Value);
+            }
+
             _engine.Play();
             SetState(AudioPlaybackState.Playing);
-            return;
         }
-
-        var pendingSeek = _pendingSeek;
-        _pendingSeek = null;
-        _engine.Open(_sourcePath);
-        _sourceOpened = true;
-        if (pendingSeek.HasValue && pendingSeek.Value > TimeSpan.Zero)
+        catch (Exception ex)
         {
-            _engine.Seek(pendingSeek.Value);
-        }
+            _pendingSeek = null;
+            _sourceOpened = false;
+            try
+            {
+                _engine.Close();
+            }
+            catch
+            {
+            }
 
-        _engine.Play();
-        SetState(AudioPlaybackState.Playing);
+            SetState(AudioPlaybackState.Stopped);
+            PlaybackFailed?.Invoke(
+                this,
+                string.IsNullOrWhiteSpace(ex.Message) ? L.Get("Main.AudioPlaybackFailedUnknown") : ex.Message);
+        }
     }
 
     public void Pause()
@@ -325,8 +351,28 @@ public sealed class AudioPlaybackService : IDisposable
             return;
         }
 
-        _engine.Pause();
-        SetState(AudioPlaybackState.Paused);
+        try
+        {
+            _engine.Pause();
+            SetState(AudioPlaybackState.Paused);
+        }
+        catch (Exception ex)
+        {
+            _sourceOpened = false;
+            _pendingSeek = null;
+            try
+            {
+                _engine.Close();
+            }
+            catch
+            {
+            }
+
+            SetState(AudioPlaybackState.Stopped);
+            PlaybackFailed?.Invoke(
+                this,
+                string.IsNullOrWhiteSpace(ex.Message) ? L.Get("Main.AudioPlaybackFailedUnknown") : ex.Message);
+        }
     }
 
     public void Seek(TimeSpan position)

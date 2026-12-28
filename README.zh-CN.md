@@ -28,7 +28,7 @@
 - **最近记录与会议录音历史（`Ctrl+H`）**：右侧可折叠抽屉包含**文字历史**与**会议录音**两个页签，支持实时搜索、一键恢复、录音重命名及快速复制/删除；文字历史可配置保留条数（`0–20`，`0` 为关闭，支持 **DPAPI 本地加密持久化** 或 **仅本次会话内存留存**），会议录音则持久保留音频与已转写文稿/总结直至手动删除。
 - **内联一键原地升级（支持 UAC 提权）**：支持每日静默检查更新与手动检查；无额外弹窗，直接在主界面或设置页内联显示下载进度条，自动匹配与当前运行版本一致的安装包（Lite EXE / Standalone ZIP）、校验 `SHA256SUMS.txt`、原地替换并自动重启。若程序放在 `C:\traytext` 或 `Program Files` 等受写保护目录，会自动暂存至用户目录并通过 UAC 提权完成替换，失败自动回滚。
 - **中英文实时切换**：在设置内一键切换 **简体中文** / **English**，无需重启。
-- **隐私安全与便携数据**：API Key、代理密码及可选的最近文字历史（`history.dat`）均采用 Windows DPAPI（CurrentUser）加密保存在 `TrayText.exe` 同级 `Data` 子目录中（首次启用时自动一次性迁移旧版 `%LOCALAPPDATA%\TrayText` 数据；若程序目录不可写则回退到 `%LOCALAPPDATA%\TrayText`），会议录音文件保存在 `Data\recordings\`，文字历史不以明文落盘，支持随时一键清空或切换仅内存模式。
+- **隐私安全与便携数据**：API Key、代理密码及可选的最近文字历史（`history.dat`）均采用 Windows DPAPI（CurrentUser）加密保存在 `TrayText.exe` 同级 `Data` 子目录中（首次启用时自动一次性迁移旧版 `%LOCALAPPDATA%\TrayText` 数据，并将旧目录保留为 `TrayText.migrated-backup`；若程序目录不可写则回退到 `%LOCALAPPDATA%\TrayText`），会议录音文件保存在 `Data\recordings\`，文字历史不以明文落盘，支持随时一键清空或切换仅内存模式。**注意：** DPAPI 加密绑定当前 Windows 用户，迁移到其他电脑或 Windows 账号时需重新填写 API Key，加密历史可能无法解密。
 
 ---
 

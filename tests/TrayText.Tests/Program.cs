@@ -3687,6 +3687,27 @@ internal static class Program
                         AssertTrue(chatBodies[1].Contains("EditedMarkerTranscript456", StringComparison.Ordinal), "Edited transcript must be sent to AI");
                         AssertTrue(!chatBodies[1].Contains("UniqueMarkerTranscriptLine123", StringComparison.Ordinal), "Unedited cached transcript must NOT be duplicated alongside edited transcript");
 
+                        // Replacing the pre-filled transcript with a short instruction must still include the cached transcript
+                        AssertTrue(!MainWindow.IsTranscriptDerivedInput("只提取行动项", originalTranscript),
+                            "Short instruction must not be mistaken for an edited transcript");
+                        AssertTrue(MainWindow.IsTranscriptDerivedInput("[Me]: EditedMarkerTranscript456", originalTranscript),
+                            "Comparable-length edited transcript must still be recognized as transcript-derived");
+                        ((TextBox)win.FindName("InputTextBox")).Text = "只提取行动项";
+                        var instructionRunTask = (Task)runMethod.Invoke(win, [actions[0]])!;
+                        while (!instructionRunTask.IsCompleted)
+                        {
+                            PumpDispatcher();
+                            Thread.Sleep(15);
+                        }
+                        instructionRunTask.GetAwaiter().GetResult();
+
+                        AssertEqual(0, sttCalls, "Short instruction with cached transcript must still NOT re-call STT API");
+                        AssertEqual(3, chatBodies.Count, "Third AI chat call should complete");
+                        AssertTrue(chatBodies[2].Contains("只提取行动项", StringComparison.Ordinal),
+                            "Short instruction must be sent to AI");
+                        AssertTrue(chatBodies[2].Contains("UniqueMarkerTranscriptLine123", StringComparison.Ordinal),
+                            "Cached transcript must be appended when input was replaced by a short instruction");
+
                         win.PrepareForExit();
                         win.Close();
                     }
@@ -3879,7 +3900,29 @@ internal static class Program
             AssertTrue(!deadResult.Success && deadResult.Message.Contains(deadPort.ToString(), StringComparison.Ordinal),
                 "Unreachable proxy must report failure with host/port: " + deadResult.Message);
 
-            // C. Mock HTTP proxy returning 200 OK then 407 ProxyAuthenticationRequired
+            // Explicit proxy URL without a port (e.g. socks5://host) must be rejected cleanly
+            var noPortSettings = new AppSettings
+            {
+                ProxyMode = ProxyMode.Custom,
+                ProxyHost = "socks5://127.0.0.1",
+                UiLanguage = "en-US"
+            };
+            var noPortResult = await ProxyHttpClientFactory.TestProxyAsync(
+                noPortSettings,
+                CancellationToken.None,
+                new Uri("http://example.invalid/ping"));
+            AssertTrue(!noPortResult.Success && noPortResult.Message.Contains("port", StringComparison.OrdinalIgnoreCase),
+                "Explicit proxy URL without port must return a validation error: " + noPortResult.Message);
+
+            var normalizedSocksUri = ProxyHttpClientFactory.BuildProxyUri(new AppSettings
+            {
+                ProxyMode = ProxyMode.Custom,
+                ProxyHost = "socks5h://127.0.0.1:1080"
+            });
+            AssertEqual("socks5", normalizedSocksUri.Scheme, "socks5h address should normalize to socks5 scheme");
+            AssertEqual(1080, normalizedSocksUri.Port);
+
+            // C. Mock HTTP proxy returning 200 OK, 407 Auth Required, then 502 Gateway Error
             var proxyPort = GetFreePort();
             using var mockProxy = new HttpListener();
             mockProxy.Prefixes.Add($"http://127.0.0.1:{proxyPort}/");
@@ -3895,7 +3938,7 @@ internal static class Program
                     catch { break; }
 
                     var idx = Interlocked.Increment(ref reqCount);
-                    ctx.Response.StatusCode = idx == 1 ? 200 : 407;
+                    ctx.Response.StatusCode = idx == 1 ? 200 : idx == 2 ? 407 : 502;
                     ctx.Response.Close();
                 }
             });
@@ -3925,6 +3968,13 @@ internal static class Program
                     new Uri("http://example.invalid/ping"));
                 AssertTrue(!authFailResult.Success && authFailResult.Message.Contains("407", StringComparison.Ordinal),
                     "Proxy returning 407 must report auth failure: " + authFailResult.Message);
+
+                var gatewayFailResult = await ProxyHttpClientFactory.TestProxyAsync(
+                    okSettings,
+                    CancellationToken.None,
+                    new Uri("http://example.invalid/ping"));
+                AssertTrue(!gatewayFailResult.Success && gatewayFailResult.Message.Contains("502", StringComparison.Ordinal),
+                    "Proxy returning 502 must report gateway forwarding failure: " + gatewayFailResult.Message);
             }
             finally
             {
@@ -4223,6 +4273,22 @@ internal static class Program
                     AssertEqual(AudioPlaybackState.Stopped, service.State);
                     AssertTrue(!string.IsNullOrWhiteSpace(lastFailure), "Missing audio file must report playback failure");
 
+                    // Engine open / play failures must surface via PlaybackFailed instead of escaping Play()
+                    engine.OpenException = new InvalidOperationException("decoder missing");
+                    service.SetSource(audioFile);
+                    service.Play();
+                    AssertEqual(AudioPlaybackState.Stopped, service.State);
+                    AssertTrue(lastFailure is not null && lastFailure.Contains("decoder missing", StringComparison.Ordinal),
+                        "Open failure must be reported through PlaybackFailed: " + lastFailure);
+                    engine.OpenException = null;
+
+                    engine.PlayException = new InvalidOperationException("play failure");
+                    service.Play();
+                    AssertEqual(AudioPlaybackState.Stopped, service.State);
+                    AssertTrue(lastFailure is not null && lastFailure.Contains("play failure", StringComparison.Ordinal),
+                        "Play failure must be reported through PlaybackFailed: " + lastFailure);
+                    engine.PlayException = null;
+
                     var previousCloses = engine.CloseCount;
                     service.SetSource(audioFile);
                     service.Play();
@@ -4319,6 +4385,25 @@ internal static class Program
                     AssertEqual("00:29 / 00:58", timeText.Text);
                     AssertTrue(Math.Abs(slider.Value - 500.0) < 0.01, $"Progress should track ~50% (500), got {slider.Value}");
 
+                    // Dragging must not Seek on every mouse move; only commit one Seek on release
+                    var draggingField = typeof(MainWindow).GetField("_isDraggingPlaybackSlider", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                    var commitDragMethod = typeof(MainWindow).GetMethod("CommitAudioPlaybackSliderDrag", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                    var seekCountBeforeDrag = uiEngine.SeekCount;
+                    draggingField.SetValue(win, true);
+                    slider.Value = 100;
+                    slider.Value = 200; // 20% of 58s = 11.6s
+                    AssertEqual(seekCountBeforeDrag, uiEngine.SeekCount,
+                        "Dragging the slider must not call Seek for every intermediate value");
+                    refreshHandler.Invoke(win, null);
+                    AssertTrue(Math.Abs(slider.Value - 200.0) < 0.01,
+                        "Timer refresh must not overwrite the dragged slider position");
+                    AssertEqual("00:11 / 00:58", timeText.Text);
+                    commitDragMethod.Invoke(win, null);
+                    AssertEqual(seekCountBeforeDrag + 1, uiEngine.SeekCount,
+                        "Releasing the drag must commit exactly one Seek");
+                    AssertEqual(TimeSpan.FromMilliseconds(11600), uiEngine.LastSeekPosition);
+                    AssertEqual(AudioPlaybackState.Playing, playback.State);
+
                     playHandler.Invoke(win, [playBtn, new RoutedEventArgs()]);
                     AssertEqual(AudioPlaybackState.Paused, playback.State);
                     AssertEqual(L.Get("Main.AudioPlay"), playLabel.Text);
@@ -4379,12 +4464,22 @@ internal static class Program
                     File.ReadAllText(Path.Combine(resolved, "recordings", "a.m4a")),
                     "Legacy recordings must migrate into Data\\recordings");
                 AssertTrue(!File.Exists(Path.Combine(legacyDir, "settings.json")),
-                    "Legacy settings should be removed after a successful migration");
-                AssertTrue(!Directory.Exists(Path.Combine(legacyDir, "recordings")),
-                    "Legacy recordings directory should be removed after a successful migration");
+                    "Legacy settings must no longer be present at the active legacy path after migration");
+                AssertTrue(!Directory.Exists(legacyDir),
+                    "Legacy directory should be renamed to a backup after a successful migration");
+                var backups = Directory.GetDirectories(tempRoot, "legacy.migrated-backup*");
+                AssertEqual(1, backups.Length,
+                    "Old data directory must be retained as .migrated-backup for recovery");
+                AssertEqual("{\"Model\":\"legacy\"}",
+                    File.ReadAllText(Path.Combine(backups[0], "settings.json")),
+                    "Backup directory must preserve the legacy settings");
+                AssertEqual("AUDIO",
+                    File.ReadAllText(Path.Combine(backups[0], "recordings", "a.m4a")),
+                    "Backup directory must preserve the legacy recordings");
 
                 // Existing portable data must never be overwritten by stale legacy files
                 File.WriteAllText(Path.Combine(resolved, "settings.json"), "{\"Model\":\"portable\"}");
+                Directory.CreateDirectory(legacyDir);
                 File.WriteAllText(Path.Combine(legacyDir, "settings.json"), "{\"Model\":\"stale-legacy\"}");
                 var again = AppDataDirectory.ResolveForExecutable(exePath, legacyDir);
                 AssertEqual(resolved, again);
@@ -4401,6 +4496,29 @@ internal static class Program
                     legacyDir);
                 AssertEqual(legacyDir, fallback,
                     "Unwritable program directory must fall back to LocalAppData");
+
+                // A failure midway through copying must remove the staging directory and leave legacy data untouched
+                var failExeDir = Path.Combine(tempRoot, "migrate-fail-exe");
+                var failLegacyDir = Path.Combine(tempRoot, "migrate-fail-legacy");
+                Directory.CreateDirectory(failExeDir);
+                Directory.CreateDirectory(Path.Combine(failLegacyDir, "recordings"));
+                File.WriteAllText(Path.Combine(failLegacyDir, "settings.json"), "{\"Model\":\"legacy-fail\"}");
+                var lockedAudio = Path.Combine(failLegacyDir, "recordings", "locked.m4a");
+                File.WriteAllText(lockedAudio, "LOCKED");
+                using (var lockStream = new FileStream(lockedAudio, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    var failedResolved = AppDataDirectory.ResolveForExecutable(
+                        Path.Combine(failExeDir, "TrayText.exe"),
+                        failLegacyDir);
+                    AssertEqual(failLegacyDir, failedResolved,
+                        "Failed migration must fall back to the legacy directory");
+                    AssertTrue(!Directory.Exists(Path.Combine(failExeDir, AppDataDirectory.FolderName)),
+                        "Failed migration must not leave a partial Data directory");
+                    AssertEqual(0, Directory.GetFileSystemEntries(failExeDir).Length,
+                        "Failed migration must clean up the temporary staging directory");
+                    AssertTrue(File.Exists(Path.Combine(failLegacyDir, "settings.json")),
+                        "Failed migration must preserve legacy data");
+                }
             }
             finally
             {
@@ -4489,10 +4607,21 @@ internal static class Program
         public TimeSpan Position { get; set; }
         public TimeSpan Duration { get; set; }
 
+        public int SeekCount { get; private set; }
+        public TimeSpan LastSeekPosition { get; private set; }
+        public List<string> Calls { get; } = [];
+        public Exception? OpenException { get; set; }
+        public Exception? PlayException { get; set; }
+
         public void Open(string filePath)
         {
-            OpenedPath = filePath;
             OpenCount++;
+            if (OpenException is not null)
+            {
+                throw OpenException;
+            }
+
+            OpenedPath = filePath;
             IsClosed = false;
             Position = TimeSpan.Zero;
             Calls.Add("Open");
@@ -4501,6 +4630,11 @@ internal static class Program
         public void Play()
         {
             PlayCount++;
+            if (PlayException is not null)
+            {
+                throw PlayException;
+            }
+
             Calls.Add("Play");
         }
 
@@ -4516,10 +4650,6 @@ internal static class Program
             IsClosed = true;
             Position = TimeSpan.Zero;
         }
-
-        public int SeekCount { get; private set; }
-        public TimeSpan LastSeekPosition { get; private set; }
-        public List<string> Calls { get; } = [];
 
         public void Seek(TimeSpan position)
         {

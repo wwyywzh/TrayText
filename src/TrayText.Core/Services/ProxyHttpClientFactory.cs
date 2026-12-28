@@ -67,6 +67,13 @@ public static class ProxyHttpClientFactory
                     : $"无效的代理地址：{rawHost}");
             }
 
+            if (directUri.Port is < 1 or > 65535)
+            {
+                throw new InvalidOperationException(en
+                    ? $"Proxy address is missing a valid port: {rawHost} (include an explicit port, e.g. socks5://host:1080)."
+                    : $"代理地址缺少有效端口：{rawHost}（请显式填写端口，例如 socks5://host:1080）。");
+            }
+
             return directUri;
         }
 
@@ -183,7 +190,7 @@ public static class ProxyHttpClientFactory
                     proxyLabel: $"{proxyUri.Scheme.ToUpperInvariant()} {proxyUri.Host}:{proxyUri.Port}",
                     tcpMs: tcpResult.ElapsedMs,
                     isCustomOrExplicitProxy: true,
-                    protocolLabel: settings.ProxyProtocol.ToString(),
+                    protocolLabel: proxyUri.Scheme.ToUpperInvariant(),
                     cancellationToken);
             }
 
@@ -324,6 +331,14 @@ public static class ProxyHttpClientFactory
                 return new ProxyTestResult(false, en
                     ? $"Proxy {proxyLabel ?? "server"} is reachable ({tcpMs ?? totalMs} ms), but authentication failed (HTTP 407). Check username/password."
                     : $"代理 {proxyLabel ?? "服务器"} 可连通（{tcpMs ?? totalMs} ms），但认证失败（HTTP 407），请检查用户名与密码。");
+            }
+
+            if (isCustomOrExplicitProxy &&
+                resp.StatusCode is HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout)
+            {
+                return new ProxyTestResult(false, en
+                    ? $"Proxy {proxyLabel ?? "server"} is reachable but returned HTTP {code} (gateway/upstream forwarding error). Check the proxy and upstream network."
+                    : $"代理 {proxyLabel ?? "服务器"} 端口可连通，但返回 HTTP {code}（网关/上游转发失败），请检查代理与上游网络。");
             }
 
             if (isCustomOrExplicitProxy && !string.IsNullOrWhiteSpace(proxyLabel))

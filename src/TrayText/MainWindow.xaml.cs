@@ -112,6 +112,7 @@ public partial class MainWindow : Window
     private bool _isExportingAudio;
     private bool _isUpdatingPlaybackSlider;
     private bool _isDraggingPlaybackSlider;
+    private TimeSpan? _pendingPlaybackDragTarget;
     private RecordingState _lastReportedRecordingState = RecordingState.Idle;
     private int _imageLoadGeneration;
 
@@ -1247,7 +1248,8 @@ public partial class MainWindow : Window
                 var inputHasPrefilledRestoredTranscript =
                     !string.IsNullOrWhiteSpace(inputText) &&
                     attachedAudio is { RecordingId.Length: > 0 } &&
-                    string.Equals(_restoredTranscriptPrefilledRecordingId, attachedAudio.RecordingId, StringComparison.Ordinal);
+                    string.Equals(_restoredTranscriptPrefilledRecordingId, attachedAudio.RecordingId, StringComparison.Ordinal) &&
+                    IsTranscriptDerivedInput(inputText, transcript);
 
                 var combinedInput = BuildInputWithTranscript(
                     inputText,
@@ -1424,6 +1426,43 @@ public partial class MainWindow : Window
             FlushOutputToUi();
             SetStreamingState(false, L.Format("Main.Failed", ex.Message), isError: true);
         }
+    }
+
+    internal static bool IsTranscriptDerivedInput(string inputText, string transcript)
+    {
+        var input = (inputText ?? string.Empty).Trim();
+        var source = (transcript ?? string.Empty).Trim();
+        if (input.Length == 0 || source.Length == 0)
+        {
+            return false;
+        }
+
+        if (input.Contains(source, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        // 长度接近原文稿通常视为对文字稿的编辑（例如局部改写）；短指令则仍需附上完整文字稿
+        var lengthThreshold = Math.Max(16, (int)Math.Ceiling(source.Length * 0.6));
+        if (input.Length >= lengthThreshold)
+        {
+            return true;
+        }
+
+        // 保留说话人/时间戳等前缀的较长改写也视为文字稿编辑
+        return input.Length >= 12 && CommonPrefixLength(input, source) >= 6;
+    }
+
+    private static int CommonPrefixLength(string a, string b)
+    {
+        var max = Math.Min(a.Length, b.Length);
+        var i = 0;
+        while (i < max && char.ToLowerInvariant(a[i]) == char.ToLowerInvariant(b[i]))
+        {
+            i++;
+        }
+
+        return i;
     }
 
     internal static string BuildInputWithTranscript(
@@ -2943,6 +2982,7 @@ public partial class MainWindow : Window
                        string.Equals(previousAudio.FilePath, audio.FilePath, StringComparison.OrdinalIgnoreCase);
         if (!samePath)
         {
+            ResetPlaybackSliderDragState();
             // 先停止并释放上一个音频文件句柄，再清理临时录音文件
             _audioPlayback.SetSource(audio.FilePath);
             if (previousAudio is not null)
@@ -2968,6 +3008,7 @@ public partial class MainWindow : Window
     internal void ClearAttachedAudio()
     {
         _restoredTranscriptPrefilledRecordingId = null;
+        ResetPlaybackSliderDragState();
         var previousAudio = _attachedAudio;
         _attachedAudio = null;
         // 关闭播放器以释放文件句柄，确保临时录音文件可删除
@@ -3076,7 +3117,9 @@ public partial class MainWindow : Window
         StopAudioPlaybackButton.IsEnabled = canControl && state != AudioPlaybackState.Stopped;
 
         var total = GetAudioPlaybackTotalDuration();
-        var position = _audioPlayback.Position;
+        var position = _isDraggingPlaybackSlider && _pendingPlaybackDragTarget.HasValue
+            ? _pendingPlaybackDragTarget.Value
+            : _audioPlayback.Position;
         if (position < TimeSpan.Zero) position = TimeSpan.Zero;
         if (total > TimeSpan.Zero && position > total) position = total;
 
@@ -3140,7 +3183,44 @@ public partial class MainWindow : Window
         }
 
         var ratio = Math.Clamp(e.NewValue / AudioPlaybackSlider.Maximum, 0, 1);
-        _audioPlayback.Seek(TimeSpan.FromMilliseconds(total.TotalMilliseconds * ratio));
+        var target = TimeSpan.FromMilliseconds(total.TotalMilliseconds * ratio);
+        if (_isDraggingPlaybackSlider)
+        {
+            // 拖拽期间仅做时间预览，松手时统一 Seek，避免高频写 MediaPlayer.Position 造成卡顿
+            _pendingPlaybackDragTarget = target;
+            AudioPlaybackTimeText.Text = $"{FormatDuration(target)} / {FormatDuration(total)}";
+            return;
+        }
+
+        _pendingPlaybackDragTarget = null;
+        _audioPlayback.Seek(target);
+    }
+
+    private void ResetPlaybackSliderDragState()
+    {
+        _isDraggingPlaybackSlider = false;
+        _pendingPlaybackDragTarget = null;
+    }
+
+    private void CommitAudioPlaybackSliderDrag()
+    {
+        if (!_isDraggingPlaybackSlider)
+        {
+            return;
+        }
+
+        _isDraggingPlaybackSlider = false;
+        var target = _pendingPlaybackDragTarget;
+        _pendingPlaybackDragTarget = null;
+        if (target.HasValue &&
+            _attachedAudio is not null &&
+            CanControlAudioPlayback(_isStoppingRecording, _audioRecorder.IsActive))
+        {
+            _audioPlayback.Seek(target.Value);
+            return;
+        }
+
+        RefreshAudioPlaybackUi();
     }
 
     private void AudioPlaybackSlider_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -3151,28 +3231,17 @@ public partial class MainWindow : Window
         }
 
         _isDraggingPlaybackSlider = true;
+        _pendingPlaybackDragTarget = null;
     }
 
     private void AudioPlaybackSlider_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
-        if (!_isDraggingPlaybackSlider)
-        {
-            return;
-        }
-
-        _isDraggingPlaybackSlider = false;
-        RefreshAudioPlaybackUi();
+        CommitAudioPlaybackSliderDrag();
     }
 
     private void AudioPlaybackSlider_LostMouseCapture(object sender, MouseEventArgs e)
     {
-        if (!_isDraggingPlaybackSlider)
-        {
-            return;
-        }
-
-        _isDraggingPlaybackSlider = false;
-        RefreshAudioPlaybackUi();
+        CommitAudioPlaybackSliderDrag();
     }
 
     private void OnAudioPlaybackStateChanged(object? sender, EventArgs e)
@@ -3222,7 +3291,8 @@ public partial class MainWindow : Window
 
     private void StopAudioPlaybackButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_attachedAudio is null)
+        if (_attachedAudio is null ||
+            !CanControlAudioPlayback(_isStoppingRecording, _audioRecorder.IsActive))
         {
             return;
         }
@@ -3657,6 +3727,7 @@ public partial class MainWindow : Window
                 if (!string.IsNullOrWhiteSpace(clip))
                 {
                     InputTextBox.Text = clip;
+                    _restoredTranscriptPrefilledRecordingId = null;
                     InputTextBox.CaretIndex = clip.Length;
                     return;
                 }
@@ -3745,6 +3816,7 @@ public partial class MainWindow : Window
                 if (!string.IsNullOrWhiteSpace(clip))
                 {
                     InputTextBox.Text = clip;
+                    _restoredTranscriptPrefilledRecordingId = null;
                     InputTextBox.CaretIndex = clip.Length;
                     return;
                 }
