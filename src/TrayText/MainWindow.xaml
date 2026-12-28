@@ -706,20 +706,6 @@
                                         <TextBlock x:Name="UseAsInputLabel" FontSize="12" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </Button>
-                                <Button x:Name="InsertBackButton"
-                                        Style="{StaticResource GhostButtonStyle}"
-                                        Padding="8,3"
-                                        Margin="0,0,6,0"
-                                        Click="InsertBackButton_Click">
-                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <Viewbox Width="12.5" Height="12.5" Margin="0,0,4,0">
-                                            <Path Data="{StaticResource IconInsertBack}"
-                                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
-                                                  StrokeThickness="1.9" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
-                                        </Viewbox>
-                                        <TextBlock x:Name="InsertBackLabel" FontSize="12" VerticalAlignment="Center" />
-                                    </StackPanel>
-                                </Button>
                                 <Button x:Name="CopyResultButton"
                                         Style="{StaticResource ActionButtonStyle}"
                                         Padding="10,4"

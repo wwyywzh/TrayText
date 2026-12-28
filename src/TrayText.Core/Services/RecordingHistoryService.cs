@@ -33,9 +33,7 @@ public sealed class RecordingHistoryService : IDisposable
     public RecordingHistoryService(string? configDirectory = null)
     {
         ConfigDirectory = string.IsNullOrWhiteSpace(configDirectory)
-            ? Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "TrayText")
+            ? AppDataDirectory.Current
             : configDirectory;
     }
 

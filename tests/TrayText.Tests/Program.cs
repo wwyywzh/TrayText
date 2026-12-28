@@ -639,6 +639,8 @@ internal static class Program
                 var mainWin = new MainWindow(settingsSvc, histSvc, ai, updSvc, settings, actions);
                 AssertTrue(mainWin.FindName("ThemeToggleButton") is null,
                     "Theme quick-toggle button must not appear in the main window toolbar");
+                AssertTrue(mainWin.FindName("InsertBackButton") is null,
+                    "Insert-back button must be removed from the result toolbar");
                 var statusText = (TextBlock)mainWin.FindName("StatusTextBlock");
                 var statusDot = (System.Windows.Shapes.Ellipse)mainWin.FindName("StatusDot");
                 var configDot = (System.Windows.Shapes.Ellipse)mainWin.FindName("ConfigStatusDot");
@@ -4347,6 +4349,65 @@ internal static class Program
             {
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
             }
+        });
+
+        // 33. Portable Data Directory Resolution & Automatic Legacy Data Migration
+        await RunTest("Portable Data Directory Resolution & Legacy Migration", () =>
+        {
+            var tempRoot = Path.Combine(Path.GetTempPath(), "TrayTextPortable_" + Guid.NewGuid().ToString("N")[..8]);
+            Directory.CreateDirectory(tempRoot);
+            try
+            {
+                var exeDir = Path.Combine(tempRoot, "portable");
+                var legacyDir = Path.Combine(tempRoot, "legacy");
+                Directory.CreateDirectory(exeDir);
+                Directory.CreateDirectory(Path.Combine(legacyDir, "recordings"));
+                File.WriteAllText(Path.Combine(legacyDir, "settings.json"), "{\"Model\":\"legacy\"}");
+                File.WriteAllText(Path.Combine(legacyDir, "actions.json"), "[]");
+                File.WriteAllText(Path.Combine(legacyDir, "recordings", "a.m4a"), "AUDIO");
+                var exePath = Path.Combine(exeDir, "TrayText.exe");
+
+                var resolved = AppDataDirectory.ResolveForExecutable(exePath, legacyDir);
+                AssertEqual(Path.Combine(exeDir, AppDataDirectory.FolderName), resolved,
+                    "Portable Data subfolder next to the EXE should be preferred");
+                AssertEqual("{\"Model\":\"legacy\"}",
+                    File.ReadAllText(Path.Combine(resolved, "settings.json")),
+                    "Legacy settings must migrate into the portable Data directory");
+                AssertEqual("[]", File.ReadAllText(Path.Combine(resolved, "actions.json")),
+                    "Legacy actions must migrate into the portable Data directory");
+                AssertEqual("AUDIO",
+                    File.ReadAllText(Path.Combine(resolved, "recordings", "a.m4a")),
+                    "Legacy recordings must migrate into Data\\recordings");
+                AssertTrue(!File.Exists(Path.Combine(legacyDir, "settings.json")),
+                    "Legacy settings should be removed after a successful migration");
+                AssertTrue(!Directory.Exists(Path.Combine(legacyDir, "recordings")),
+                    "Legacy recordings directory should be removed after a successful migration");
+
+                // Existing portable data must never be overwritten by stale legacy files
+                File.WriteAllText(Path.Combine(resolved, "settings.json"), "{\"Model\":\"portable\"}");
+                File.WriteAllText(Path.Combine(legacyDir, "settings.json"), "{\"Model\":\"stale-legacy\"}");
+                var again = AppDataDirectory.ResolveForExecutable(exePath, legacyDir);
+                AssertEqual(resolved, again);
+                AssertEqual("{\"Model\":\"portable\"}",
+                    File.ReadAllText(Path.Combine(again, "settings.json")),
+                    "Existing portable Data must not be overwritten by legacy migration");
+
+                // Unwritable program directory falls back to the legacy LocalAppData directory
+                var blockedExeDir = Path.Combine(tempRoot, "blocked");
+                Directory.CreateDirectory(blockedExeDir);
+                File.WriteAllText(Path.Combine(blockedExeDir, AppDataDirectory.FolderName), "blocker file");
+                var fallback = AppDataDirectory.ResolveForExecutable(
+                    Path.Combine(blockedExeDir, "TrayText.exe"),
+                    legacyDir);
+                AssertEqual(legacyDir, fallback,
+                    "Unwritable program directory must fall back to LocalAppData");
+            }
+            finally
+            {
+                if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true);
+            }
+
+            return Task.CompletedTask;
         });
 
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");

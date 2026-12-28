@@ -6,7 +6,6 @@ using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
-using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -88,7 +87,6 @@ public partial class MainWindow : Window
     private bool _isUpdatingInPlace;
     private TextAction? _lastOutputAction;
     private string? _lastOutputActionNameOverride;
-    private IntPtr _previousForegroundHwnd;
     private bool _showDiff;
     private string? _lastDiffSourceText;
     private bool _isExiting;
@@ -379,13 +377,6 @@ public partial class MainWindow : Window
 
     public void ShowAndActivate(bool readClipboard)
     {
-        var ownHwnd = new WindowInteropHelper(this).Handle;
-        var externalHwnd = ForegroundWindowInsertService.CaptureExternalForegroundWindow(ownHwnd);
-        if (externalHwnd != IntPtr.Zero)
-        {
-            _previousForegroundHwnd = externalHwnd;
-        }
-
         _memoryTrimService.CancelPendingTrim();
         ThemeService.RefreshSystemThemeIfFollowing();
         ShowInTaskbar = true;
@@ -887,8 +878,6 @@ public partial class MainWindow : Window
         SpeakToggleButton.ToolTip = L.Get("Main.SpeakTip");
         UseAsInputLabel.Text = L.Get("Main.UseAsInput");
         UseAsInputButton.ToolTip = L.Get("Main.UseAsInputTip");
-        InsertBackLabel.Text = L.Get("Main.InsertBack");
-        InsertBackButton.ToolTip = L.Get("Main.InsertBackTip");
         CopyResultLabel.Text = L.Get("Main.CopyResult");
         ReasoningExpander.Header = L.Get("Main.ReasoningHeader");
         OutputPlaceholderText.Text = L.Get("Main.OutputPlaceholder");
@@ -3887,56 +3876,6 @@ public partial class MainWindow : Window
             SpeakToggleButton.IsChecked = isSpeaking;
             SpeakToggleLabel.Text = isSpeaking ? L.Get("Main.StopSpeak") : L.Get("Main.Speak");
         });
-    }
-
-    private async void InsertBackButton_Click(object sender, RoutedEventArgs e)
-    {
-        string text;
-        lock (_answerBuilder)
-        {
-            text = _answerBuilder.ToString();
-        }
-
-        if (string.IsNullOrEmpty(text))
-        {
-            return;
-        }
-
-        try
-        {
-            Clipboard.SetText(text);
-        }
-        catch
-        {
-            SetStatus(L.Get("Main.CopyFailed"), isError: true);
-            return;
-        }
-
-        if (!ForegroundWindowInsertService.IsValidExternalWindow(_previousForegroundHwnd))
-        {
-            SetStatus(L.Get("Main.InsertBackCopiedOnly"));
-            return;
-        }
-
-        if (_settings.MinimizeToTray)
-        {
-            HideToTray(showTip: false);
-        }
-        else
-        {
-            WindowState = WindowState.Minimized;
-        }
-
-        var pasted = await ForegroundWindowInsertService.PasteIntoWindowAsync(_previousForegroundHwnd);
-        if (!pasted)
-        {
-            var msg = L.Get("Main.InsertBackCopiedOnly");
-            SetStatus(msg);
-            if (!IsVisible || WindowState == WindowState.Minimized)
-            {
-                TrayBalloonRequested?.Invoke(this, new TrayBalloonArgs("TrayText", msg));
-            }
-        }
     }
 
     private void MarkdownToggleButton_Click(object sender, RoutedEventArgs e)

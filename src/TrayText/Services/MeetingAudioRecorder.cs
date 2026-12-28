@@ -117,10 +117,7 @@ public sealed class MeetingAudioRecorder : IDisposable
 
     public static string GetTempRecordingsDirectory()
     {
-        return Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "TrayText",
-            "recordings-tmp");
+        return Path.Combine(AppDataDirectory.Current, "recordings-tmp");
     }
 
     public static void CleanupOldTempRecordings()

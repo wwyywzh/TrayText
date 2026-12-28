@@ -2,7 +2,7 @@ namespace TrayText.Core.Models;
 
 /// <summary>
 /// 持久化保存的会议录音历史条目（不受普通文字历史 20 条上限限制）。
-/// 音频文件保存在 %LocalAppData%\TrayText\recordings\ 下，随时可重命名、查看、重新转写与导出。
+/// 音频文件保存在数据目录的 recordings 子目录（默认 TrayText.exe 同级 Data\recordings）下，随时可重命名、查看、重新转写与导出。
 /// </summary>
 public sealed class RecordingEntry
 {
