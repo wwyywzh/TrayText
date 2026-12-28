@@ -25,8 +25,26 @@ public sealed class OpenAiCompatibleClient : IDisposable
 {
     private readonly object _clientLock = new();
     private readonly List<HttpClient> _retiredClients = [];
+    private readonly RapidOcrLocalService _rapidOcrService;
+    private readonly bool _ownsRapidOcrService;
     private HttpClient? _httpClient;
     private string? _clientFingerprint;
+
+    public OpenAiCompatibleClient(RapidOcrLocalService? rapidOcrService = null)
+    {
+        if (rapidOcrService is not null)
+        {
+            _rapidOcrService = rapidOcrService;
+            _ownsRapidOcrService = false;
+        }
+        else
+        {
+            _rapidOcrService = new RapidOcrLocalService();
+            _ownsRapidOcrService = true;
+        }
+    }
+
+    public RapidOcrLocalService RapidOcrService => _rapidOcrService;
 
     /// <summary>
     /// 仅供自动化测试注入短超时，正常运行时为 null（使用 settings.TimeoutSeconds）。
@@ -168,6 +186,11 @@ public sealed class OpenAiCompatibleClient : IDisposable
 
     public static string ResolveOcrRequestUrl(OcrProvider provider, string? baseUrl, string? model, bool isEnglish = false)
     {
+        if (provider == OcrProvider.RapidOcrLocal)
+        {
+            return RapidOcrLocalService.ResolveExecutableOrThrow(baseUrl, isEnglish);
+        }
+
         return ShouldUseMistralOcrEndpoint(provider, baseUrl, model)
             ? NormalizeMistralOcrUrl(baseUrl, isEnglish)
             : NormalizeChatCompletionsUrl(baseUrl, isEnglish);
@@ -728,7 +751,7 @@ public sealed class OpenAiCompatibleClient : IDisposable
     }
 
     /// <summary>
-    /// 使用配置的 OCR 服务执行图片文字识别：支持跟随当前 AI 模型、Mistral 原生 /v1/ocr、OpenRouter 视觉模型以及自定义 OpenAI 兼容接口。
+    /// 使用配置的 OCR 服务执行图片文字识别：支持跟随当前 AI 模型、RapidOCR 本地离线引擎、Mistral 原生 /v1/ocr、OpenRouter 视觉模型以及自定义 OpenAI 兼容接口。
     /// </summary>
     public async Task StreamImageOcrAsync(
         AppSettings settings,
@@ -749,6 +772,27 @@ public sealed class OpenAiCompatibleClient : IDisposable
                 image,
                 onChunk,
                 cancellationToken);
+            return;
+        }
+
+        if (settings.OcrProvider == OcrProvider.RapidOcrLocal)
+        {
+            var localTimeout = StreamReadTimeoutOverride ?? TimeSpan.FromSeconds(Math.Clamp(settings.TimeoutSeconds, 15, 600));
+            var localText = await _rapidOcrService.RecognizeImageAsync(
+                settings.OcrBaseUrl,
+                settings.ResolveEffectiveOcrModel(),
+                image,
+                localTimeout,
+                en,
+                cancellationToken);
+            if (string.IsNullOrWhiteSpace(localText))
+            {
+                throw new OpenAiClientException(en
+                    ? "No text was detected in this image."
+                    : "未在图片中识别到文字。");
+            }
+
+            onChunk(new StreamChunk(localText, string.Empty));
             return;
         }
 
@@ -828,6 +872,15 @@ public sealed class OpenAiCompatibleClient : IDisposable
         AppSettings settings,
         CancellationToken cancellationToken)
     {
+        if (settings.OcrProvider == OcrProvider.RapidOcrLocal)
+        {
+            return await _rapidOcrService.TestAndListModelsAsync(
+                settings.OcrBaseUrl,
+                settings.ResolveEffectiveOcrModel(),
+                settings.IsEnglishUi,
+                cancellationToken);
+        }
+
         var ocrSettings = settings.BuildEffectiveOcrSettings();
         var prioritizeVision = settings.OcrProvider is OcrProvider.OpenRouter or OcrProvider.Mistral;
         var res = await TestConnectionAndListModelsAsync(ocrSettings, cancellationToken, prioritizeVision);
@@ -1528,6 +1581,11 @@ public sealed class OpenAiCompatibleClient : IDisposable
 
     public void Dispose()
     {
+        if (_ownsRapidOcrService)
+        {
+            _rapidOcrService.Dispose();
+        }
+
         lock (_clientLock)
         {
             _httpClient?.Dispose();

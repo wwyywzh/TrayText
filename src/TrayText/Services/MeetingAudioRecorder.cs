@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.IO;
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
@@ -600,22 +599,10 @@ public sealed class MeetingAudioRecorder : IDisposable
 
             if (splitStereoChannels && audio.Channels == 2)
             {
-                var splitSlices = provider == SttProvider.HexLocal
-                    ? PrepareHexLocalSegmentedStereoSlices(audio.FilePath, cancellationToken)
-                    : PrepareSplitStereoSlices(audio.FilePath, provider, cancellationToken, preferWav);
+                var splitSlices = PrepareSplitStereoSlices(audio.FilePath, provider, cancellationToken, preferWav);
                 if (splitSlices is { Count: > 0 })
                 {
                     return splitSlices;
-                }
-            }
-
-            // 本地 Hex CLI 不输出逐句时间戳：对于较长的单轨/混音会议录音（> 45 秒），按自然停顿切成带时间戳的短 WAV 片段
-            if (provider == SttProvider.HexLocal && audio.Duration > TimeSpan.FromSeconds(45))
-            {
-                var monoSlices = PrepareHexLocalSegmentedMonoSlices(audio.FilePath, cancellationToken);
-                if (monoSlices is { Count: > 0 })
-                {
-                    return monoSlices;
                 }
             }
 
@@ -623,7 +610,7 @@ public sealed class MeetingAudioRecorder : IDisposable
             var info = new FileInfo(audio.FilePath);
 
             // 常规长度直接单文件上传（零重编码、最快、且 Deepgram 可直接利用双声道）；
-            // 若上游仅接受 WAV（如 Magpie WorkBuddy）且源文件非 WAV，则走下方解码并转 WAV 切片分支
+            // 若显式要求 WAV（preferWav=true）且源文件非 WAV，则走下方解码并转 WAV 切片分支
             var canUploadOriginal = !preferWav || string.Equals(audio.Format, "wav", StringComparison.OrdinalIgnoreCase);
             if (canUploadOriginal && info.Length <= maxBytes)
             {
@@ -942,247 +929,6 @@ public sealed class MeetingAudioRecorder : IDisposable
         // 峰值低于 -50dBFS（约 0.003）或整段有效音频不足 120ms，即视为静音轨并跳过上传
         var minActiveFrames = Math.Max(1, (long)(sampleRate * 0.12));
         return peak < 0.003f || activeFrames < minActiveFrames;
-    }
-
-    private static List<AudioChunkSlice>? PrepareHexLocalSegmentedStereoSlices(
-        string filePath,
-        CancellationToken cancellationToken)
-    {
-        EnsureMediaFoundation();
-        using var reader = CreateAudioReader(filePath)
-            ?? throw new InvalidOperationException("Unable to decode audio file for local channel splitting.");
-
-        if (reader.WaveFormat.Channels != 2)
-        {
-            return null;
-        }
-
-        var sp = reader.ToSampleProvider();
-        ISampleProvider resampled = sp.WaveFormat.SampleRate != TargetSampleRate
-            ? new WdlResamplingSampleProvider(sp, TargetSampleRate)
-            : sp;
-
-        const int windowSeconds = 300;
-        var windowMaxFrames = TargetSampleRate * windowSeconds;
-        const int blockFrames = 4096;
-        var interleavedBuf = new float[blockFrames * 2];
-        var leftWindow = new float[windowMaxFrames];
-        var rightWindow = new float[windowMaxFrames];
-
-        var slices = new List<AudioChunkSlice>();
-        long totalFramesRead = 0;
-        var sliceSerial = 0;
-
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var windowStartFrame = totalFramesRead;
-            var framesInWindow = 0;
-
-            while (framesInWindow < windowMaxFrames)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var wantFrames = Math.Min(blockFrames, windowMaxFrames - framesInWindow);
-                var readSamples = resampled.Read(interleavedBuf, 0, wantFrames * 2);
-                var readFrames = readSamples / 2;
-                if (readFrames <= 0)
-                {
-                    break;
-                }
-
-                for (var f = 0; f < readFrames; f++)
-                {
-                    leftWindow[framesInWindow + f] = Math.Clamp(interleavedBuf[f * 2], -1f, 1f);
-                    rightWindow[framesInWindow + f] = Math.Clamp(interleavedBuf[f * 2 + 1], -1f, 1f);
-                }
-
-                framesInWindow += readFrames;
-                totalFramesRead += readFrames;
-            }
-
-            if (framesInWindow == 0)
-            {
-                break;
-            }
-
-            var leftSpan = leftWindow.AsSpan(0, framesInWindow);
-            var rightSpan = rightWindow.AsSpan(0, framesInWindow);
-
-            foreach (var seg in SpeechSegmentDetector.DetectSegments(leftSpan, TargetSampleRate, maxSegmentSeconds: 25.0))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                sliceSerial++;
-                var wavBytes = BuildMono16WavBytes(leftSpan.Slice(seg.StartFrame, seg.FrameCount), TargetSampleRate);
-                var offset = TimeSpan.FromSeconds((double)(windowStartFrame + seg.StartFrame) / TargetSampleRate);
-                var duration = TimeSpan.FromSeconds((double)seg.FrameCount / TargetSampleRate);
-                slices.Add(new AudioChunkSlice(
-                    Bytes: wavBytes,
-                    FileName: $"me-seg-{sliceSerial:D3}.wav",
-                    Format: "wav",
-                    MimeType: "audio/wav",
-                    Channels: 1,
-                    Offset: offset,
-                    ChannelRole: AudioChannelRole.LocalMic,
-                    Duration: duration));
-            }
-
-            foreach (var seg in SpeechSegmentDetector.DetectSegments(rightSpan, TargetSampleRate, maxSegmentSeconds: 25.0))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                sliceSerial++;
-                var wavBytes = BuildMono16WavBytes(rightSpan.Slice(seg.StartFrame, seg.FrameCount), TargetSampleRate);
-                var offset = TimeSpan.FromSeconds((double)(windowStartFrame + seg.StartFrame) / TargetSampleRate);
-                var duration = TimeSpan.FromSeconds((double)seg.FrameCount / TargetSampleRate);
-                slices.Add(new AudioChunkSlice(
-                    Bytes: wavBytes,
-                    FileName: $"remote-seg-{sliceSerial:D3}.wav",
-                    Format: "wav",
-                    MimeType: "audio/wav",
-                    Channels: 1,
-                    Offset: offset,
-                    ChannelRole: AudioChannelRole.RemoteSpeaker,
-                    Duration: duration));
-            }
-
-            if (framesInWindow < windowMaxFrames)
-            {
-                break;
-            }
-        }
-
-        if (slices.Count == 0)
-        {
-            return null;
-        }
-
-        slices.Sort((a, b) =>
-        {
-            var cmp = a.Offset.CompareTo(b.Offset);
-            if (cmp != 0) return cmp;
-            return a.ChannelRole.CompareTo(b.ChannelRole);
-        });
-        return slices;
-    }
-
-    private static List<AudioChunkSlice>? PrepareHexLocalSegmentedMonoSlices(
-        string filePath,
-        CancellationToken cancellationToken)
-    {
-        EnsureMediaFoundation();
-        using var reader = CreateAudioReader(filePath)
-            ?? throw new InvalidOperationException("Unable to decode audio file for local segmentation.");
-
-        var mono = CreateMonoSampleProvider(reader.ToSampleProvider());
-        ISampleProvider resampled = mono.WaveFormat.SampleRate != TargetSampleRate
-            ? new WdlResamplingSampleProvider(mono, TargetSampleRate)
-            : mono;
-
-        const int windowSeconds = 300;
-        var windowMaxFrames = TargetSampleRate * windowSeconds;
-        var monoWindow = new float[windowMaxFrames];
-
-        var slices = new List<AudioChunkSlice>();
-        long totalFramesRead = 0;
-        var sliceSerial = 0;
-
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var windowStartFrame = totalFramesRead;
-            var framesInWindow = 0;
-
-            while (framesInWindow < windowMaxFrames)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var wantFrames = Math.Min(4096, windowMaxFrames - framesInWindow);
-                var readFrames = resampled.Read(monoWindow, framesInWindow, wantFrames);
-                if (readFrames <= 0)
-                {
-                    break;
-                }
-
-                framesInWindow += readFrames;
-                totalFramesRead += readFrames;
-            }
-
-            if (framesInWindow == 0)
-            {
-                break;
-            }
-
-            var span = monoWindow.AsSpan(0, framesInWindow);
-            foreach (var seg in SpeechSegmentDetector.DetectSegments(span, TargetSampleRate, maxSegmentSeconds: 30.0))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                sliceSerial++;
-                var wavBytes = BuildMono16WavBytes(span.Slice(seg.StartFrame, seg.FrameCount), TargetSampleRate);
-                var offset = TimeSpan.FromSeconds((double)(windowStartFrame + seg.StartFrame) / TargetSampleRate);
-                var duration = TimeSpan.FromSeconds((double)seg.FrameCount / TargetSampleRate);
-                slices.Add(new AudioChunkSlice(
-                    Bytes: wavBytes,
-                    FileName: $"seg-{sliceSerial:D3}.wav",
-                    Format: "wav",
-                    MimeType: "audio/wav",
-                    Channels: 1,
-                    Offset: offset,
-                    ChannelRole: AudioChannelRole.Mixed,
-                    Duration: duration));
-            }
-
-            if (framesInWindow < windowMaxFrames)
-            {
-                break;
-            }
-        }
-
-        return slices.Count > 0 ? slices : null;
-    }
-
-    internal static byte[] BuildMono16WavBytes(ReadOnlySpan<float> monoSamples, int sampleRate)
-    {
-        var dataSize = monoSamples.Length * 2;
-        var wav = new byte[44 + dataSize];
-        var span = wav.AsSpan();
-
-        // RIFF header
-        span[0] = (byte)'R';
-        span[1] = (byte)'I';
-        span[2] = (byte)'F';
-        span[3] = (byte)'F';
-        BinaryPrimitives.WriteInt32LittleEndian(span[4..8], 36 + dataSize);
-        span[8] = (byte)'W';
-        span[9] = (byte)'A';
-        span[10] = (byte)'V';
-        span[11] = (byte)'E';
-
-        // fmt chunk
-        span[12] = (byte)'f';
-        span[13] = (byte)'m';
-        span[14] = (byte)'t';
-        span[15] = (byte)' ';
-        BinaryPrimitives.WriteInt32LittleEndian(span[16..20], 16);
-        BinaryPrimitives.WriteInt16LittleEndian(span[20..22], 1); // PCM
-        BinaryPrimitives.WriteInt16LittleEndian(span[22..24], 1); // Mono
-        BinaryPrimitives.WriteInt32LittleEndian(span[24..28], sampleRate);
-        BinaryPrimitives.WriteInt32LittleEndian(span[28..32], sampleRate * 2);
-        BinaryPrimitives.WriteInt16LittleEndian(span[32..34], 2);
-        BinaryPrimitives.WriteInt16LittleEndian(span[34..36], 16);
-
-        // data chunk
-        span[36] = (byte)'d';
-        span[37] = (byte)'a';
-        span[38] = (byte)'t';
-        span[39] = (byte)'a';
-        BinaryPrimitives.WriteInt32LittleEndian(span[40..44], dataSize);
-
-        for (var i = 0; i < monoSamples.Length; i++)
-        {
-            var clamped = Math.Clamp(monoSamples[i], -1f, 1f);
-            var pcm = (short)Math.Clamp((int)MathF.Round(clamped * short.MaxValue), short.MinValue, short.MaxValue);
-            BinaryPrimitives.WriteInt16LittleEndian(span.Slice(44 + i * 2, 2), pcm);
-        }
-
-        return wav;
     }
 
     private void StartSpeakerCapture(long expectedGeneration, MMDevice? preselectedDevice)

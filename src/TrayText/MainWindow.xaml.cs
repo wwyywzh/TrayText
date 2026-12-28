@@ -1032,6 +1032,7 @@ public partial class MainWindow : Window
         {
             OcrProvider.Mistral => "Mistral",
             OcrProvider.OpenRouter => "OpenRouter",
+            OcrProvider.RapidOcrLocal => "RapidOCR",
             _ => "OCR"
         };
         var model = _settings.ResolveEffectiveOcrModel();
@@ -1046,8 +1047,6 @@ public partial class MainWindow : Window
             SttProvider.Mistral => "Mistral",
             SttProvider.Xai => "xAI",
             SttProvider.OpenRouter => "OpenRouter",
-            SttProvider.Magpie => "Magpie",
-            SttProvider.HexLocal => "Hex",
             _ => "STT"
         };
         var model = _settings.ResolveEffectiveSttModel();
@@ -1178,9 +1177,6 @@ public partial class MainWindow : Window
                 && _settings.SttLocalChannelSplit
                 && _settings.SttProvider != SttProvider.Deepgram
                 && attachedAudio is { EffectiveDualRoleStereo: true };
-            var sttPrefersWav = AudioTranscriptionClient.RequiresWavUpload(
-                _settings.SttProvider,
-                _settings.ResolveEffectiveSttModel());
 
             if (isPureSttAction)
             {
@@ -1191,8 +1187,7 @@ public partial class MainWindow : Window
                 SetStatus(L.Format("Main.RunningSttStep", GetActiveSttDisplayLabel()), isBusy: true);
                 var slices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(
                     attachedAudio!, _settings.SttProvider, ct,
-                    splitStereoChannels: shouldSplitChannels,
-                    preferWav: sttPrefersWav);
+                    splitStereoChannels: shouldSplitChannels);
                 var transcript = await _sttClient.TranscribeSlicesAsync(
                     _settings,
                     slices,
@@ -1211,8 +1206,7 @@ public partial class MainWindow : Window
                     SetStatus(L.Format("Main.RunningSttStep", GetActiveSttDisplayLabel()), isBusy: true);
                     var slices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(
                         attachedAudio!, _settings.SttProvider, ct,
-                        splitStereoChannels: shouldSplitChannels,
-                        preferWav: sttPrefersWav);
+                        splitStereoChannels: shouldSplitChannels);
                     transcript = await _sttClient.TranscribeSlicesAsync(
                         _settings,
                         slices,

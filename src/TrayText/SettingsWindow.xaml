@@ -266,7 +266,7 @@
 
                                 <TextBlock x:Name="OcrApiKeyLabel" Grid.Row="1" Grid.Column="0" VerticalAlignment="Center"
                                            Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,8,12" />
-                                <Grid Grid.Row="1" Grid.Column="1" Margin="0,0,0,12">
+                                <Grid x:Name="OcrApiKeyPanel" Grid.Row="1" Grid.Column="1" Margin="0,0,0,12">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
@@ -287,12 +287,18 @@
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <ComboBox x:Name="OcrModelComboBox" Grid.Column="0" IsEditable="True"
                                               Height="34" VerticalContentAlignment="Center" FontSize="13.5"
                                               SelectionChanged="OcrModelComboBox_SelectionChanged"
                                               TextBoxBase.TextChanged="OcrEndpointInput_Changed" />
-                                    <Button x:Name="TestOcrConnectionButton" Grid.Column="1"
+                                    <Button x:Name="DownloadOcrEngineButton" Grid.Column="1"
+                                            Style="{StaticResource GhostButtonStyle}"
+                                            Margin="8,0,0,0"
+                                            Visibility="Collapsed"
+                                            Click="DownloadOcrEngineButton_Click" />
+                                    <Button x:Name="TestOcrConnectionButton" Grid.Column="2"
                                             Style="{StaticResource ActionButtonStyle}"
                                             Margin="8,0,0,0"
                                             Click="TestOcrConnectionButton_Click" />

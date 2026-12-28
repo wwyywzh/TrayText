@@ -69,6 +69,29 @@ public sealed class SettingsService
                 cfg.ApiKey = CredentialProtector.Unprotect(cfg.EncryptedApiKey);
                 cfg.CachedModels = AppSettings.NormalizeCachedModels(cfg.CachedModels);
             }
+
+            // 若旧配置中的 SttProvider / OcrProvider 是已移除或无效的枚举值，已由转换器回退到默认服务商；
+            // 此时需用目标服务商的配置（或默认值）重新水合顶层字段，避免旧服务商的 URL/Key 污染并覆盖默认服务商配置。
+            if (WasEnumPropertyFallback<SttProvider>(json, nameof(AppSettings.SttProvider)))
+            {
+                var hydratedStt = settings.GetSttProviderConfig(settings.SttProvider);
+                settings.SttBaseUrl = hydratedStt.BaseUrl;
+                settings.SttApiKey = hydratedStt.ApiKey;
+                settings.EncryptedSttApiKey = hydratedStt.EncryptedApiKey;
+                settings.SttModel = hydratedStt.Model;
+                settings.SttCachedModels = AppSettings.NormalizeCachedModels(hydratedStt.CachedModels);
+            }
+
+            if (WasEnumPropertyFallback<OcrProvider>(json, nameof(AppSettings.OcrProvider)))
+            {
+                var hydratedOcr = settings.GetOcrProviderConfig(settings.OcrProvider);
+                settings.OcrBaseUrl = hydratedOcr.BaseUrl;
+                settings.OcrApiKey = hydratedOcr.ApiKey;
+                settings.EncryptedOcrApiKey = hydratedOcr.EncryptedApiKey;
+                settings.OcrModel = hydratedOcr.Model;
+                settings.OcrCachedModels = AppSettings.NormalizeCachedModels(hydratedOcr.CachedModels);
+            }
+
             settings.EnsureProfilesInitialized();
             settings.EnsureProviderConfigsInitialized();
             return settings;
@@ -87,6 +110,49 @@ public sealed class SettingsService
     }
 
     public string? LastLoadWarning { get; private set; }
+
+    private static bool WasEnumPropertyFallback<TEnum>(string json, string propertyName)
+        where TEnum : struct, Enum
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (!string.Equals(prop.Name, propertyName, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (prop.Value.ValueKind == JsonValueKind.String)
+                {
+                    var raw = prop.Value.GetString();
+                    return string.IsNullOrWhiteSpace(raw) ||
+                           !Enum.TryParse<TEnum>(raw, ignoreCase: true, out var parsed) ||
+                           !Enum.IsDefined(parsed);
+                }
+
+                if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out var num))
+                {
+                    var val = (TEnum)Enum.ToObject(typeof(TEnum), num);
+                    return !Enum.IsDefined(typeof(TEnum), val);
+                }
+
+                return true;
+            }
+        }
+        catch
+        {
+            // 上层已成功反序列化，此处仅作防御性检测
+        }
+
+        return false;
+    }
 
     private static string ReadAllTextWithRetry(string path)
     {

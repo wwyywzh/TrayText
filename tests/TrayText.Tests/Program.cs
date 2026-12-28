@@ -993,18 +993,20 @@ internal static class Program
                     AssertEqual(AppSettings.OpenRouterBaseUrl, ocrUrl.Text);
                     ocrPwd.Password = "ocr-openrouter-ui-222";
 
-                    // Switch OCR -> SameAsCurrent (0) -> Mistral (1) -> OpenRouter (2) -> Custom (3)
+                    // Switch OCR -> SameAsCurrent (0) -> Mistral (1) -> OpenRouter (2) -> RapidOcrLocal (3) -> Custom (4)
                     ocrCombo.SelectedIndex = 0;
                     ocrCombo.SelectedIndex = 1;
                     AssertEqual("ocr-mistral-ui-111", ocrPwd.Password, "Mistral OCR key must restore after switching via SameAsCurrent");
                     ocrCombo.SelectedIndex = 2;
                     AssertEqual("ocr-openrouter-ui-222", ocrPwd.Password, "OpenRouter OCR key must restore on switch");
                     ocrCombo.SelectedIndex = 3;
+                    AssertEqual(L.Get("Settings.OcrProviderRapidOcr"), ocrCombo.SelectedItem as string, "OCR index 3 must map to RapidOcrLocal");
+                    ocrCombo.SelectedIndex = 4;
                     AssertEqual(string.Empty, ocrPwd.Password, "Unconfigured Custom OCR must show empty key");
                     ocrUrl.Text = "https://ocr.internal.example/v1";
                     ocrPwd.Password = "ocr-custom-ui-333";
 
-                    // STT switching: Deepgram (0) -> Mistral (1) -> Xai (2) -> OpenRouter (3) -> back
+                    // STT switching: Deepgram (0) -> Mistral (1) -> Xai (2) -> OpenRouter (3) -> Custom (4)
                     AssertEqual(0, sttCombo.SelectedIndex);
                     AssertEqual("stt-deepgram-ui-111", sttPwd.Password);
                     sttCombo.SelectedIndex = 1;
@@ -1017,19 +1019,8 @@ internal static class Program
                     sttCombo.SelectedIndex = 3;
                     AssertEqual(string.Empty, sttPwd.Password, "Unconfigured OpenRouter STT must show empty key");
                     sttPwd.Password = "stt-openrouter-ui-444";
-                    sttCombo.SelectedIndex = 4; // Magpie
-                    var sttHint = (TextBlock)ppWin.FindName("SttProviderHintText");
-                    AssertEqual(L.Get("Settings.SttProviderMagpie"), sttCombo.SelectedItem as string, "STT index 4 must map to Magpie");
-                    AssertEqual(L.Get("Settings.SttHintMagpie"), sttHint.Text, "Magpie STT hint must be displayed");
-                    AssertEqual(string.Empty, sttPwd.Password, "Unconfigured Magpie STT must show empty key");
-                    AssertEqual(string.Empty, sttUrl.Text, "Unconfigured Magpie STT must show empty Base URL");
-                    sttUrl.Text = "https://magpie.example/v1";
-                    sttPwd.Password = "stt-magpie-key-271";
-                    sttCombo.SelectedIndex = 5; // HexLocal
-                    AssertEqual(L.Get("Settings.SttProviderHexLocal"), sttCombo.SelectedItem as string, "STT index 5 must map to HexLocal");
-                    AssertEqual(L.Get("Settings.SttHintHexLocal"), sttHint.Text, "HexLocal STT hint must be displayed");
-                    sttCombo.SelectedIndex = 6; // Custom
-                    AssertEqual(L.Get("Settings.SttProviderCustom"), sttCombo.SelectedItem as string, "STT index 6 must map to Custom");
+                    sttCombo.SelectedIndex = 4; // Custom
+                    AssertEqual(L.Get("Settings.SttProviderCustom"), sttCombo.SelectedItem as string, "STT index 4 must map to Custom");
                     AssertEqual(AppSettings.DefaultOpenAiBaseUrl, sttUrl.Text, "Unconfigured Custom STT must show default OpenAI-compatible Base URL");
                     AssertEqual(string.Empty, sttPwd.Password, "Unconfigured Custom STT must show empty key");
                     sttCombo.SelectedIndex = 0;
@@ -1038,9 +1029,6 @@ internal static class Program
                     AssertEqual("stt-mistral-ui-222", sttPwd.Password, "Mistral STT key must restore on switch");
                     sttCombo.SelectedIndex = 2;
                     AssertEqual("stt-xai-ui-333", sttPwd.Password, "xAI STT key must restore on switch");
-                    sttCombo.SelectedIndex = 4;
-                    AssertEqual("stt-magpie-key-271", sttPwd.Password, "Magpie STT key must restore on switch");
-                    AssertEqual("https://magpie.example/v1", sttUrl.Text, "Magpie STT Base URL must restore on switch");
                     sttCombo.SelectedIndex = 2;
 
                     var buildMethod = typeof(SettingsWindow).GetMethod("BuildSettingsFromControls", BindingFlags.NonPublic | BindingFlags.Instance)!;
@@ -1057,8 +1045,6 @@ internal static class Program
                     AssertEqual("stt-mistral-ui-222", verified.GetSttProviderConfig(SttProvider.Mistral).ApiKey);
                     AssertEqual("stt-xai-ui-333", verified.GetSttProviderConfig(SttProvider.Xai).ApiKey);
                     AssertEqual("stt-openrouter-ui-444", verified.GetSttProviderConfig(SttProvider.OpenRouter).ApiKey);
-                    AssertEqual("stt-magpie-key-271", verified.GetSttProviderConfig(SttProvider.Magpie).ApiKey);
-                    AssertEqual("https://magpie.example/v1", verified.GetSttProviderConfig(SttProvider.Magpie).BaseUrl);
                     AssertEqual(string.Empty, verified.GetSttProviderConfig(SttProvider.Custom).ApiKey);
 
                     var sttSplitCheck = (CheckBox)ppWin.FindName("SttLocalChannelSplitCheckBox");
@@ -2271,18 +2257,6 @@ internal static class Program
                 AudioTranscriptionClient.ResolveTranscriptionUrl(SttProvider.OpenRouter, AppSettings.OpenRouterBaseUrl, isEnglish: true));
             AssertEqual("https://openrouter.ai/api/v1/audio/transcriptions/models",
                 AudioTranscriptionClient.ResolveModelsUrl(SttProvider.OpenRouter, AppSettings.OpenRouterBaseUrl, isEnglish: true));
-            AssertEqual("https://gw.example/v1/audio/transcriptions",
-                AudioTranscriptionClient.ResolveTranscriptionUrl(SttProvider.Magpie, "https://gw.example/v1", isEnglish: true));
-            AssertEqual("https://gw.example/v1/models?kind=transcription",
-                AudioTranscriptionClient.ResolveModelsUrl(SttProvider.Magpie, "https://gw.example/v1", isEnglish: true));
-            AssertEqual("https://gw.example/v1/models?kind=transcription",
-                AudioTranscriptionClient.ResolveModelsUrl(SttProvider.Magpie, "https://gw.example/v1/audio/transcriptions", isEnglish: true));
-            AssertEqual("https://gw.example/v1/models?api-version=1&kind=transcription",
-                AudioTranscriptionClient.ResolveModelsUrl(SttProvider.Magpie, "https://gw.example/v1?api-version=1", isEnglish: true));
-            var magpieEmptyUrlThrew = false;
-            try { _ = AudioTranscriptionClient.ResolveTranscriptionUrl(SttProvider.Magpie, string.Empty, isEnglish: true); }
-            catch (OpenAiClientException) { magpieEmptyUrlThrew = true; }
-            AssertTrue(magpieEmptyUrlThrew, "Magpie must require an explicit Base URL");
 
             // C. STT DPAPI Settings persistence & Clone
             var tempCfg = Path.Combine(Path.GetTempPath(), "TrayTextSttCfg_" + Guid.NewGuid().ToString("N")[..8]);
@@ -2337,10 +2311,6 @@ internal static class Program
             string? orAuth = null;
             string? orReferer = null;
             string? orBody = null;
-            string? magpieAuth = null;
-            string? magpieBody = null;
-            string? magpieModelsAuth = null;
-            string? magpieModelsQuery = null;
 
             using var cts = new CancellationTokenSource();
             var serverTask = Task.Run(async () =>
@@ -2390,37 +2360,6 @@ internal static class Program
                     else if (path.EndsWith("/audio/transcriptions/models", StringComparison.OrdinalIgnoreCase))
                     {
                         var resp = """{"data":[{"id":"openai/gpt-transcribe"},{"id":"google/chirp-3"}]}""";
-                        var bytes = Encoding.UTF8.GetBytes(resp);
-                        ctx.Response.ContentType = "application/json";
-                        await ctx.Response.OutputStream.WriteAsync(bytes);
-                        ctx.Response.Close();
-                    }
-                    else if (path.EndsWith("/models", StringComparison.OrdinalIgnoreCase) &&
-                             ctx.Request.Url.Query.Contains("kind=transcription", StringComparison.OrdinalIgnoreCase))
-                    {
-                        magpieModelsAuth = ctx.Request.Headers["Authorization"];
-                        magpieModelsQuery = ctx.Request.Url.Query;
-
-                        var resp = """{"data":[{"id":"mistral/voxtral-mini-transcribe-3"},{"id":"workbuddy/workbuddy-transcribe"}]}""";
-                        var bytes = Encoding.UTF8.GetBytes(resp);
-                        ctx.Response.ContentType = "application/json";
-                        await ctx.Response.OutputStream.WriteAsync(bytes);
-                        ctx.Response.Close();
-                    }
-                    else if (path.Contains("/magpie/", StringComparison.OrdinalIgnoreCase) &&
-                             path.EndsWith("/audio/transcriptions", StringComparison.OrdinalIgnoreCase))
-                    {
-                        magpieAuth = ctx.Request.Headers["Authorization"];
-                        using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
-                        magpieBody = await sr.ReadToEndAsync();
-
-                        var resp = """
-                        {
-                          "segments": [
-                            { "start": 0.0, "end": 1.5, "speaker_id": "speaker_1", "text": "Magpie gateway transcript ok." }
-                          ]
-                        }
-                        """;
                         var bytes = Encoding.UTF8.GetBytes(resp);
                         ctx.Response.ContentType = "application/json";
                         await ctx.Response.OutputStream.WriteAsync(bytes);
@@ -2557,52 +2496,6 @@ internal static class Program
                 var orModels = await sttClient.TestConnectionAndListModelsAsync(orSettings, CancellationToken.None);
                 AssertTrue(orModels.Success && orModels.Models.Contains("openai/gpt-transcribe") && orModels.Models.Contains("google/chirp-3"),
                     "OpenRouter STT models test should return discovered STT models");
-
-                // 5. Magpie OpenAI-compatible aggregation gateway: /models?kind=transcription + Mistral-style multipart
-                var magpieSettings = new AppSettings
-                {
-                    ProxyMode = ProxyMode.Direct,
-                    UiLanguage = "en-US",
-                    SttProvider = SttProvider.Magpie,
-                    SttBaseUrl = $"http://127.0.0.1:{port}/magpie/v1",
-                    SttApiKey = "magpie-stt-key",
-                    SttModel = "mistral/voxtral-mini-transcribe-3",
-                    SttDiarize = true
-                };
-                var magpieText = await sttClient.TranscribeSlicesAsync(magpieSettings, [fakeM4a with { Offset = TimeSpan.Zero }], null, CancellationToken.None);
-                AssertEqual("Bearer magpie-stt-key", magpieAuth, "Magpie must use Bearer auth");
-                AssertTrue(magpieBody is not null &&
-                           magpieBody.Contains("mistral/voxtral-mini-transcribe-3", StringComparison.OrdinalIgnoreCase) &&
-                           IndexOfFormField(magpieBody, "model") >= 0,
-                    "Magpie multipart must include the selected model");
-                AssertTrue(magpieBody is not null &&
-                           IndexOfFormField(magpieBody, "diarize") >= 0 &&
-                           IndexOfFormField(magpieBody, "timestamp_granularities") >= 0 &&
-                           magpieBody.Contains("segment", StringComparison.OrdinalIgnoreCase),
-                    "Magpie multipart must request diarize=true and timestamp_granularities=segment");
-                AssertTrue(magpieBody is not null && IndexOfFormField(magpieBody, "file") >= 0,
-                    "Magpie multipart must include the audio file part");
-                AssertTrue(magpieBody is not null &&
-                           magpieBody.Contains("name=\"model\"", StringComparison.Ordinal) &&
-                           magpieBody.Contains("name=\"file\"", StringComparison.Ordinal),
-                    "Magpie multipart field names must be double-quoted for WorkBuddy's strict parser");
-                AssertTrue(magpieText.Contains("Magpie gateway transcript ok."), "Magpie transcript mismatch: " + magpieText);
-
-                AssertTrue(AudioTranscriptionClient.RequiresWavUpload(SttProvider.Magpie, "workbuddy/workbuddy-transcribe"),
-                    "Magpie WorkBuddy models must require WAV upload");
-                AssertTrue(!AudioTranscriptionClient.RequiresWavUpload(SttProvider.Magpie, "mistral/voxtral-mini-transcribe-3"),
-                    "Magpie Mistral models should keep native M4A upload");
-                AssertTrue(!AudioTranscriptionClient.RequiresWavUpload(SttProvider.Mistral, "workbuddy/workbuddy-transcribe"),
-                    "Non-Magpie providers must not force WAV upload");
-
-                var magpieModels = await sttClient.TestConnectionAndListModelsAsync(magpieSettings, CancellationToken.None);
-                AssertEqual("Bearer magpie-stt-key", magpieModelsAuth, "Magpie model discovery must use Bearer auth");
-                AssertTrue(magpieModelsQuery is not null && magpieModelsQuery.Contains("kind=transcription", StringComparison.OrdinalIgnoreCase),
-                    "Magpie model discovery must query kind=transcription");
-                AssertTrue(magpieModels.Success &&
-                           magpieModels.Models.Contains("mistral/voxtral-mini-transcribe-3") &&
-                           magpieModels.Models.Contains("workbuddy/workbuddy-transcribe"),
-                    "Magpie STT models test should return transcription models");
             }
             finally
             {
@@ -2919,19 +2812,19 @@ internal static class Program
                 AssertEqual(AudioChannelRole.LocalMic, bothSlices[0].ChannelRole);
                 AssertEqual(AudioChannelRole.RemoteSpeaker, bothSlices[1].ChannelRole);
 
-                // B2. Magpie WorkBuddy requires WAV slices (never AAC/M4A) and quoted multipart names
+                // B2. preferWav split keeps WAV slices (RIFF header)
                 var bothWavSlices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(
-                    bothAtt, SttProvider.Magpie, CancellationToken.None, splitStereoChannels: true, preferWav: true);
+                    bothAtt, SttProvider.Custom, CancellationToken.None, splitStereoChannels: true, preferWav: true);
                 AssertEqual(2, bothWavSlices.Count, "preferWav split must still produce both channel slices");
                 AssertTrue(bothWavSlices.All(s => s.Format == "wav" && s.MimeType == "audio/wav" &&
                                                   s.FileName.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)),
-                    "WorkBuddy split slices must stay WAV instead of AAC/M4A");
+                    "preferWav split slices must stay WAV instead of AAC/M4A");
                 AssertTrue(bothWavSlices.All(s => s.Bytes.Length > 44 && s.Bytes[0] == 'R' && s.Bytes[1] == 'I' &&
                                                   s.Bytes[2] == 'F' && s.Bytes[3] == 'F'),
-                    "WorkBuddy WAV slices must carry a RIFF header");
+                    "preferWav WAV slices must carry a RIFF header");
 
                 var directWavSlice = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(
-                    bothAtt, SttProvider.Magpie, CancellationToken.None, splitStereoChannels: false, preferWav: true);
+                    bothAtt, SttProvider.Custom, CancellationToken.None, splitStereoChannels: false, preferWav: true);
                 AssertEqual(1, directWavSlice.Count, "Non-split WAV upload must produce one slice");
                 AssertEqual("wav", directWavSlice[0].Format);
                 AssertEqual("audio/wav", directWavSlice[0].MimeType);
@@ -4318,10 +4211,10 @@ internal static class Program
                         BaseUrl = "https://api.openai.com/v1",
                         ApiKey = "key",
                         Model = "gpt-4o-mini",
-                        SttProvider = SttProvider.Magpie,
-                        SttBaseUrl = "https://magpie.example/v1",
+                        SttProvider = SttProvider.Mistral,
+                        SttBaseUrl = AppSettings.MistralBaseUrl,
                         SttApiKey = "stt-key",
-                        SttModel = "mistral/voxtral-mini-transcribe-3",
+                        SttModel = AppSettings.DefaultMistralSttModel,
                         HistoryMaxCount = 20,
                         UiLanguage = "en-US"
                     };
@@ -4533,294 +4426,377 @@ internal static class Program
             return Task.CompletedTask;
         });
 
-        // HexLocal STT: Settings, CLI Parsing, Mocked Dual-Channel Transcription & Bleed Suppression
-        await RunTest("HexLocal STT Provider, CLI Parsing & Dual-Channel Bleed Suppression", async () =>
+        // Legacy Removed STT Enum Fallback (Magpie / HexLocal in old settings.json must never corrupt or overwrite Deepgram config)
+        await RunTest("Legacy Removed STT Enum Values Gracefully Fall Back Without Corrupting Settings", () =>
         {
-            var settings = new AppSettings
-            {
-                SttProvider = SttProvider.HexLocal,
-                SttBaseUrl = string.Empty,
-                SttApiKey = string.Empty,
-                SttModel = string.Empty,
-                SttDiarize = true,
-                SttLocalChannelSplit = true,
-                SttSuppressBleed = true,
-                // Deliberately invalid custom proxy to confirm HexLocal never touches HTTP/proxy stack
-                ProxyMode = ProxyMode.Custom,
-                ProxyHost = "invalid proxy host ::::",
-                ProxyPort = 0
-            };
-            AssertTrue(!settings.NeedsSttSetup(), "HexLocal should not require Base URL, API key, or model to be pre-filled");
-            AssertEqual(string.Empty, AppSettings.GetDefaultSttBaseUrl(SttProvider.HexLocal));
-            AssertEqual(string.Empty, AppSettings.GetDefaultSttModel(SttProvider.HexLocal));
-
-            // Provider map roundtrip
-            settings.SttModel = "nemotron_3_5_asr";
-            settings.SttCachedModels = ["nemotron_3_5_asr", "qwen3_asr06_b"];
-            settings.SwitchSttProvider(SttProvider.Deepgram);
-            AssertEqual(SttProvider.Deepgram, settings.SttProvider);
-            settings.SwitchSttProvider(SttProvider.HexLocal);
-            AssertEqual("nemotron_3_5_asr", settings.SttModel, "Switching back to HexLocal should restore saved model");
-            AssertEqual(2, settings.SttCachedModels.Count, "Switching back to HexLocal should restore cached models");
-
-            // Model list JSON parsing (installed only, selected first)
-            const string modelListJson = """
-            {
-              "version": 6,
-              "status": "models",
-              "models": [
-                { "id": "parakeet_v3", "installed": false, "selected": false },
-                { "id": "qwen3_asr06_b", "installed": true, "selected": false },
-                { "id": "nemotron_3_5_asr", "installed": true, "selected": true }
-              ]
-            }
-            """;
-            var parsedModels = HexCliTranscriptionService.ParseInstalledModelsJson(modelListJson, out var parseErr);
-            AssertTrue(string.IsNullOrWhiteSpace(parseErr), "Valid model list JSON must not emit error");
-            AssertEqual(2, parsedModels.Count, "Only installed models should be returned");
-            AssertEqual("nemotron_3_5_asr", parsedModels[0], "Selected model should be placed first");
-            AssertEqual("qwen3_asr06_b", parsedModels[1]);
-
-            // Transcribe output parsing: transcript / no-speech / error
-            AssertEqual("你好，世界",
-                HexCliTranscriptionService.ParseTranscribeOutput(
-                    new HexCliCommandResult(0, """{"version":6,"status":"transcript","text":"  你好，世界  "}""", string.Empty),
-                    isEnglish: false));
-            AssertEqual(string.Empty,
-                HexCliTranscriptionService.ParseTranscribeOutput(
-                    new HexCliCommandResult(1, """{"version":6,"status":"error","code":"no-speech","message":"no speech was heard"}""", string.Empty),
-                    isEnglish: false),
-                "no-speech must return empty string without throwing");
-
-            var threwOnRealError = false;
-            try
-            {
-                _ = HexCliTranscriptionService.ParseTranscribeOutput(
-                    new HexCliCommandResult(1, """{"version":6,"status":"error","code":"model-missing","message":"model not installed"}""", string.Empty),
-                    isEnglish: true);
-            }
-            catch (OpenAiClientException ex)
-            {
-                threwOnRealError = ex.Message.Contains("model not installed", StringComparison.OrdinalIgnoreCase);
-            }
-            AssertTrue(threwOnRealError, "Real Hex CLI error must throw OpenAiClientException with details");
-
-            // Create a fake executable file so ResolveHexExecutableOrThrow succeeds deterministically in CI
-            var tempDir = Path.Combine(Path.GetTempPath(), $"TrayText-hex-test-{Guid.NewGuid():N}");
+            var tempDir = Path.Combine(Path.GetTempPath(), $"TrayText-legacy-enum-{Guid.NewGuid():N}");
             Directory.CreateDirectory(tempDir);
             try
             {
-                var fakeHexPath = Path.Combine(tempDir, "hex.com");
-                File.WriteAllText(fakeHexPath, "stub");
-                settings.SttBaseUrl = fakeHexPath;
+                var svc = new SettingsService(tempDir);
+                var encDeepgramKey = CredentialProtector.Protect("dg-real-secret-key");
+                var encMagpieKey = CredentialProtector.Protect("magpie-stale-key");
 
-                var capturedCalls = new List<IReadOnlyList<string>>();
-                var mockService = new HexCliTranscriptionService((exe, args, _, _) =>
+                // 1) Existing saved Deepgram config must be preserved and hydrated (never overwritten by Magpie/HexLocal)
+                foreach (var removedProvider in new[] { "HexLocal", "Magpie", "999", "-1", "UnknownFutureProvider" })
                 {
-                    AssertEqual(fakeHexPath, exe);
-                    capturedCalls.Add(args.ToArray());
-
-                    if (args.Count >= 2 && args[0] == "model" && args[1] == "list")
-                    {
-                        return Task.FromResult(new HexCliCommandResult(0, modelListJson, string.Empty));
-                    }
-
-                    if (args.Count >= 2 && args[0] == "transcribe")
-                    {
-                        var tempAudioPath = args[^1];
-                        AssertTrue(File.Exists(tempAudioPath), "Temp audio slice file must exist during hex transcribe invocation");
-                        var content = File.ReadAllBytes(tempAudioPath);
-                        var tag = Encoding.ASCII.GetString(content);
-                        return tag switch
+                    File.WriteAllText(
+                        svc.SettingsFilePath,
+                        $$"""
                         {
-                            "REMOTE1" => Task.FromResult(new HexCliCommandResult(0,
-                                """{"version":6,"status":"transcript","text":"我们今天先确认下季度的发布计划"}""", string.Empty)),
-                            "MIC_BLEED" => Task.FromResult(new HexCliCommandResult(0,
-                                """{"version":6,"status":"transcript","text":"我们今天先确认下季度的发布计划"}""", string.Empty)),
-                            "SILENT" => Task.FromResult(new HexCliCommandResult(1,
-                                """{"version":6,"status":"error","code":"no-speech","message":"no speech"}""", string.Empty)),
-                            "MIC_REAL" => Task.FromResult(new HexCliCommandResult(0,
-                                """{"version":6,"status":"transcript","text":"好的，我这边后端接口本周五可以冻结。"}""", string.Empty)),
-                            _ => Task.FromResult(new HexCliCommandResult(0, """{"version":6,"status":"transcript","text":""}""", string.Empty))
-                        };
-                    }
+                          "BaseUrl": "https://api.openai.com/v1",
+                          "Model": "gpt-4o",
+                          "SttProvider": "{{removedProvider}}",
+                          "SttBaseUrl": "https://magpie.example/v1",
+                          "EncryptedSttApiKey": "{{encMagpieKey}}",
+                          "SttModel": "mistral/voxtral-mini-transcribe-3",
+                          "SttProviderConfigs": {
+                            "Deepgram": {
+                              "BaseUrl": "https://api.deepgram.com/v1",
+                              "EncryptedApiKey": "{{encDeepgramKey}}",
+                              "Model": "nova-3",
+                              "CachedModels": ["nova-3", "nova-2"]
+                            }
+                          },
+                          "OcrProvider": "UnknownOldOcr",
+                          "OcrBaseUrl": "https://old-ocr.example/v1",
+                          "OcrModel": "old-model"
+                        }
+                        """);
+                    var loaded = svc.LoadSettings();
+                    AssertTrue(string.IsNullOrWhiteSpace(svc.LastLoadWarning),
+                        $"Removed provider '{removedProvider}' must not trigger corrupt-settings fallback: {svc.LastLoadWarning}");
+                    AssertEqual("gpt-4o", loaded.Model, "Existing user model must be preserved");
+                    AssertEqual(SttProvider.Deepgram, loaded.SttProvider, $"Removed SttProvider '{removedProvider}' should fall back to Deepgram");
+                    AssertEqual(AppSettings.DeepgramBaseUrl, loaded.SttBaseUrl, "Fallback must hydrate Deepgram BaseUrl instead of leaking Magpie URL");
+                    AssertEqual("dg-real-secret-key", loaded.SttApiKey, "Fallback must hydrate saved Deepgram API key");
+                    AssertEqual("nova-3", loaded.SttModel, "Fallback must hydrate saved Deepgram model");
+                    AssertEqual(OcrProvider.SameAsCurrent, loaded.OcrProvider, "Unknown OcrProvider should fall back to SameAsCurrent");
+                    AssertEqual(string.Empty, loaded.OcrBaseUrl, "Fallback to SameAsCurrent must clear stale OcrBaseUrl");
 
-                    throw new InvalidOperationException("Unexpected CLI invocation");
-                });
-
-                var client = new AudioTranscriptionClient(mockService);
-
-                // 1) Test connection & model discovery
-                var testResult = await client.TestConnectionAndListModelsAsync(settings, CancellationToken.None);
-                AssertTrue(testResult.Success, $"HexLocal test should succeed: {testResult.Message}");
-                AssertEqual(2, testResult.Models.Count);
-                AssertEqual("nemotron_3_5_asr", testResult.Models[0]);
-
-                // 2) Dual-channel timestamped slices with echo bleed + no-speech skip
-                var slices = new List<AudioChunkSlice>
-                {
-                    new(Encoding.ASCII.GetBytes("REMOTE1"), "r1.wav", "wav", "audio/wav", 1,
-                        TimeSpan.FromSeconds(2), AudioChannelRole.RemoteSpeaker, Duration: TimeSpan.FromSeconds(4)),
-                    new(Encoding.ASCII.GetBytes("MIC_BLEED"), "m1.wav", "wav", "audio/wav", 1,
-                        TimeSpan.FromSeconds(2.2), AudioChannelRole.LocalMic, Duration: TimeSpan.FromSeconds(3.8)),
-                    new(Encoding.ASCII.GetBytes("SILENT"), "m2.wav", "wav", "audio/wav", 1,
-                        TimeSpan.FromSeconds(7), AudioChannelRole.LocalMic, Duration: TimeSpan.FromSeconds(1)),
-                    new(Encoding.ASCII.GetBytes("MIC_REAL"), "m3.wav", "wav", "audio/wav", 1,
-                        TimeSpan.FromSeconds(9), AudioChannelRole.LocalMic, Duration: TimeSpan.FromSeconds(3.5))
-                };
-
-                var transcript = await client.TranscribeSlicesAsync(settings, slices, null, CancellationToken.None);
-                AssertTrue(transcript.Contains("[00:02] 对方: 我们今天先确认下季度的发布计划", StringComparison.Ordinal),
-                    $"Expected remote utterance with timestamp, got:\n{transcript}");
-                AssertTrue(transcript.Contains("[00:09] 我: 好的，我这边后端接口本周五可以冻结。", StringComparison.Ordinal),
-                    $"Expected local utterance with timestamp, got:\n{transcript}");
-                AssertTrue(!transcript.Contains("[00:02] 我:", StringComparison.Ordinal),
-                    $"Echo bleed on mic track should be suppressed, got:\n{transcript}");
-
-                // Confirm --model was passed when SttModel is set
-                var firstTranscribeArgs = capturedCalls.First(c => c[0] == "transcribe");
-                AssertTrue(firstTranscribeArgs.Contains("--model") && firstTranscribeArgs.Contains("nemotron_3_5_asr"),
-                    "Explicit SttModel should be forwarded via --model");
-
-                // Confirm --model is omitted when SttModel is blank
-                settings.SttModel = string.Empty;
-                capturedCalls.Clear();
-                var single = await client.TranscribeSingleSliceAsync(
-                    settings,
-                    new AudioChunkSlice(Encoding.ASCII.GetBytes("MIC_REAL"), "one.wav", "wav", "audio/wav", 1, TimeSpan.Zero),
-                    CancellationToken.None);
-                AssertEqual("好的，我这边后端接口本周五可以冻结。", single);
-                AssertTrue(!capturedCalls[0].Contains("--model"), "Blank SttModel should omit --model to use Hex default");
-            }
-            finally
-            {
-                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
-            }
-        });
-
-        // SpeechSegmentDetector & HexLocal Stereo Turn Slicing
-        await RunTest("SpeechSegmentDetector & HexLocal Segmented Stereo Slicing", async () =>
-        {
-            const int sr = 16000;
-
-            // 1) Pure silence -> 0 segments
-            var silence = new float[sr * 3];
-            AssertEqual(0, SpeechSegmentDetector.DetectSegments(silence, sr).Count, "Pure silence must yield 0 segments");
-
-            // 2) Two bursts separated by 1.5s silence -> 2 segments
-            var twoBursts = new float[sr * 6];
-            for (var i = sr / 2; i < sr * 2; i++) twoBursts[i] = 0.25f * MathF.Sin(2f * MathF.PI * 440f * i / sr);
-            for (var i = (int)(sr * 3.5); i < sr * 5; i++) twoBursts[i] = 0.25f * MathF.Sin(2f * MathF.PI * 520f * i / sr);
-            var segs = SpeechSegmentDetector.DetectSegments(twoBursts, sr);
-            AssertEqual(2, segs.Count, "Two speech bursts separated by 1.5s silence should produce 2 segments");
-            AssertTrue(segs[0].StartFrame < sr && segs[0].EndFrame >= sr * 2, "First segment bounds mismatch");
-            AssertTrue(segs[1].StartFrame < (int)(sr * 3.6) && segs[1].EndFrame >= sr * 5, "Second segment bounds mismatch");
-
-            // 3) Continuous 40s speech without pauses -> splits safely under maxSegmentSeconds
-            var longSpeech = new float[sr * 40];
-            for (var i = 0; i < longSpeech.Length; i++)
-            {
-                longSpeech[i] = 0.2f * MathF.Sin(2f * MathF.PI * 300f * i / sr);
-            }
-            var longSegs = SpeechSegmentDetector.DetectSegments(longSpeech, sr, maxSegmentSeconds: 15.0);
-            AssertTrue(longSegs.Count >= 3, $"40s continuous speech with 15s max should produce >=3 segments, got {longSegs.Count}");
-            foreach (var s in longSegs)
-            {
-                AssertTrue(s.FrameCount <= sr * 16, $"Segment exceeded max duration: {s.FrameCount / (double)sr:F2}s");
-            }
-
-            // 4) End-to-end stereo WAV slicing via MeetingAudioRecorder for HexLocal
-            var tempDir = Path.Combine(Path.GetTempPath(), $"TrayText-hex-slice-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(tempDir);
-            try
-            {
-                var stereoWav = Path.Combine(tempDir, "meeting.wav");
-                var leftSamples = new float[sr * 6];
-                var rightSamples = new float[sr * 6];
-                // Left (Me) speaks 0.5s..1.8s; Right (Remote) speaks 3.2s..4.8s
-                for (var i = (int)(sr * 0.5); i < (int)(sr * 1.8); i++) leftSamples[i] = 0.3f * MathF.Sin(2f * MathF.PI * 440f * i / sr);
-                for (var i = (int)(sr * 3.2); i < (int)(sr * 4.8); i++) rightSamples[i] = 0.3f * MathF.Sin(2f * MathF.PI * 660f * i / sr);
-
-                using (var writer = new NAudio.Wave.WaveFileWriter(stereoWav, new NAudio.Wave.WaveFormat(sr, 16, 2)))
-                {
-                    var interleaved = AudioStreamJoiner.InterleaveStereo16(leftSamples, rightSamples);
-                    writer.Write(interleaved, 0, interleaved.Length);
+                    // Saving immediately afterwards must NOT overwrite saved Deepgram config
+                    svc.SaveSettings(loaded);
+                    var reloaded = svc.LoadSettings();
+                    AssertEqual("dg-real-secret-key", reloaded.GetSttProviderConfig(SttProvider.Deepgram).ApiKey,
+                        "SaveSettings after fallback must preserve saved Deepgram key");
                 }
 
-                var attachment = new AudioAttachment(
-                    FilePath: stereoWav,
-                    DisplayName: "meeting.wav",
-                    Duration: TimeSpan.FromSeconds(6),
-                    ByteLength: new FileInfo(stereoWav).Length,
-                    Channels: 2,
-                    IsTemporaryRecording: true,
-                    IsDualRoleStereo: true);
-
-                var slices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(
-                    attachment,
-                    SttProvider.HexLocal,
-                    CancellationToken.None,
-                    splitStereoChannels: true);
-
-                AssertEqual(2, slices.Count, "Stereo meeting with 1 Me turn + 1 Remote turn should yield 2 slices");
-                AssertEqual(AudioChannelRole.LocalMic, slices[0].ChannelRole);
-                AssertEqual(AudioChannelRole.RemoteSpeaker, slices[1].ChannelRole);
-                AssertTrue(slices[0].Offset < slices[1].Offset, "Slices must be ordered chronologically");
-                AssertTrue(slices[0].Duration is { TotalSeconds: >= 1.0 and <= 2.5 },
-                    $"Unexpected Me slice duration: {slices[0].Duration}");
-                AssertTrue(slices[1].Duration is { TotalSeconds: >= 1.3 and <= 2.8 },
-                    $"Unexpected Remote slice duration: {slices[1].Duration}");
-                AssertEqual("wav", slices[0].Format);
-                AssertTrue(slices[0].Bytes.Length > 44 && slices[0].Bytes[0] == (byte)'R' && slices[0].Bytes[1] == (byte)'I',
-                    "Slice payload should be valid RIFF WAV");
+                // 2) Without existing Deepgram entry, fallback must reset top-level to clean Deepgram defaults (no Hex path leak)
+                // Also verify composite JSON tokens ({}, []), null, and out-of-range ints don't crash reader
+                File.WriteAllText(
+                    svc.SettingsFilePath,
+                    """
+                    {
+                      "BaseUrl": "https://api.openai.com/v1",
+                      "Model": "gpt-4o",
+                      "SttProvider": {"bad": [1, 2]},
+                      "SttBaseUrl": "C:\\Tools\\hex.com",
+                      "SttModel": "nemotron_3_5_asr",
+                      "OcrProvider": [99]
+                    }
+                    """);
+                var compositeLoaded = svc.LoadSettings();
+                AssertTrue(string.IsNullOrWhiteSpace(svc.LastLoadWarning), "Composite enum tokens must be skipped cleanly");
+                AssertEqual(SttProvider.Deepgram, compositeLoaded.SttProvider);
+                AssertEqual(AppSettings.DeepgramBaseUrl, compositeLoaded.SttBaseUrl, "Clean Deepgram default URL must replace stale Hex CLI path");
+                AssertEqual(AppSettings.DefaultDeepgramSttModel, compositeLoaded.SttModel);
+                AssertEqual(OcrProvider.SameAsCurrent, compositeLoaded.OcrProvider);
             }
             finally
             {
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
             }
+
+            return Task.CompletedTask;
         });
 
-        // SettingsWindow UI: HexLocal hides API key controls and shows CLI path label
-        await RunTest("SettingsWindow HexLocal STT Provider UI Toggle", async () =>
+        // RapidOCR Local Engine: Executable Discovery, Model Presets, Reading-Order Box Merge & Mocked OCR E2E
+        await RunTest("RapidOcrLocalService Discovery, Layout Merge & Mocked StreamImageOcrAsync", async () =>
+        {
+            var tempRoot = Path.Combine(Path.GetTempPath(), $"TrayText-rapidocr-test-{Guid.NewGuid():N}");
+            var nestedDir = Path.Combine(tempRoot, "ocr", "RapidOCR-json_v0.2.0");
+            var modelsDir = Path.Combine(nestedDir, "models");
+            Directory.CreateDirectory(modelsDir);
+            try
+            {
+                var fakeExe = Path.Combine(nestedDir, "RapidOCR-json.exe");
+                File.WriteAllText(fakeExe, "stub");
+                File.WriteAllText(Path.Combine(modelsDir, "ch_PP-OCRv4_det_infer.onnx"), "stub");
+                File.WriteAllText(Path.Combine(modelsDir, "ch_ppocr_mobile_v2.0_cls_infer.onnx"), "stub");
+                File.WriteAllText(Path.Combine(modelsDir, "ch_PP-OCRv4_rec_infer.onnx"), "stub");
+                File.WriteAllText(Path.Combine(modelsDir, "ppocr_keys_v1.txt"), "stub");
+                File.WriteAllText(Path.Combine(modelsDir, "ch_PP-OCRv3_det_infer.onnx"), "stub");
+                File.WriteAllText(Path.Combine(modelsDir, "en_PP-OCRv3_rec_infer.onnx"), "stub");
+                File.WriteAllText(Path.Combine(modelsDir, "en_dict.txt"), "stub");
+
+                // 1) Auto-discovery in nested Data\ocr\RapidOCR-json_v0.2.0\
+                var autoFound = RapidOcrLocalService.TryFindExecutable(string.Empty, appDataDir: tempRoot);
+                AssertEqual(Path.GetFullPath(fakeExe), autoFound, "Auto-discovery should locate nested RapidOCR-json.exe");
+                AssertEqual(Path.GetFullPath(fakeExe), RapidOcrLocalService.TryFindExecutable(nestedDir), "Directory path should resolve to exe");
+
+                // 2) Preset discovery & startup args
+                var presets = RapidOcrLocalService.DiscoverAvailableModelPresets(fakeExe);
+                AssertEqual(2, presets.Count, "Should detect ppocr-v4-zh and ppocr-v3-en");
+                AssertEqual("ppocr-v4-zh", presets[0]);
+                AssertEqual("ppocr-v3-en", presets[1]);
+
+                var v4Args = RapidOcrLocalService.BuildStartupArguments(fakeExe, "ppocr-v4-zh");
+                AssertTrue(v4Args.Contains("--ensureAscii=1"), "Must force ASCII JSON output");
+                AssertTrue(v4Args.Contains("--det=ch_PP-OCRv4_det_infer.onnx"), "v4 preset must pass v4 det model");
+                AssertTrue(v4Args.Contains("--rec=ch_PP-OCRv4_rec_infer.onnx"), "v4 preset must pass v4 rec model");
+
+                // 3) Reading-order box reconstruction (out-of-order boxes across 2 lines, CJK punctuation + Latin spacing)
+                const string mockOcrJson = """
+                {
+                  "code": 100,
+                  "data": [
+                    { "box": [[10, 50], [180, 50], [180, 72], [10, 72]], "score": 0.98, "text": "Second line" },
+                    { "box": [[95, 10], [190, 10], [190, 32], [95, 32]], "score": 0.99, "text": "世界" },
+                    { "box": [[10, 11], [90, 11], [90, 33], [10, 33]], "score": 0.99, "text": "你好，" },
+                    { "box": [[210, 10], [280, 10], [280, 32], [210, 32]], "score": 0.97, "text": "TrayText" }
+                  ]
+                }
+                """;
+                var formatted = RapidOcrLocalService.ParseAndFormatOcrResponse(mockOcrJson, isEnglish: false);
+                var expectedFormatted = $"你好，世界 TrayText{Environment.NewLine}Second line";
+                AssertEqual(expectedFormatted, formatted, "OCR boxes must sort into reading order with natural CJK/punctuation/Latin spacing");
+
+                // code 101 -> empty string
+                AssertEqual(string.Empty,
+                    RapidOcrLocalService.ParseAndFormatOcrResponse("""{"code":101,"data":"No text found in image."}""", isEnglish: true));
+
+                // code 200 -> throws OpenAiClientException
+                var threwOn200 = false;
+                try { _ = RapidOcrLocalService.ParseAndFormatOcrResponse("""{"code":200,"data":"Image path does not exist."}""", isEnglish: true); }
+                catch (OpenAiClientException ex) { threwOn200 = ex.Message.Contains("200", StringComparison.Ordinal); }
+                AssertTrue(threwOn200, "Error code 200 must throw OpenAiClientException");
+
+                // Malformed JSON types must throw OpenAiClientException (never InvalidOperationException) or skip bad entries
+                var threwOnStringCode = false;
+                try { _ = RapidOcrLocalService.ParseAndFormatOcrResponse("""{"code":"100","data":[]}""", isEnglish: true); }
+                catch (OpenAiClientException) { threwOnStringCode = true; }
+                AssertTrue(threwOnStringCode, "Non-integer code must throw OpenAiClientException");
+                AssertEqual("ok",
+                    RapidOcrLocalService.ParseAndFormatOcrResponse(
+                        """{"code":100,"data":[{"text":123,"box":[[0,0],[10,0],[10,10],[0,10]]},{"text":"ok","box":[[0,20],[20,20],[20,30],[0,30]]}]}""",
+                        isEnglish: true),
+                    "Non-string text entry must be skipped safely");
+
+                // 3b) DownloadAndInstallEngineAsync SHA256 mismatch & HTTP 404 cleanup against local HttpListener
+                var dlPort = GetFreePort();
+                using (var dlServer = new HttpListener())
+                {
+                    dlServer.Prefixes.Add($"http://127.0.0.1:{dlPort}/");
+                    dlServer.Start();
+                    using var dlCts = new CancellationTokenSource();
+                    var dlTask = Task.Run(async () =>
+                    {
+                        while (!dlCts.IsCancellationRequested)
+                        {
+                            HttpListenerContext ctx;
+                            try { ctx = await dlServer.GetContextAsync(); }
+                            catch { break; }
+                            if (ctx.Request.Url!.AbsolutePath.EndsWith("/bad-sha.7z", StringComparison.Ordinal))
+                            {
+                                var payload = Encoding.UTF8.GetBytes("not-matching-sha");
+                                ctx.Response.ContentLength64 = payload.Length;
+                                await ctx.Response.OutputStream.WriteAsync(payload);
+                            }
+                            else
+                            {
+                                ctx.Response.StatusCode = 404;
+                            }
+                            ctx.Response.Close();
+                        }
+                    });
+
+                    try
+                    {
+                        using var dlSvc = new RapidOcrLocalService();
+                        var dlSettings = new AppSettings { ProxyMode = ProxyMode.Direct, UiLanguage = "en-US" };
+                        var dlDataDir = Path.Combine(tempRoot, "dl-verify");
+
+                        var shaFailed = false;
+                        try
+                        {
+                            await dlSvc.DownloadAndInstallEngineAsync(
+                                dlSettings, null, CancellationToken.None,
+                                appDataDir: dlDataDir,
+                                downloadUrlOverride: $"http://127.0.0.1:{dlPort}/bad-sha.7z",
+                                expectedSha256Override: new string('0', 64));
+                        }
+                        catch (OpenAiClientException ex)
+                        {
+                            shaFailed = ex.Message.Contains("SHA256", StringComparison.OrdinalIgnoreCase);
+                        }
+                        AssertTrue(shaFailed, "SHA256 mismatch must throw OpenAiClientException");
+                        AssertEqual(0, Directory.GetFiles(Path.Combine(dlDataDir, "ocr"), "*.part").Length,
+                            "Failed SHA256 download must clean up .part file");
+
+                        var http404Failed = false;
+                        try
+                        {
+                            await dlSvc.DownloadAndInstallEngineAsync(
+                                dlSettings, null, CancellationToken.None,
+                                appDataDir: dlDataDir,
+                                downloadUrlOverride: $"http://127.0.0.1:{dlPort}/missing.7z",
+                                expectedSha256Override: string.Empty);
+                        }
+                        catch (OpenAiClientException ex)
+                        {
+                            http404Failed = ex.Message.Contains("404", StringComparison.Ordinal);
+                        }
+                        AssertTrue(http404Failed, "HTTP 404 download must throw OpenAiClientException");
+                    }
+                    finally
+                    {
+                        dlCts.Cancel();
+                        dlServer.Stop();
+                        try { await dlTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+                    }
+                }
+
+                // 3c) Real child process daemon lifecycle: startup, reuse, idle auto-shutdown & concurrent Dispose safety
+                var stubCmd = Path.Combine(tempRoot, "rapid-stub.cmd");
+                File.WriteAllText(stubCmd,
+                    "@echo off\r\n" +
+                    "echo OCR init completed.\r\n" +
+                    ":loop\r\n" +
+                    "set /p line=\r\n" +
+                    "if errorlevel 1 exit /b 0\r\n" +
+                    "echo {\"code\":100,\"data\":[{\"box\":[[0,0],[40,0],[40,16],[0,16]],\"score\":0.99,\"text\":\"stub-ok\"}]}\r\n" +
+                    "goto loop\r\n");
+                var stubImg = new ImageInput(new byte[] { 1, 2, 3, 4 }, "image/png", "s.png", 10, 10);
+                using (var realSvc = new RapidOcrLocalService(idleTimeout: TimeSpan.FromMilliseconds(200)))
+                {
+                    var r1 = await realSvc.RecognizeImageAsync(stubCmd, null, stubImg, TimeSpan.FromSeconds(10), isEnglish: true, CancellationToken.None);
+                    var r2 = await realSvc.RecognizeImageAsync(stubCmd, null, stubImg, TimeSpan.FromSeconds(10), isEnglish: true, CancellationToken.None);
+                    AssertEqual("stub-ok", r1, "First real daemon call should succeed");
+                    AssertEqual("stub-ok", r2, "Second reused daemon call should succeed");
+                    // Let idle timer fire and dispose concurrently — must not throw ObjectDisposedException
+                    await Task.Delay(350);
+                    realSvc.Dispose();
+                }
+
+                // 4) End-to-end OpenAiCompatibleClient.StreamImageOcrAsync & TestOcrConnectionAndListModelsAsync with invalid proxy
+                string? capturedRequest = null;
+                IReadOnlyList<string>? capturedArgs = null;
+                var returnEmpty = false;
+                using var mockRapid = new RapidOcrLocalService((exe, args, reqLine, _, _) =>
+                {
+                    AssertEqual(Path.GetFullPath(fakeExe), exe);
+                    capturedArgs = args;
+                    capturedRequest = reqLine;
+                    return Task.FromResult(returnEmpty
+                        ? """{"code":101,"data":"No text found in image."}"""
+                        : mockOcrJson);
+                });
+                using var ai = new OpenAiCompatibleClient(mockRapid);
+                var settings = new AppSettings
+                {
+                    OcrProvider = OcrProvider.RapidOcrLocal,
+                    OcrBaseUrl = fakeExe,
+                    OcrModel = "ppocr-v4-zh",
+                    UiLanguage = "zh-CN",
+                    // Deliberately invalid proxy to confirm RapidOcrLocal never touches HTTP/proxy stack
+                    ProxyMode = ProxyMode.Custom,
+                    ProxyHost = "invalid proxy host ::::",
+                    ProxyPort = 0
+                };
+                AssertTrue(!settings.NeedsOcrSetup(), "RapidOcrLocal must not require BaseUrl/ApiKey setup prompt");
+
+                var testRes = await ai.TestOcrConnectionAndListModelsAsync(settings, CancellationToken.None);
+                AssertTrue(testRes.Success, $"RapidOcrLocal connection test should succeed: {testRes.Message}");
+                AssertEqual(2, testRes.Models.Count);
+                AssertEqual("ppocr-v4-zh", testRes.Models[0]);
+
+                var pngBytes = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+                var img = new ImageInput(pngBytes, "image/png", "sample.png", 100, 50);
+                var output = new StringBuilder();
+                await ai.StreamImageOcrAsync(settings, img, null, c => output.Append(c.AnswerDelta), CancellationToken.None);
+                AssertEqual(expectedFormatted, output.ToString());
+                AssertTrue(capturedRequest is not null && capturedRequest.Contains(Convert.ToBase64String(pngBytes), StringComparison.Ordinal),
+                    "RapidOCR request must send raw base64 image payload");
+                AssertTrue(capturedArgs is not null && capturedArgs.Contains("--rec=ch_PP-OCRv4_rec_infer.onnx"),
+                    "RapidOCR args should pass selected v4 rec model");
+
+                // Empty image (code 101) throws clear no-text exception
+                returnEmpty = true;
+                var threwNoText = false;
+                try
+                {
+                    await ai.StreamImageOcrAsync(settings, img, null, _ => { }, CancellationToken.None);
+                }
+                catch (OpenAiClientException ex)
+                {
+                    threwNoText = ex.Message.Contains("未在图片中识别到文字", StringComparison.Ordinal);
+                }
+                AssertTrue(threwNoText, "Blank image (code 101) should surface clear no-text message");
+            }
+            finally
+            {
+                if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true);
+            }
+        });
+
+        // SettingsWindow UI: RapidOcrLocal hides API Key, shows Download button, and STT list excludes Magpie & HexLocal
+        await RunTest("SettingsWindow RapidOcrLocal OCR UI Toggle & Clean STT Provider List", async () =>
         {
             await RunOnStaThread(() =>
             {
-                var settings = new AppSettings
-                {
-                    UiLanguage = "zh-CN",
-                    SttProvider = SttProvider.HexLocal,
-                    SttBaseUrl = string.Empty,
-                    SttModel = "nemotron_3_5_asr"
-                };
-                var tempDir = Path.Combine(Path.GetTempPath(), $"TrayText-hex-ui-{Guid.NewGuid():N}");
+                    var settings = new AppSettings
+                    {
+                        UiLanguage = "zh-CN",
+                        OcrProvider = OcrProvider.RapidOcrLocal,
+                        OcrBaseUrl = string.Empty,
+                        OcrModel = AppSettings.DefaultRapidOcrModel,
+                        OcrCachedModels = ["ppocr-v4-zh", "ppocr-v3-en"]
+                    };
+                var tempDir = Path.Combine(Path.GetTempPath(), $"TrayText-rapidocr-ui-{Guid.NewGuid():N}");
                 Directory.CreateDirectory(tempDir);
+                using var ai = new OpenAiCompatibleClient();
                 var win = new SettingsWindow(
                     settings,
                     TextAction.CreateDefaults("zh-CN"),
-                    new OpenAiCompatibleClient(),
+                    ai,
                     new UpdateService(),
                     new HistoryService(tempDir),
-                    "1.0.22");
+                    "1.0.24");
                 try
                 {
-                    var sttBaseUrlLabel = (TextBlock)win.FindName("SttBaseUrlLabel")!;
-                    var sttApiKeyLabel = (TextBlock)win.FindName("SttApiKeyLabel")!;
-                    var sttApiKeyPanel = (FrameworkElement)win.FindName("SttApiKeyPanel")!;
-                    var sttSplitCheck = (CheckBox)win.FindName("SttLocalChannelSplitCheckBox")!;
-                    var sttProviderCombo = (ComboBox)win.FindName("SttProviderComboBox")!;
+                    var ocrCombo = (ComboBox)win.FindName("OcrProviderComboBox")!;
+                    var ocrDetail = (FrameworkElement)win.FindName("OcrDetailGrid")!;
+                    var ocrBaseLabel = (TextBlock)win.FindName("OcrBaseUrlLabel")!;
+                    var ocrKeyLabel = (TextBlock)win.FindName("OcrApiKeyLabel")!;
+                    var ocrKeyPanel = (FrameworkElement)win.FindName("OcrApiKeyPanel")!;
+                    var ocrDownloadBtn = (Button)win.FindName("DownloadOcrEngineButton")!;
+                    var ocrModelCombo = (ComboBox)win.FindName("OcrModelComboBox")!;
+                    var sttCombo = (ComboBox)win.FindName("SttProviderComboBox")!;
 
-                    AssertEqual(5, sttProviderCombo.SelectedIndex, "HexLocal should select index 5");
-                    AssertEqual(Visibility.Collapsed, sttApiKeyLabel.Visibility, "API Key label must be hidden for HexLocal");
-                    AssertEqual(Visibility.Collapsed, sttApiKeyPanel.Visibility, "API Key panel must be hidden for HexLocal");
-                    AssertEqual(Visibility.Visible, sttSplitCheck.Visibility, "Local channel split must remain visible for HexLocal");
-                    AssertTrue(sttBaseUrlLabel.Text.Contains("Hex", StringComparison.OrdinalIgnoreCase),
-                        $"Expected Hex CLI Path label, got '{sttBaseUrlLabel.Text}'");
+                    AssertEqual(3, ocrCombo.SelectedIndex, "RapidOcrLocal should select index 3");
+                    AssertEqual(Visibility.Visible, ocrDetail.Visibility);
+                    AssertEqual(Visibility.Collapsed, ocrKeyLabel.Visibility, "API Key label must be hidden for RapidOcrLocal");
+                    AssertEqual(Visibility.Collapsed, ocrKeyPanel.Visibility, "API Key panel must be hidden for RapidOcrLocal");
+                    AssertEqual(Visibility.Visible, ocrDownloadBtn.Visibility, "Download Engine button must be visible for RapidOcrLocal");
+                    AssertEqual(2, ocrModelCombo.Items.Count, "Discovered RapidOCR presets should not be padded with uninstalled presets");
+                    AssertTrue(ocrBaseLabel.Text.Contains("RapidOCR", StringComparison.OrdinalIgnoreCase),
+                        $"Expected RapidOCR path label, got '{ocrBaseLabel.Text}'");
 
-                    // Switch back to Deepgram -> API key controls visible again, split hidden
-                    sttProviderCombo.SelectedIndex = 0;
-                    AssertEqual(Visibility.Visible, sttApiKeyLabel.Visibility, "API Key label must reappear for Deepgram");
-                    AssertEqual(Visibility.Visible, sttApiKeyPanel.Visibility, "API Key panel must reappear for Deepgram");
-                    AssertEqual(Visibility.Collapsed, sttSplitCheck.Visibility, "Local channel split must hide for Deepgram");
+                    // Switch UI language while RapidOcrLocal is active -> labels stay localized as RapidOCR path
+                    var langCombo = (ComboBox)win.FindName("LanguageComboBox")!;
+                    langCombo.SelectedIndex = 1; // en-US
+                    AssertEqual("RapidOCR Path", ocrBaseLabel.Text, "English language switch must keep RapidOCR Path label");
+                    AssertEqual("Download Engine", ocrDownloadBtn.Content?.ToString(), "Download button must localize to English");
+                    langCombo.SelectedIndex = 0; // restore zh-CN
+
+                    // Switch to Mistral OCR -> API key controls reappear and Download button hides
+                    ocrCombo.SelectedIndex = 1;
+                    AssertEqual(Visibility.Visible, ocrKeyLabel.Visibility);
+                    AssertEqual(Visibility.Visible, ocrKeyPanel.Visibility);
+                    AssertEqual(Visibility.Collapsed, ocrDownloadBtn.Visibility);
+
+                    // Confirm STT dropdown only contains the 5 supported providers (no Magpie, no HexLocal)
+                    AssertEqual(5, sttCombo.Items.Count, "STT provider dropdown should contain exactly 5 items");
                 }
                 finally
                 {

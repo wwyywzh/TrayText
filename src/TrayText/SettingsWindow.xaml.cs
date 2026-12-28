@@ -24,7 +24,11 @@ public partial class SettingsWindow : Window
     private readonly AppFontSizePreset _originalFontSizePreset;
     private CancellationTokenSource? _testCts;
     private CancellationTokenSource? _ocrTestCts;
+    private CancellationTokenSource? _ocrDownloadCts;
     private CancellationTokenSource? _sttTestCts;
+    private bool _isTestingOcr;
+    private bool _isDownloadingOcrEngine;
+    private string _ocrDownloadStatusMessage = string.Empty;
     private CancellationTokenSource? _proxyTestCts;
     private CancellationTokenSource? _updateCts;
     private bool _suppressActionEditorEvents;
@@ -168,6 +172,7 @@ public partial class SettingsWindow : Window
         OcrApiKeyLabel.Text = L.Get("Settings.ApiKey");
         ShowOcrApiKeyToggle.Content = ShowOcrApiKeyToggle.IsChecked == true ? L.Get("Settings.Hide") : L.Get("Settings.Show");
         OcrModelLabel.Text = L.Get("Settings.OcrModel");
+        DownloadOcrEngineButton.Content = L.Get("Settings.OcrRapidDownload");
         TestOcrConnectionButton.Content = L.Get("Settings.TestAndFetch");
         PopulateOcrProviderComboBox(GetSelectedOcrProvider());
         UpdateOcrProviderUi();
@@ -184,7 +189,6 @@ public partial class SettingsWindow : Window
         SttSuppressBleedCheckBox.Content = L.Get("Settings.SttSuppressBleed");
         PopulateSttProviderComboBox(GetSelectedSttProvider());
         UpdateSttProviderUi();
-        UpdateSttResolvedUrlPreview();
 
         SectionProxyTitle.Text = L.Get("Settings.SectionProxy");
         ProxyDirectRadio.Content = L.Get("Settings.ProxyDirect");
@@ -1012,13 +1016,15 @@ public partial class SettingsWindow : Window
                 L.Get("Settings.OcrProviderSame"),
                 L.Get("Settings.OcrProviderMistral"),
                 L.Get("Settings.OcrProviderOpenRouter"),
+                L.Get("Settings.OcrProviderRapidOcr"),
                 L.Get("Settings.OcrProviderCustom")
             };
             OcrProviderComboBox.SelectedIndex = selected switch
             {
                 OcrProvider.Mistral => 1,
                 OcrProvider.OpenRouter => 2,
-                OcrProvider.Custom => 3,
+                OcrProvider.RapidOcrLocal => 3,
+                OcrProvider.Custom => 4,
                 _ => 0
             };
         }
@@ -1035,7 +1041,8 @@ public partial class SettingsWindow : Window
         {
             1 => OcrProvider.Mistral,
             2 => OcrProvider.OpenRouter,
-            3 => OcrProvider.Custom,
+            3 => OcrProvider.RapidOcrLocal,
+            4 => OcrProvider.Custom,
             _ => OcrProvider.SameAsCurrent
         };
     }
@@ -1126,13 +1133,37 @@ public partial class SettingsWindow : Window
         SaveFieldsIntoCurrentOcrProvider();
         _currentOcrProvider = nextProvider;
         LoadOcrProviderIntoFields(nextProvider);
-        OcrTestResultText.Visibility = Visibility.Collapsed;
+        if (nextProvider == OcrProvider.RapidOcrLocal && _isDownloadingOcrEngine && !string.IsNullOrEmpty(_ocrDownloadStatusMessage))
+        {
+            OcrTestResultText.Visibility = Visibility.Visible;
+            OcrTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+            OcrTestResultText.Text = _ocrDownloadStatusMessage;
+        }
+        else
+        {
+            OcrTestResultText.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void UpdateOcrActionButtonsState()
+    {
+        var isRapidLocal = GetSelectedOcrProvider() == OcrProvider.RapidOcrLocal;
+        if (TestOcrConnectionButton is not null)
+        {
+            TestOcrConnectionButton.IsEnabled = !_isTestingOcr && !(isRapidLocal && _isDownloadingOcrEngine);
+        }
+
+        if (DownloadOcrEngineButton is not null)
+        {
+            DownloadOcrEngineButton.IsEnabled = !_isDownloadingOcrEngine && !_isTestingOcr;
+        }
     }
 
     private void UpdateOcrProviderUi()
     {
         if (OcrDetailGrid is null || OcrProviderHintText is null) return;
         var provider = GetSelectedOcrProvider();
+        var isRapidLocal = provider == OcrProvider.RapidOcrLocal;
         OcrDetailGrid.Visibility = provider == OcrProvider.SameAsCurrent
             ? Visibility.Collapsed
             : Visibility.Visible;
@@ -1141,9 +1172,27 @@ public partial class SettingsWindow : Window
         {
             OcrProvider.Mistral => L.Get("Settings.OcrHintMistral"),
             OcrProvider.OpenRouter => L.Get("Settings.OcrHintOpenRouter"),
+            OcrProvider.RapidOcrLocal => L.Get("Settings.OcrHintRapidOcr"),
             OcrProvider.Custom => L.Get("Settings.OcrHintCustom"),
             _ => L.Get("Settings.OcrHintSame")
         };
+
+        if (OcrBaseUrlLabel is not null)
+        {
+            OcrBaseUrlLabel.Text = isRapidLocal
+                ? L.Get("Settings.OcrRapidEnginePath")
+                : L.Get("Settings.BaseUrl");
+        }
+
+        var apiKeyVis = isRapidLocal ? Visibility.Collapsed : Visibility.Visible;
+        if (OcrApiKeyLabel is not null) OcrApiKeyLabel.Visibility = apiKeyVis;
+        if (OcrApiKeyPanel is not null) OcrApiKeyPanel.Visibility = apiKeyVis;
+        if (DownloadOcrEngineButton is not null)
+        {
+            DownloadOcrEngineButton.Visibility = isRapidLocal ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        UpdateOcrActionButtonsState();
     }
 
     private void RefreshOcrModelComboBoxItems(OcrProvider provider)
@@ -1153,19 +1202,33 @@ public partial class SettingsWindow : Window
         var items = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var rec in AppSettings.GetRecommendedOcrModels(provider))
+        // RapidOcrLocal 已从磁盘探测出可用模型预设时，仅展示本机实际安装的预设，避免列出未安装项
+        if (provider == OcrProvider.RapidOcrLocal && _ocrCachedModels.Count > 0)
         {
-            if (seen.Add(rec))
+            foreach (var cached in _ocrCachedModels)
             {
-                items.Add(rec);
+                if (seen.Add(cached))
+                {
+                    items.Add(cached);
+                }
             }
         }
-
-        foreach (var cached in _ocrCachedModels)
+        else
         {
-            if (seen.Add(cached))
+            foreach (var rec in AppSettings.GetRecommendedOcrModels(provider))
             {
-                items.Add(cached);
+                if (seen.Add(rec))
+                {
+                    items.Add(rec);
+                }
+            }
+
+            foreach (var cached in _ocrCachedModels)
+            {
+                if (seen.Add(cached))
+                {
+                    items.Add(cached);
+                }
             }
         }
 
@@ -1195,6 +1258,23 @@ public partial class SettingsWindow : Window
         if (provider == OcrProvider.SameAsCurrent)
         {
             OcrResolvedUrlPreviewText.Text = string.Empty;
+            return;
+        }
+
+        if (provider == OcrProvider.RapidOcrLocal)
+        {
+            var detected = RapidOcrLocalService.TryFindExecutable(OcrBaseUrlTextBox.Text);
+            if (!string.IsNullOrWhiteSpace(detected))
+            {
+                OcrResolvedUrlPreviewText.Text = L.Format("Settings.OcrRapidDetected", detected);
+                OcrResolvedUrlPreviewText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+            }
+            else
+            {
+                OcrResolvedUrlPreviewText.Text = L.Get("Settings.OcrRapidNotFound");
+                OcrResolvedUrlPreviewText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+            }
+
             return;
         }
 
@@ -1237,14 +1317,20 @@ public partial class SettingsWindow : Window
 
     private async void TestOcrConnectionButton_Click(object sender, RoutedEventArgs e)
     {
+        var candidate = BuildSettingsFromControls();
+        var testedProvider = candidate.OcrProvider;
+        if (testedProvider == OcrProvider.RapidOcrLocal && _isDownloadingOcrEngine)
+        {
+            return;
+        }
+
         _ocrTestCts?.Cancel();
         _ocrTestCts?.Dispose();
         var currentCts = new CancellationTokenSource();
         _ocrTestCts = currentCts;
 
-        var candidate = BuildSettingsFromControls();
-        var testedProvider = candidate.OcrProvider;
-        TestOcrConnectionButton.IsEnabled = false;
+        _isTestingOcr = true;
+        UpdateOcrActionButtonsState();
         OcrTestResultText.Visibility = Visibility.Visible;
         OcrTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
         OcrTestResultText.Text = L.Get("Settings.Testing");
@@ -1259,6 +1345,7 @@ public partial class SettingsWindow : Window
 
             if (_currentOcrProvider == testedProvider)
             {
+                OcrTestResultText.Visibility = Visibility.Visible;
                 OcrTestResultText.Text = result.Message;
                 OcrTestResultText.SetResourceReference(
                     TextBlock.ForegroundProperty,
@@ -1297,6 +1384,7 @@ public partial class SettingsWindow : Window
         {
             if (ReferenceEquals(_ocrTestCts, currentCts) && _currentOcrProvider == testedProvider)
             {
+                OcrTestResultText.Visibility = Visibility.Visible;
                 OcrTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
                 OcrTestResultText.Text = ex.Message;
             }
@@ -1305,7 +1393,123 @@ public partial class SettingsWindow : Window
         {
             if (ReferenceEquals(_ocrTestCts, currentCts))
             {
-                TestOcrConnectionButton.IsEnabled = true;
+                _isTestingOcr = false;
+                UpdateOcrActionButtonsState();
+            }
+        }
+    }
+
+    private async void DownloadOcrEngineButton_Click(object sender, RoutedEventArgs e)
+    {
+        // 下载前先取消正在进行的 OCR 测试，防止并发启动进程占用待覆盖文件
+        _ocrTestCts?.Cancel();
+        _ocrTestCts?.Dispose();
+        _ocrTestCts = null;
+        _isTestingOcr = false;
+
+        _ocrDownloadCts?.Cancel();
+        _ocrDownloadCts?.Dispose();
+        var currentCts = new CancellationTokenSource();
+        _ocrDownloadCts = currentCts;
+
+        var candidate = BuildSettingsFromControls();
+        _isDownloadingOcrEngine = true;
+        _ocrDownloadStatusMessage = L.Get("Settings.OcrRapidDownloading");
+        UpdateOcrActionButtonsState();
+        OcrTestResultText.Visibility = Visibility.Visible;
+        OcrTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+        OcrTestResultText.Text = _ocrDownloadStatusMessage;
+
+        try
+        {
+            var installedExe = await _aiClient.RapidOcrService.DownloadAndInstallEngineAsync(
+                candidate,
+                msg => Dispatcher.BeginInvoke(() =>
+                {
+                    if (!ReferenceEquals(_ocrDownloadCts, currentCts)) return;
+                    _ocrDownloadStatusMessage = msg;
+                    if (_currentOcrProvider == OcrProvider.RapidOcrLocal)
+                    {
+                        OcrTestResultText.Visibility = Visibility.Visible;
+                        OcrTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+                        OcrTestResultText.Text = msg;
+                    }
+                }),
+                currentCts.Token);
+
+            if (!ReferenceEquals(_ocrDownloadCts, currentCts))
+            {
+                return;
+            }
+
+            var presets = AppSettings.NormalizeCachedModels(RapidOcrLocalService.DiscoverAvailableModelPresets(installedExe));
+            if (_currentOcrProvider == OcrProvider.RapidOcrLocal)
+            {
+                // 若此前手动输入了不存在的自定义路径，安装完成后自动清空以启用默认 Data\ocr 路径
+                if (!string.IsNullOrWhiteSpace(OcrBaseUrlTextBox.Text) &&
+                    RapidOcrLocalService.TryFindExecutable(OcrBaseUrlTextBox.Text) is null)
+                {
+                    OcrBaseUrlTextBox.Text = string.Empty;
+                }
+
+                var currentText = OcrModelComboBox.Text.Trim();
+                _ocrCachedModels = presets;
+                OcrModelComboBox.ItemsSource = _ocrCachedModels;
+                OcrModelComboBox.Text = string.IsNullOrWhiteSpace(currentText) && _ocrCachedModels.Count > 0
+                    ? _ocrCachedModels[0]
+                    : currentText;
+
+                SaveFieldsIntoCurrentOcrProvider();
+                UpdateOcrResolvedUrlPreview();
+                OcrTestResultText.Visibility = Visibility.Visible;
+                OcrTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "SuccessFgBrush");
+                OcrTestResultText.Text = L.Format("Settings.OcrRapidInstalled", installedExe);
+            }
+            else
+            {
+                if (!_editableOcrConfigs.TryGetValue(OcrProvider.RapidOcrLocal, out var targetCfg))
+                {
+                    targetCfg = new ProviderEndpointConfig
+                    {
+                        BaseUrl = string.Empty,
+                        Model = presets.Count > 0 ? presets[0] : AppSettings.DefaultRapidOcrModel
+                    };
+                    _editableOcrConfigs[OcrProvider.RapidOcrLocal] = targetCfg;
+                }
+
+                if (!string.IsNullOrWhiteSpace(targetCfg.BaseUrl) &&
+                    RapidOcrLocalService.TryFindExecutable(targetCfg.BaseUrl) is null)
+                {
+                    targetCfg.BaseUrl = string.Empty;
+                }
+
+                targetCfg.CachedModels = presets;
+                if (string.IsNullOrWhiteSpace(targetCfg.Model) && presets.Count > 0)
+                {
+                    targetCfg.Model = presets[0];
+                }
+            }
+        }
+        catch (OperationCanceledException) when (currentCts.IsCancellationRequested)
+        {
+            // 关闭窗口或重入取消
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(_ocrDownloadCts, currentCts) && _currentOcrProvider == OcrProvider.RapidOcrLocal)
+            {
+                OcrTestResultText.Visibility = Visibility.Visible;
+                OcrTestResultText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
+                OcrTestResultText.Text = ex.Message;
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_ocrDownloadCts, currentCts))
+            {
+                _isDownloadingOcrEngine = false;
+                _ocrDownloadStatusMessage = string.Empty;
+                UpdateOcrActionButtonsState();
             }
         }
     }
@@ -1324,8 +1528,6 @@ public partial class SettingsWindow : Window
                 L.Get("Settings.SttProviderMistral"),
                 L.Get("Settings.SttProviderXai"),
                 L.Get("Settings.SttProviderOpenRouter"),
-                L.Get("Settings.SttProviderMagpie"),
-                L.Get("Settings.SttProviderHexLocal"),
                 L.Get("Settings.SttProviderCustom")
             };
             SttProviderComboBox.SelectedIndex = selected switch
@@ -1333,9 +1535,7 @@ public partial class SettingsWindow : Window
                 SttProvider.Mistral => 1,
                 SttProvider.Xai => 2,
                 SttProvider.OpenRouter => 3,
-                SttProvider.Magpie => 4,
-                SttProvider.HexLocal => 5,
-                SttProvider.Custom => 6,
+                SttProvider.Custom => 4,
                 _ => 0
             };
         }
@@ -1353,9 +1553,7 @@ public partial class SettingsWindow : Window
             1 => SttProvider.Mistral,
             2 => SttProvider.Xai,
             3 => SttProvider.OpenRouter,
-            4 => SttProvider.Magpie,
-            5 => SttProvider.HexLocal,
-            6 => SttProvider.Custom,
+            4 => SttProvider.Custom,
             _ => SttProvider.Deepgram
         };
     }
@@ -1435,28 +1633,14 @@ public partial class SettingsWindow : Window
     {
         if (SttProviderHintText is null) return;
         var provider = GetSelectedSttProvider();
-        var isHexLocal = provider == SttProvider.HexLocal;
         SttProviderHintText.Text = provider switch
         {
             SttProvider.Mistral => L.Get("Settings.SttHintMistral"),
             SttProvider.Xai => L.Get("Settings.SttHintXai"),
             SttProvider.OpenRouter => L.Get("Settings.SttHintOpenRouter"),
-            SttProvider.Magpie => L.Get("Settings.SttHintMagpie"),
-            SttProvider.HexLocal => L.Get("Settings.SttHintHexLocal"),
             SttProvider.Custom => L.Get("Settings.SttHintCustom"),
             _ => L.Get("Settings.SttHintDeepgram")
         };
-
-        if (SttBaseUrlLabel is not null)
-        {
-            SttBaseUrlLabel.Text = isHexLocal
-                ? L.Get("Settings.SttHexCliPath")
-                : L.Get("Settings.BaseUrl");
-        }
-
-        var apiKeyVisibility = isHexLocal ? Visibility.Collapsed : Visibility.Visible;
-        if (SttApiKeyLabel is not null) SttApiKeyLabel.Visibility = apiKeyVisibility;
-        if (SttApiKeyPanel is not null) SttApiKeyPanel.Visibility = apiKeyVisibility;
 
         if (SttLocalChannelSplitCheckBox is not null)
         {
@@ -1512,23 +1696,6 @@ public partial class SettingsWindow : Window
     {
         if (SttResolvedUrlPreviewText is null) return;
         var provider = GetSelectedSttProvider();
-
-        if (provider == SttProvider.HexLocal)
-        {
-            var detected = HexCliTranscriptionService.TryFindHexExecutable(SttBaseUrlTextBox.Text);
-            if (!string.IsNullOrWhiteSpace(detected))
-            {
-                SttResolvedUrlPreviewText.Text = L.Format("Settings.SttHexCliDetected", detected);
-                SttResolvedUrlPreviewText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
-            }
-            else
-            {
-                SttResolvedUrlPreviewText.Text = L.Get("Settings.SttHexCliNotFound");
-                SttResolvedUrlPreviewText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorFgBrush");
-            }
-
-            return;
-        }
 
         try
         {
@@ -1819,7 +1986,30 @@ public partial class SettingsWindow : Window
             }
         }
 
-        if (candidate.OcrProvider != OcrProvider.SameAsCurrent)
+        if (candidate.OcrProvider == OcrProvider.RapidOcrLocal)
+        {
+            if (!string.IsNullOrWhiteSpace(candidate.OcrBaseUrl))
+            {
+                try
+                {
+                    _ = RapidOcrLocalService.ResolveExecutableOrThrow(candidate.OcrBaseUrl, L.IsEnglish);
+                }
+                catch (OpenAiClientException ex)
+                {
+                    SelectSection(SectionConnection);
+                    MessageBox.Show(this, ex.Message, L.Get("Settings.ValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(candidate.OcrModel))
+            {
+                candidate.OcrModel = AppSettings.GetDefaultOcrModel(OcrProvider.RapidOcrLocal);
+            }
+
+            candidate.SyncActiveOcrToProviderMap();
+        }
+        else if (candidate.OcrProvider != OcrProvider.SameAsCurrent)
         {
             var effectiveOcrUrl = candidate.ResolveEffectiveOcrBaseUrl();
             var effectiveOcrModel = candidate.ResolveEffectiveOcrModel();
@@ -1846,25 +2036,7 @@ public partial class SettingsWindow : Window
             candidate.SyncActiveOcrToProviderMap();
         }
 
-        if (candidate.SttProvider == SttProvider.HexLocal)
-        {
-            if (!string.IsNullOrWhiteSpace(candidate.SttBaseUrl))
-            {
-                try
-                {
-                    _ = HexCliTranscriptionService.ResolveHexExecutableOrThrow(candidate.SttBaseUrl, L.IsEnglish);
-                }
-                catch (OpenAiClientException ex)
-                {
-                    SelectSection(SectionConnection);
-                    MessageBox.Show(this, ex.Message, L.Get("Settings.ValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
-                }
-            }
-
-            candidate.SyncActiveSttToProviderMap();
-        }
-        else if (!string.IsNullOrWhiteSpace(candidate.SttBaseUrl) || !string.IsNullOrWhiteSpace(candidate.SttApiKey))
+        if (!string.IsNullOrWhiteSpace(candidate.SttBaseUrl) || !string.IsNullOrWhiteSpace(candidate.SttApiKey))
         {
             var effectiveSttUrl = candidate.ResolveEffectiveSttBaseUrl();
             try
@@ -2123,6 +2295,7 @@ public partial class SettingsWindow : Window
     {
         _testCts?.Cancel();
         _ocrTestCts?.Cancel();
+        _ocrDownloadCts?.Cancel();
         _sttTestCts?.Cancel();
         _proxyTestCts?.Cancel();
         _updateCts?.Cancel();
@@ -2145,6 +2318,9 @@ public partial class SettingsWindow : Window
         _ocrTestCts?.Cancel();
         _ocrTestCts?.Dispose();
         _ocrTestCts = null;
+        _ocrDownloadCts?.Cancel();
+        _ocrDownloadCts?.Dispose();
+        _ocrDownloadCts = null;
         _sttTestCts?.Cancel();
         _sttTestCts?.Dispose();
         _sttTestCts = null;

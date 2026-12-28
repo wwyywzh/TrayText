@@ -1,6 +1,48 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace TrayText.Core.Models;
+
+/// <summary>
+/// 兼容旧版或已移除枚举值的 JSON 转换器：反序列化遇到未知名称时优雅回退到枚举首项，避免配置文件损坏。
+/// </summary>
+public sealed class FallbackEnumJsonConverter<TEnum> : JsonConverter<TEnum>
+    where TEnum : struct, Enum
+{
+    public override TEnum Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            var raw = reader.GetString();
+            if (!string.IsNullOrWhiteSpace(raw) &&
+                Enum.TryParse<TEnum>(raw, ignoreCase: true, out var parsed) &&
+                Enum.IsDefined(parsed))
+            {
+                return parsed;
+            }
+
+            return default;
+        }
+
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out var num))
+        {
+            var val = (TEnum)Enum.ToObject(typeof(TEnum), num);
+            return Enum.IsDefined(typeof(TEnum), val) ? val : default;
+        }
+
+        if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+        {
+            reader.Skip();
+        }
+
+        return default;
+    }
+
+    public override void Write(Utf8JsonWriter writer, TEnum value, JsonSerializerOptions options)
+    {
+        writer.WriteStringValue(value.ToString());
+    }
+}
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum ProxyMode
@@ -46,24 +88,23 @@ public enum AppFontSizePreset
     ExtraLarge
 }
 
-[JsonConverter(typeof(JsonStringEnumConverter))]
+[JsonConverter(typeof(FallbackEnumJsonConverter<OcrProvider>))]
 public enum OcrProvider
 {
     SameAsCurrent,
     Mistral,
     OpenRouter,
+    RapidOcrLocal,
     Custom
 }
 
-[JsonConverter(typeof(JsonStringEnumConverter))]
+[JsonConverter(typeof(FallbackEnumJsonConverter<SttProvider>))]
 public enum SttProvider
 {
     Deepgram,
     Mistral,
     Xai,
     OpenRouter,
-    Magpie,
-    HexLocal,
     Custom
 }
 
@@ -102,11 +143,11 @@ public sealed class AppSettings
     public const string XaiBaseUrl = "https://api.x.ai/v1";
     public const string DefaultMistralOcrModel = "mistral-ocr-latest";
     public const string DefaultOpenRouterOcrModel = "google/gemini-2.5-flash";
+    public const string DefaultRapidOcrModel = "ppocr-v4-zh";
     public const string DefaultDeepgramSttModel = "nova-3";
     public const string DefaultMistralSttModel = "voxtral-mini-transcribe-3";
     public const string DefaultXaiSttModel = "grok-voice-transcribe-2.0";
     public const string DefaultOpenRouterSttModel = "openai/gpt-transcribe";
-    public const string DefaultMagpieSttModel = "mistral/voxtral-mini-transcribe-3";
     public const int MinHistoryMaxCount = 0;
     public const int MaxHistoryMaxCount = 20;
     public const int DefaultHistoryMaxCount = 20;
@@ -138,7 +179,7 @@ public sealed class AppSettings
     public string ActiveProfileId { get; set; } = string.Empty;
 
     /// <summary>
-    /// 独立的图片 OCR 服务商：可跟随当前 AI 模型，或使用内置 Mistral / OpenRouter / 自定义 OpenAI 兼容接口。
+    /// 独立的图片 OCR 服务商：可跟随当前 AI 模型，或使用内置 RapidOCR 本地离线引擎 / Mistral / OpenRouter / 自定义 OpenAI 兼容接口。
     /// </summary>
     public OcrProvider OcrProvider { get; set; } = OcrProvider.SameAsCurrent;
 
@@ -154,7 +195,7 @@ public sealed class AppSettings
     public List<string> OcrCachedModels { get; set; } = [];
 
     /// <summary>
-    /// 按 OCR 服务商（Mistral / OpenRouter / Custom）独立保存的配置与加密 API Key。
+    /// 按 OCR 服务商（Mistral / OpenRouter / RapidOcrLocal / Custom）独立保存的配置与加密 API Key。
     /// </summary>
     public Dictionary<string, ProviderEndpointConfig> OcrProviderConfigs { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -409,6 +450,7 @@ public sealed class AppSettings
     {
         OcrProvider.Mistral => MistralBaseUrl,
         OcrProvider.OpenRouter => OpenRouterBaseUrl,
+        OcrProvider.RapidOcrLocal => string.Empty,
         _ => string.Empty
     };
 
@@ -416,6 +458,7 @@ public sealed class AppSettings
     {
         OcrProvider.Mistral => DefaultMistralOcrModel,
         OcrProvider.OpenRouter => DefaultOpenRouterOcrModel,
+        OcrProvider.RapidOcrLocal => DefaultRapidOcrModel,
         _ => string.Empty
     };
 
@@ -428,6 +471,16 @@ public sealed class AppSettings
             "openai/gpt-4o-mini",
             "mistralai/mistral-small-3.2-24b-instruct",
             "qwen/qwen2.5-vl-72b-instruct"
+        ],
+        OcrProvider.RapidOcrLocal =>
+        [
+            DefaultRapidOcrModel,
+            "ppocr-v3-zh",
+            "ppocr-v3-en",
+            "ppocr-v3-ja",
+            "ppocr-v3-ko",
+            "ppocr-v3-zh-tw",
+            "ppocr-v3-ru"
         ],
         _ => []
     };
@@ -463,6 +516,11 @@ public sealed class AppSettings
             return NeedsInitialSetup();
         }
 
+        if (OcrProvider == OcrProvider.RapidOcrLocal)
+        {
+            return false;
+        }
+
         return string.IsNullOrWhiteSpace(ResolveEffectiveOcrBaseUrl()) ||
                string.IsNullOrWhiteSpace(ResolveEffectiveOcrModel());
     }
@@ -490,8 +548,6 @@ public sealed class AppSettings
         SttProvider.Mistral => MistralBaseUrl,
         SttProvider.Xai => XaiBaseUrl,
         SttProvider.OpenRouter => OpenRouterBaseUrl,
-        SttProvider.Magpie => string.Empty,
-        SttProvider.HexLocal => string.Empty,
         _ => DefaultOpenAiBaseUrl
     };
 
@@ -501,8 +557,6 @@ public sealed class AppSettings
         SttProvider.Mistral => DefaultMistralSttModel,
         SttProvider.Xai => DefaultXaiSttModel,
         SttProvider.OpenRouter => DefaultOpenRouterSttModel,
-        SttProvider.Magpie => DefaultMagpieSttModel,
-        SttProvider.HexLocal => string.Empty,
         _ => "whisper-1"
     };
 
@@ -512,8 +566,6 @@ public sealed class AppSettings
         SttProvider.Mistral => [DefaultMistralSttModel, "voxtral-mini-latest"],
         SttProvider.Xai => [DefaultXaiSttModel, "grok-stt"],
         SttProvider.OpenRouter => [DefaultOpenRouterSttModel, "openai/whisper-1", "cohere/transcribe-2", "google/chirp-3"],
-        SttProvider.Magpie => [DefaultMagpieSttModel, "mistral/voxtral-small-transcribe-3", "workbuddy/workbuddy-transcribe"],
-        SttProvider.HexLocal => [],
         _ => ["whisper-1", "gpt-4o-mini-transcribe", "gpt-4o-transcribe"]
     };
 
@@ -533,12 +585,6 @@ public sealed class AppSettings
 
     public bool NeedsSttSetup()
     {
-        // 本机 Hex CLI 支持自动检测 hex.com 路径与当前选中模型，无需必填 Base URL 或 API Key
-        if (SttProvider == SttProvider.HexLocal)
-        {
-            return false;
-        }
-
         if (string.IsNullOrWhiteSpace(ResolveEffectiveSttBaseUrl()) ||
             string.IsNullOrWhiteSpace(ResolveEffectiveSttModel()))
         {
