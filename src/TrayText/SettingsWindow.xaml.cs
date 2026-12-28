@@ -46,6 +46,12 @@ public partial class SettingsWindow : Window
     private SttProvider _currentSttProvider = SttProvider.Deepgram;
     private List<string> _sttCachedModels = [];
 
+    public const int SectionGeneral = 0;
+    public const int SectionActions = 1;
+    public const int SectionConnection = 2;
+    public const int SectionProxy = 3;
+    public const int SectionUpdates = 4;
+
     public AppSettings UpdatedSettings { get; private set; }
     public List<TextAction> UpdatedActions { get; private set; }
     public UpdateCheckResult? DiscoveredUpdate { get; private set; }
@@ -97,11 +103,11 @@ public partial class SettingsWindow : Window
 
     private void SelectSection(int index)
     {
-        NavConnectionRadio.IsChecked = index == 0;
-        NavProxyRadio.IsChecked = index == 1;
-        NavActionsRadio.IsChecked = index == 2;
-        NavGeneralRadio.IsChecked = index == 3;
-        NavUpdatesRadio.IsChecked = index == 4;
+        NavGeneralRadio.IsChecked = index == SectionGeneral;
+        NavActionsRadio.IsChecked = index == SectionActions;
+        NavConnectionRadio.IsChecked = index == SectionConnection;
+        NavProxyRadio.IsChecked = index == SectionProxy;
+        NavUpdatesRadio.IsChecked = index == SectionUpdates;
 
         UpdateVisiblePanel(index);
     }
@@ -117,11 +123,11 @@ public partial class SettingsWindow : Window
     private void UpdateVisiblePanel(int index)
     {
         if (PanelConnection is null) return;
-        PanelConnection.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
-        PanelProxy.Visibility = index == 1 ? Visibility.Visible : Visibility.Collapsed;
-        PanelActions.Visibility = index == 2 ? Visibility.Visible : Visibility.Collapsed;
-        PanelGeneral.Visibility = index == 3 ? Visibility.Visible : Visibility.Collapsed;
-        PanelUpdates.Visibility = index == 4 ? Visibility.Visible : Visibility.Collapsed;
+        PanelGeneral.Visibility = index == SectionGeneral ? Visibility.Visible : Visibility.Collapsed;
+        PanelActions.Visibility = index == SectionActions ? Visibility.Visible : Visibility.Collapsed;
+        PanelConnection.Visibility = index == SectionConnection ? Visibility.Visible : Visibility.Collapsed;
+        PanelProxy.Visibility = index == SectionProxy ? Visibility.Visible : Visibility.Collapsed;
+        PanelUpdates.Visibility = index == SectionUpdates ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void ApplyLocalization()
@@ -1746,7 +1752,7 @@ public partial class SettingsWindow : Window
         }
         catch (OpenAiClientException ex)
         {
-            SelectSection(0);
+            SelectSection(SectionConnection);
             MessageBox.Show(this, ex.Message, L.Get("Settings.ValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
@@ -1765,7 +1771,7 @@ public partial class SettingsWindow : Window
             }
             catch (OpenAiClientException ex)
             {
-                SelectSection(0);
+                SelectSection(SectionConnection);
                 _activeProfileId = profile.Id;
                 RefreshProfileComboBox(_activeProfileId);
                 var editable = _editableProfiles.FirstOrDefault(p => string.Equals(p.Id, profile.Id, StringComparison.OrdinalIgnoreCase));
@@ -1789,14 +1795,14 @@ public partial class SettingsWindow : Window
             }
             catch (OpenAiClientException ex)
             {
-                SelectSection(0);
+                SelectSection(SectionConnection);
                 MessageBox.Show(this, ex.Message, L.Get("Settings.ValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
             if (string.IsNullOrWhiteSpace(effectiveOcrModel))
             {
-                SelectSection(0);
+                SelectSection(SectionConnection);
                 MessageBox.Show(this, L.Get("Settings.OcrModelEmptyError"), L.Get("Settings.ValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
@@ -1815,7 +1821,7 @@ public partial class SettingsWindow : Window
             }
             catch (OpenAiClientException ex)
             {
-                SelectSection(0);
+                SelectSection(SectionConnection);
                 MessageBox.Show(this, ex.Message, L.Get("Settings.ValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
@@ -1836,7 +1842,7 @@ public partial class SettingsWindow : Window
             }
             catch (Exception ex)
             {
-                SelectSection(1);
+                SelectSection(SectionProxy);
                 MessageBox.Show(this, ex.Message, L.Get("Settings.ProxyValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
@@ -1845,7 +1851,7 @@ public partial class SettingsWindow : Window
         if (candidate.GlobalHotKeyEnabled &&
             !GlobalHotKeyManager.TryParseHotKey(candidate.GlobalHotKey, out _, out _))
         {
-            SelectSection(3);
+            SelectSection(SectionGeneral);
             MessageBox.Show(this, L.Get("Settings.HotKeyInvalid"), L.Get("Settings.HotKeyValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
@@ -1862,7 +1868,7 @@ public partial class SettingsWindow : Window
 
         if (cleanedActions.Count == 0)
         {
-            SelectSection(2);
+            SelectSection(SectionActions);
             MessageBox.Show(this, L.Get("Settings.ActionEmptyError"), L.Get("Settings.ActionValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }

@@ -589,7 +589,7 @@ internal static class Program
                     "Markdown FlowDocument FontSize must scale with preset");
                 ThemeService.ApplyFontSize(AppFontSizePreset.Normal);
 
-                var sw = new SettingsWindow(settings, actions, ai, updSvc, histSvc, "1.0.4", initialSectionIndex: 2);
+                var sw = new SettingsWindow(settings, actions, ai, updSvc, histSvc, "1.0.4", initialSectionIndex: SettingsWindow.SectionActions);
                 var swModelBox = (ComboBox)sw.FindName("ModelComboBox");
                 var swDisableThinking = (CheckBox)sw.FindName("DisableThinkingCheckBox");
                 AssertEqual(3, swModelBox.Items.Count, "SettingsWindow must restore cached model list without re-fetching");
@@ -686,7 +686,7 @@ internal static class Program
                     AssertEqual(0, mdRebuilds, "No-op theme/font re-apply must trigger 0 Markdown rebuilds");
 
                     // Opening and closing Settings without changes must also trigger 0 rebuilds
-                    var unchangedSw = new SettingsWindow(settings, actions, ai, updSvc, histSvc, "1.0.4", initialSectionIndex: 3);
+                    var unchangedSw = new SettingsWindow(settings, actions, ai, updSvc, histSvc, "1.0.4", initialSectionIndex: SettingsWindow.SectionGeneral);
                     unchangedSw.Close();
                     PumpDispatcher();
                     AssertEqual(0, mdRebuilds, "Closing Settings without changes must trigger 0 Markdown rebuilds");
@@ -4005,7 +4005,7 @@ internal static class Program
                     var updSvc = new UpdateService();
                     var histSvc = new HistoryService(tempDir);
 
-                    var sw = new SettingsWindow(settings, actions, ai, updSvc, histSvc, "1.0.17", initialSectionIndex: 1);
+                    var sw = new SettingsWindow(settings, actions, ai, updSvc, histSvc, "1.0.17", initialSectionIndex: SettingsWindow.SectionProxy);
                     var testProxyBtn = (Button)sw.FindName("TestProxyButton");
                     var proxyResultText = (TextBlock)sw.FindName("ProxyTestResultText");
                     AssertEqual("测试代理", testProxyBtn.Content?.ToString(), "TestProxyButton must localize in zh-CN");

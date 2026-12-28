@@ -39,22 +39,22 @@
                            Margin="10,0,0,12" />
 
                 <StackPanel Grid.Row="1">
-                    <RadioButton x:Name="NavConnectionRadio"
+                    <RadioButton x:Name="NavGeneralRadio"
                                  GroupName="SettingsNav"
                                  Style="{StaticResource SidebarNavRadioStyle}"
                                  Tag="0"
                                  Checked="NavRadio_Checked" />
-                    <RadioButton x:Name="NavProxyRadio"
+                    <RadioButton x:Name="NavActionsRadio"
                                  GroupName="SettingsNav"
                                  Style="{StaticResource SidebarNavRadioStyle}"
                                  Tag="1"
                                  Checked="NavRadio_Checked" />
-                    <RadioButton x:Name="NavActionsRadio"
+                    <RadioButton x:Name="NavConnectionRadio"
                                  GroupName="SettingsNav"
                                  Style="{StaticResource SidebarNavRadioStyle}"
                                  Tag="2"
                                  Checked="NavRadio_Checked" />
-                    <RadioButton x:Name="NavGeneralRadio"
+                    <RadioButton x:Name="NavProxyRadio"
                                  GroupName="SettingsNav"
                                  Style="{StaticResource SidebarNavRadioStyle}"
                                  Tag="3"
@@ -81,7 +81,7 @@
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <!-- Section 0: Connection & AI Model -->
+            <!-- Section 2: Connection & AI Model -->
             <ScrollViewer x:Name="PanelConnection" Grid.Row="0" VerticalScrollBarVisibility="Auto" Padding="0,0,4,0">
                 <StackPanel>
                     <TextBlock x:Name="HeadingConnectionText" FontSize="18" FontWeight="SemiBold"
@@ -414,7 +414,7 @@
                 </StackPanel>
             </ScrollViewer>
 
-            <!-- Section 1: Independent Proxy -->
+            <!-- Section 3: Independent Proxy -->
             <ScrollViewer x:Name="PanelProxy" Grid.Row="0" VerticalScrollBarVisibility="Auto" Visibility="Collapsed" Padding="0,0,4,0">
                 <StackPanel>
                     <TextBlock x:Name="HeadingProxyText" FontSize="18" FontWeight="SemiBold"
@@ -513,7 +513,7 @@
                 </StackPanel>
             </ScrollViewer>
 
-            <!-- Section 2: Text Actions & Prompts -->
+            <!-- Section 1: Text Actions & Prompts -->
             <Grid x:Name="PanelActions" Grid.Row="0" Visibility="Collapsed">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
@@ -638,7 +638,7 @@
                 </Grid>
             </Grid>
 
-            <!-- Section 3: Appearance, General & History -->
+            <!-- Section 0: Appearance, General & History -->
             <ScrollViewer x:Name="PanelGeneral" Grid.Row="0" VerticalScrollBarVisibility="Auto" Visibility="Collapsed" Padding="0,0,4,0">
                 <StackPanel>
                     <TextBlock x:Name="HeadingGeneralText" FontSize="18" FontWeight="SemiBold"

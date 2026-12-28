@@ -749,7 +749,7 @@ public partial class MainWindow : Window
 
             if (setupDialog.OpenFullSettingsRequested)
             {
-                OpenSettingsDialog(initialSectionIndex: 1);
+                OpenSettingsDialog(initialSectionIndex: SettingsWindow.SectionProxy);
                 return;
             }
 
@@ -964,7 +964,7 @@ public partial class MainWindow : Window
                 Style = (Style)FindResource("ActionPillButtonStyle"),
                 Margin = new Thickness(0, 0, 8, 6)
             };
-            hintBtn.Click += (_, _) => OpenSettingsDialog(initialSectionIndex: 2);
+            hintBtn.Click += (_, _) => OpenSettingsDialog(initialSectionIndex: SettingsWindow.SectionActions);
             ActionsWrapPanel.Children.Add(hintBtn);
             return;
         }
@@ -1082,14 +1082,14 @@ public partial class MainWindow : Window
         if (useAudioStt && _settings.NeedsSttSetup())
         {
             SetStatus(L.Get("Main.NeedSttConfig"), isError: true);
-            OpenSettingsDialog(initialSectionIndex: 0);
+            OpenSettingsDialog(initialSectionIndex: SettingsWindow.SectionConnection);
             return;
         }
 
         if (useDedicatedOcr && _settings.NeedsOcrSetup())
         {
             SetStatus(L.Get("Main.NeedOcrConfig"), isError: true);
-            OpenSettingsDialog(initialSectionIndex: 0);
+            OpenSettingsDialog(initialSectionIndex: SettingsWindow.SectionConnection);
             return;
         }
 
@@ -1106,7 +1106,7 @@ public partial class MainWindow : Window
             if (string.IsNullOrWhiteSpace(_settings.BaseUrl) || string.IsNullOrWhiteSpace(_settings.Model))
             {
                 SetStatus(L.Get("Main.NeedConfig"), isError: true);
-                OpenSettingsDialog(initialSectionIndex: 0);
+                OpenSettingsDialog(initialSectionIndex: SettingsWindow.SectionConnection);
                 return;
             }
         }
@@ -1555,7 +1555,7 @@ public partial class MainWindow : Window
 
     private void SwitchModelButton_Click(object sender, RoutedEventArgs e)
     {
-        OpenSettingsDialog(initialSectionIndex: 0);
+        OpenSettingsDialog(initialSectionIndex: SettingsWindow.SectionConnection);
     }
 
     private void DismissVisionWarningButton_Click(object sender, RoutedEventArgs e)
@@ -2555,7 +2555,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        OpenSettingsDialog(initialSectionIndex: 3);
+        OpenSettingsDialog(initialSectionIndex: SettingsWindow.SectionGeneral);
     }
 
     private static string FormatRelativeTime(DateTimeOffset utcTime)
@@ -2679,7 +2679,7 @@ public partial class MainWindow : Window
         {
             Header = L.Get("Main.QuickOpenSettings")
         };
-        openSettingsItem.Click += (_, _) => OpenSettingsDialog(initialSectionIndex: 0);
+        openSettingsItem.Click += (_, _) => OpenSettingsDialog(initialSectionIndex: SettingsWindow.SectionConnection);
         menu.Items.Add(openSettingsItem);
 
         menu.IsOpen = true;
@@ -3993,7 +3993,7 @@ public partial class MainWindow : Window
 
     private void SettingsButton_Click(object sender, RoutedEventArgs e)
     {
-        OpenSettingsDialog(initialSectionIndex: 0);
+        OpenSettingsDialog(initialSectionIndex: SettingsWindow.SectionConnection);
     }
 
     private void OpenSettingsDialog(int initialSectionIndex = 0)
