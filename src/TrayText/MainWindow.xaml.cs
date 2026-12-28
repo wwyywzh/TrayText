@@ -2956,6 +2956,7 @@ public partial class MainWindow : Window
         if (_lastReportedRecordingState != snapshot.State)
         {
             _lastReportedRecordingState = snapshot.State;
+            RefreshAudioPlaybackUi();
             RecordingStateChanged?.Invoke(this, snapshot.State);
         }
     }
@@ -3087,7 +3088,7 @@ public partial class MainWindow : Window
         var state = _audioPlayback.State;
         var isPlaying = state == AudioPlaybackState.Playing;
         var isPaused = state == AudioPlaybackState.Paused;
-        var canControl = !_isStoppingRecording;
+        var canControl = CanControlAudioPlayback(_isStoppingRecording, _audioRecorder.IsActive);
 
         PlayPauseAudioLabel.Text = isPlaying ? L.Get("Main.AudioPause") : L.Get("Main.AudioPlay");
         PlayPauseAudioButton.ToolTip = isPlaying
@@ -3145,9 +3146,14 @@ public partial class MainWindow : Window
         }
     }
 
+    internal static bool CanControlAudioPlayback(bool isStoppingRecording, bool isRecordingActive)
+        => !isStoppingRecording && !isRecordingActive;
+
     private void AudioPlaybackSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        if (_isUpdatingPlaybackSlider || _attachedAudio is null || _isStoppingRecording)
+        if (_isUpdatingPlaybackSlider ||
+            _attachedAudio is null ||
+            !CanControlAudioPlayback(_isStoppingRecording, _audioRecorder.IsActive))
         {
             return;
         }
@@ -3222,7 +3228,8 @@ public partial class MainWindow : Window
 
     private void PlayPauseAudioButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_attachedAudio is null || _isStoppingRecording)
+        if (_attachedAudio is null ||
+            !CanControlAudioPlayback(_isStoppingRecording, _audioRecorder.IsActive))
         {
             return;
         }

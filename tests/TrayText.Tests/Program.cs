@@ -4263,6 +4263,13 @@ internal static class Program
                     var slider = (Slider)win.FindName("AudioPlaybackSlider");
                     var timeText = (TextBlock)win.FindName("AudioPlaybackTimeText");
 
+                    AssertTrue(MainWindow.CanControlAudioPlayback(isStoppingRecording: false, isRecordingActive: false),
+                        "Playback must be controllable when idle");
+                    AssertTrue(!MainWindow.CanControlAudioPlayback(isStoppingRecording: false, isRecordingActive: true),
+                        "Playback must be blocked while meeting recording is active");
+                    AssertTrue(!MainWindow.CanControlAudioPlayback(isStoppingRecording: true, isRecordingActive: false),
+                        "Playback must be blocked while stopping recording");
+
                     win.SetAttachedAudio(new AudioAttachment(
                         audioFile,
                         "Playback Test.wav",
