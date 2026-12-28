@@ -2568,7 +2568,18 @@ internal static class Program
                     "Magpie multipart must request diarize=true and timestamp_granularities=segment");
                 AssertTrue(magpieBody is not null && IndexOfFormField(magpieBody, "file") >= 0,
                     "Magpie multipart must include the audio file part");
+                AssertTrue(magpieBody is not null &&
+                           magpieBody.Contains("name=\"model\"", StringComparison.Ordinal) &&
+                           magpieBody.Contains("name=\"file\"", StringComparison.Ordinal),
+                    "Magpie multipart field names must be double-quoted for WorkBuddy's strict parser");
                 AssertTrue(magpieText.Contains("Magpie gateway transcript ok."), "Magpie transcript mismatch: " + magpieText);
+
+                AssertTrue(AudioTranscriptionClient.RequiresWavUpload(SttProvider.Magpie, "workbuddy/workbuddy-transcribe"),
+                    "Magpie WorkBuddy models must require WAV upload");
+                AssertTrue(!AudioTranscriptionClient.RequiresWavUpload(SttProvider.Magpie, "mistral/voxtral-mini-transcribe-3"),
+                    "Magpie Mistral models should keep native M4A upload");
+                AssertTrue(!AudioTranscriptionClient.RequiresWavUpload(SttProvider.Mistral, "workbuddy/workbuddy-transcribe"),
+                    "Non-Magpie providers must not force WAV upload");
 
                 var magpieModels = await sttClient.TestConnectionAndListModelsAsync(magpieSettings, CancellationToken.None);
                 AssertEqual("Bearer magpie-stt-key", magpieModelsAuth, "Magpie model discovery must use Bearer auth");
@@ -2893,6 +2904,23 @@ internal static class Program
                 AssertEqual(2, bothSlices.Count, "Dual active stereo must split into 2 mono slices");
                 AssertEqual(AudioChannelRole.LocalMic, bothSlices[0].ChannelRole);
                 AssertEqual(AudioChannelRole.RemoteSpeaker, bothSlices[1].ChannelRole);
+
+                // B2. Magpie WorkBuddy requires WAV slices (never AAC/M4A) and quoted multipart names
+                var bothWavSlices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(
+                    bothAtt, SttProvider.Magpie, CancellationToken.None, splitStereoChannels: true, preferWav: true);
+                AssertEqual(2, bothWavSlices.Count, "preferWav split must still produce both channel slices");
+                AssertTrue(bothWavSlices.All(s => s.Format == "wav" && s.MimeType == "audio/wav" &&
+                                                  s.FileName.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)),
+                    "WorkBuddy split slices must stay WAV instead of AAC/M4A");
+                AssertTrue(bothWavSlices.All(s => s.Bytes.Length > 44 && s.Bytes[0] == 'R' && s.Bytes[1] == 'I' &&
+                                                  s.Bytes[2] == 'F' && s.Bytes[3] == 'F'),
+                    "WorkBuddy WAV slices must carry a RIFF header");
+
+                var directWavSlice = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(
+                    bothAtt, SttProvider.Magpie, CancellationToken.None, splitStereoChannels: false, preferWav: true);
+                AssertEqual(1, directWavSlice.Count, "Non-split WAV upload must produce one slice");
+                AssertEqual("wav", directWavSlice[0].Format);
+                AssertEqual("audio/wav", directWavSlice[0].MimeType);
 
                 // C. End-to-end mock HTTP Mistral split transcription + bleed suppression + OpenRouter flat-text labeling
                 var port = GetFreePort();

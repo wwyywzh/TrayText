@@ -29,6 +29,17 @@ public sealed class AudioTranscriptionClient
         _ => DefaultMaxMultipartChunkBytes
     };
 
+    /// <summary>
+    /// Magpie 的 WorkBuddy 上游只接受 WAV（M4A/MP3 会返回 502 ASR recognition failed），
+    /// 且其表单解析器要求 multipart 参数带引号。命中时转写前需强制转为 WAV 切片。
+    /// </summary>
+    public static bool RequiresWavUpload(SttProvider provider, string? model)
+    {
+        return provider == SttProvider.Magpie &&
+               !string.IsNullOrWhiteSpace(model) &&
+               model.Contains("workbuddy", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static string ResolveTranscriptionUrl(SttProvider provider, string? baseUrl, bool isEnglish = false)
     {
         var raw = (baseUrl ?? string.Empty).Trim();
@@ -536,6 +547,56 @@ public sealed class AudioTranscriptionClient
         return ParseGenericUtterances(body, slice.Offset, en, slice.ChannelRole);
     }
 
+    private static void AddMultipartField(MultipartFormDataContent form, string name, string value)
+    {
+        var content = new StringContent(value);
+        content.Headers.ContentDisposition = new ContentDispositionHeaderValue("form-data")
+        {
+            Name = QuoteContentDispositionValue(name)
+        };
+        form.Add(content);
+    }
+
+    private static void AddMultipartFile(
+        MultipartFormDataContent form,
+        string name,
+        byte[] bytes,
+        string fileName,
+        string mimeType)
+    {
+        var content = new ByteArrayContent(bytes);
+        content.Headers.ContentType = new MediaTypeHeaderValue(mimeType);
+        content.Headers.ContentDisposition = new ContentDispositionHeaderValue("form-data")
+        {
+            Name = QuoteContentDispositionValue(name),
+            FileName = QuoteContentDispositionValue(SanitizeAsciiFileName(fileName))
+        };
+        form.Add(content);
+    }
+
+    private static string SanitizeAsciiFileName(string? fileName)
+    {
+        var leaf = Path.GetFileName((fileName ?? string.Empty).Trim());
+        if (string.IsNullOrEmpty(leaf))
+        {
+            return "audio.wav";
+        }
+
+        var chars = leaf.Select(ch => ch is >= ' ' and <= '~' && ch != '"' && ch != '\\' ? ch : '_').ToArray();
+        var sanitized = new string(chars).Trim();
+        return sanitized.Length == 0 || sanitized.Trim('_', '.').Length == 0 ? "audio.wav" : sanitized;
+    }
+
+    private static string QuoteContentDispositionValue(string? value)
+    {
+        var sanitized = (value ?? string.Empty)
+            .Replace("\r", string.Empty)
+            .Replace("\n", string.Empty)
+            .Replace("\\", "\\\\")
+            .Replace("\"", "\\\"");
+        return $"\"{sanitized}\"";
+    }
+
     private static async Task<List<TranscriptUtterance>> TranscribeMistralAsync(
         HttpClient client,
         AppSettings settings,
@@ -552,19 +613,17 @@ public sealed class AudioTranscriptionClient
         while (true)
         {
             using var form = new MultipartFormDataContent();
-            form.Add(new StringContent(model), "model");
+            AddMultipartField(form, "model", model);
             if (tryDiarize)
             {
-                form.Add(new StringContent("true"), "diarize");
+                AddMultipartField(form, "diarize", "true");
             }
             if (tryTimestamps)
             {
-                form.Add(new StringContent("segment"), "timestamp_granularities");
+                AddMultipartField(form, "timestamp_granularities", "segment");
             }
 
-            var fileContent = new ByteArrayContent(slice.Bytes);
-            fileContent.Headers.ContentType = new MediaTypeHeaderValue(slice.MimeType);
-            form.Add(fileContent, "file", slice.FileName);
+            AddMultipartFile(form, "file", slice.Bytes, slice.FileName, slice.MimeType);
 
             using var req = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = form };
             ApplyAuthHeaders(req, SttProvider.Mistral, settings.SttApiKey);
@@ -612,15 +671,13 @@ public sealed class AudioTranscriptionClient
         {
             // xAI /v1/stt 要求所有表单参数位于 file 字段之前（file 必须放在最后）
             using var form = new MultipartFormDataContent();
-            form.Add(new StringContent(model), "model");
+            AddMultipartField(form, "model", model);
             if (tryDiarize)
             {
-                form.Add(new StringContent("true"), "diarize");
+                AddMultipartField(form, "diarize", "true");
             }
 
-            var fileContent = new ByteArrayContent(slice.Bytes);
-            fileContent.Headers.ContentType = new MediaTypeHeaderValue(slice.MimeType);
-            form.Add(fileContent, "file", slice.FileName);
+            AddMultipartFile(form, "file", slice.Bytes, slice.FileName, slice.MimeType);
 
             using var req = new HttpRequestMessage(HttpMethod.Post, currentEndpoint) { Content = form };
             ApplyAuthHeaders(req, SttProvider.Xai, settings.SttApiKey);
@@ -667,15 +724,13 @@ public sealed class AudioTranscriptionClient
         while (true)
         {
             using var form = new MultipartFormDataContent();
-            form.Add(new StringContent(model), "model");
+            AddMultipartField(form, "model", model);
             if (tryVerbose)
             {
-                form.Add(new StringContent("verbose_json"), "response_format");
+                AddMultipartField(form, "response_format", "verbose_json");
             }
 
-            var fileContent = new ByteArrayContent(slice.Bytes);
-            fileContent.Headers.ContentType = new MediaTypeHeaderValue(slice.MimeType);
-            form.Add(fileContent, "file", slice.FileName);
+            AddMultipartFile(form, "file", slice.Bytes, slice.FileName, slice.MimeType);
 
             using var req = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = form };
             ApplyAuthHeaders(req, SttProvider.Custom, settings.SttApiKey);

@@ -1157,13 +1157,18 @@ public partial class MainWindow : Window
                 && _settings.SttLocalChannelSplit
                 && _settings.SttProvider != SttProvider.Deepgram
                 && attachedAudio is { EffectiveDualRoleStereo: true };
+            var sttPrefersWav = AudioTranscriptionClient.RequiresWavUpload(
+                _settings.SttProvider,
+                _settings.ResolveEffectiveSttModel());
 
             if (isPureSttAction)
             {
                 effectiveHistoryModel = _settings.ResolveEffectiveSttModel();
                 SetStatus(L.Format("Main.RunningSttStep", GetActiveSttDisplayLabel()), isBusy: true);
                 var slices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(
-                    attachedAudio!, _settings.SttProvider, ct, splitStereoChannels: shouldSplitChannels);
+                    attachedAudio!, _settings.SttProvider, ct,
+                    splitStereoChannels: shouldSplitChannels,
+                    preferWav: sttPrefersWav);
                 var transcript = await _sttClient.TranscribeSlicesAsync(
                     _settings,
                     slices,
@@ -1181,7 +1186,9 @@ public partial class MainWindow : Window
                 {
                     SetStatus(L.Format("Main.RunningSttStep", GetActiveSttDisplayLabel()), isBusy: true);
                     var slices = await MeetingAudioRecorder.PrepareTranscriptionSlicesAsync(
-                        attachedAudio!, _settings.SttProvider, ct, splitStereoChannels: shouldSplitChannels);
+                        attachedAudio!, _settings.SttProvider, ct,
+                        splitStereoChannels: shouldSplitChannels,
+                        preferWav: sttPrefersWav);
                     transcript = await _sttClient.TranscribeSlicesAsync(
                         _settings,
                         slices,

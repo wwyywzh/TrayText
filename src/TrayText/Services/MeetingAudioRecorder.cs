@@ -586,7 +586,8 @@ public sealed class MeetingAudioRecorder : IDisposable
         AudioAttachment audio,
         SttProvider provider,
         CancellationToken cancellationToken,
-        bool splitStereoChannels = false)
+        bool splitStereoChannels = false,
+        bool preferWav = false)
     {
         return Task.Run(() =>
         {
@@ -601,7 +602,7 @@ public sealed class MeetingAudioRecorder : IDisposable
 
             if (splitStereoChannels && audio.Channels == 2)
             {
-                var splitSlices = PrepareSplitStereoSlices(audio.FilePath, provider, cancellationToken);
+                var splitSlices = PrepareSplitStereoSlices(audio.FilePath, provider, cancellationToken, preferWav);
                 if (splitSlices is { Count: > 0 })
                 {
                     return splitSlices;
@@ -611,8 +612,10 @@ public sealed class MeetingAudioRecorder : IDisposable
             var maxBytes = AudioTranscriptionClient.GetRecommendedMaxSliceBytes(provider);
             var info = new FileInfo(audio.FilePath);
 
-            // 常规长度直接单文件上传（零重编码、最快、且 Deepgram 可直接利用双声道）
-            if (info.Length <= maxBytes)
+            // 常规长度直接单文件上传（零重编码、最快、且 Deepgram 可直接利用双声道）；
+            // 若上游仅接受 WAV（如 Magpie WorkBuddy）且源文件非 WAV，则走下方解码并转 WAV 切片分支
+            var canUploadOriginal = !preferWav || string.Equals(audio.Format, "wav", StringComparison.OrdinalIgnoreCase);
+            if (canUploadOriginal && info.Length <= maxBytes)
             {
                 var bytes = File.ReadAllBytes(audio.FilePath);
                 return
@@ -690,7 +693,7 @@ public sealed class MeetingAudioRecorder : IDisposable
                     }
 
                     chunkIndex++;
-                    var finalSlicePath = TryCompressToSingleM4a(sliceWavPath);
+                    var finalSlicePath = preferWav ? sliceWavPath : TryCompressToSingleM4a(sliceWavPath);
                     var sliceBytes = File.ReadAllBytes(finalSlicePath);
                     var isM4a = finalSlicePath.EndsWith(".m4a", StringComparison.OrdinalIgnoreCase);
 
@@ -773,7 +776,8 @@ public sealed class MeetingAudioRecorder : IDisposable
     private static List<AudioChunkSlice>? PrepareSplitStereoSlices(
         string filePath,
         SttProvider provider,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool preferWav = false)
     {
         EnsureMediaFoundation();
         using var reader = CreateAudioReader(filePath)
@@ -880,7 +884,7 @@ public sealed class MeetingAudioRecorder : IDisposable
 
                 if (!leftSilent)
                 {
-                    var finalLeft = TryCompressToSingleM4a(leftWavPath);
+                    var finalLeft = preferWav ? leftWavPath : TryCompressToSingleM4a(leftWavPath);
                     var isM4a = finalLeft.EndsWith(".m4a", StringComparison.OrdinalIgnoreCase);
                     slices.Add(new AudioChunkSlice(
                         Bytes: File.ReadAllBytes(finalLeft),
@@ -894,7 +898,7 @@ public sealed class MeetingAudioRecorder : IDisposable
 
                 if (!rightSilent)
                 {
-                    var finalRight = TryCompressToSingleM4a(rightWavPath);
+                    var finalRight = preferWav ? rightWavPath : TryCompressToSingleM4a(rightWavPath);
                     var isM4a = finalRight.EndsWith(".m4a", StringComparison.OrdinalIgnoreCase);
                     slices.Add(new AudioChunkSlice(
                         Bytes: File.ReadAllBytes(finalRight),
