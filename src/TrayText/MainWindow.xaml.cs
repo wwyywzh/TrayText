@@ -112,6 +112,8 @@ public partial class MainWindow : Window
     private AudioAttachment? _attachedAudio;
     private bool _isStoppingRecording;
     private bool _isExportingAudio;
+    private bool _isUpdatingPlaybackSlider;
+    private bool _isDraggingPlaybackSlider;
     private RecordingState _lastReportedRecordingState = RecordingState.Idle;
     private int _imageLoadGeneration;
 
@@ -3076,7 +3078,8 @@ public partial class MainWindow : Window
             PlayPauseAudioIcon.Data = (Geometry)FindResource("IconPlay");
             PlayPauseAudioButton.IsEnabled = false;
             StopAudioPlaybackButton.IsEnabled = false;
-            AudioPlaybackProgressBar.Value = 0;
+            AudioPlaybackSlider.IsEnabled = false;
+            SetPlaybackSliderValue(0);
             AudioPlaybackTimeText.Text = $"00:00 / 00:00";
             return;
         }
@@ -3096,20 +3099,99 @@ public partial class MainWindow : Window
         PlayPauseAudioButton.IsEnabled = canControl && _audioPlayback.HasSource;
         StopAudioPlaybackButton.IsEnabled = canControl && state != AudioPlaybackState.Stopped;
 
-        var total = state == AudioPlaybackState.Stopped ? TimeSpan.Zero : _audioPlayback.Duration;
-        if (total <= TimeSpan.Zero)
-        {
-            total = _attachedAudio.Duration;
-        }
-
-        var position = state == AudioPlaybackState.Stopped ? TimeSpan.Zero : _audioPlayback.Position;
+        var total = GetAudioPlaybackTotalDuration();
+        var position = _audioPlayback.Position;
         if (position < TimeSpan.Zero) position = TimeSpan.Zero;
         if (total > TimeSpan.Zero && position > total) position = total;
 
         AudioPlaybackTimeText.Text = $"{FormatDuration(position)} / {FormatDuration(total)}";
-        AudioPlaybackProgressBar.Value = total > TimeSpan.Zero
-            ? Math.Clamp(position.TotalMilliseconds / total.TotalMilliseconds * 100.0, 0, 100)
-            : 0;
+        AudioPlaybackSlider.IsEnabled = canControl && _audioPlayback.HasSource && total > TimeSpan.Zero;
+        if (!_isDraggingPlaybackSlider)
+        {
+            var ratio = total > TimeSpan.Zero
+                ? Math.Clamp(position.TotalMilliseconds / total.TotalMilliseconds, 0, 1)
+                : 0;
+            SetPlaybackSliderValue(ratio * AudioPlaybackSlider.Maximum);
+        }
+    }
+
+    private TimeSpan GetAudioPlaybackTotalDuration()
+    {
+        if (_attachedAudio is null) return TimeSpan.Zero;
+        var total = _audioPlayback.State == AudioPlaybackState.Stopped
+            ? TimeSpan.Zero
+            : _audioPlayback.Duration;
+        if (total <= TimeSpan.Zero)
+        {
+            total = _attachedAudio.Duration;
+        }
+        if (total <= TimeSpan.Zero)
+        {
+            total = _audioPlayback.Duration;
+        }
+        return total;
+    }
+
+    private void SetPlaybackSliderValue(double value)
+    {
+        _isUpdatingPlaybackSlider = true;
+        try
+        {
+            AudioPlaybackSlider.Value = Math.Clamp(value, AudioPlaybackSlider.Minimum, AudioPlaybackSlider.Maximum);
+        }
+        finally
+        {
+            _isUpdatingPlaybackSlider = false;
+        }
+    }
+
+    private void AudioPlaybackSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_isUpdatingPlaybackSlider || _attachedAudio is null || _isStoppingRecording)
+        {
+            return;
+        }
+
+        var total = GetAudioPlaybackTotalDuration();
+        if (total <= TimeSpan.Zero || AudioPlaybackSlider.Maximum <= 0)
+        {
+            return;
+        }
+
+        var ratio = Math.Clamp(e.NewValue / AudioPlaybackSlider.Maximum, 0, 1);
+        _audioPlayback.Seek(TimeSpan.FromMilliseconds(total.TotalMilliseconds * ratio));
+    }
+
+    private void AudioPlaybackSlider_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_attachedAudio is null || !AudioPlaybackSlider.IsEnabled)
+        {
+            return;
+        }
+
+        _isDraggingPlaybackSlider = true;
+    }
+
+    private void AudioPlaybackSlider_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_isDraggingPlaybackSlider)
+        {
+            return;
+        }
+
+        _isDraggingPlaybackSlider = false;
+        RefreshAudioPlaybackUi();
+    }
+
+    private void AudioPlaybackSlider_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (!_isDraggingPlaybackSlider)
+        {
+            return;
+        }
+
+        _isDraggingPlaybackSlider = false;
+        RefreshAudioPlaybackUi();
     }
 
     private void OnAudioPlaybackStateChanged(object? sender, EventArgs e)

@@ -504,18 +504,19 @@
                                             </StackPanel>
                                         </Button>
 
-                                        <ProgressBar x:Name="AudioPlaybackProgressBar"
-                                                     Grid.Column="2"
-                                                     Height="4"
-                                                     Minimum="0"
-                                                     Maximum="100"
-                                                     Value="0"
-                                                     Foreground="{DynamicResource AccentBrush}"
-                                                     Background="{DynamicResource BorderBrushLight}"
-                                                     BorderThickness="0"
-                                                     VerticalAlignment="Center"
-                                                     Margin="0,0,8,0"
-                                                     IsHitTestVisible="False" />
+                                        <Slider x:Name="AudioPlaybackSlider"
+                                                Grid.Column="2"
+                                                Style="{StaticResource AudioPlaybackSliderStyle}"
+                                                Minimum="0"
+                                                Maximum="1000"
+                                                Value="0"
+                                                SmallChange="5"
+                                                LargeChange="100"
+                                                Margin="0,0,8,0"
+                                                ValueChanged="AudioPlaybackSlider_ValueChanged"
+                                                PreviewMouseLeftButtonDown="AudioPlaybackSlider_PreviewMouseLeftButtonDown"
+                                                PreviewMouseLeftButtonUp="AudioPlaybackSlider_PreviewMouseLeftButtonUp"
+                                                LostMouseCapture="AudioPlaybackSlider_LostMouseCapture" />
 
                                         <TextBlock x:Name="AudioPlaybackTimeText"
                                                    Grid.Column="3"

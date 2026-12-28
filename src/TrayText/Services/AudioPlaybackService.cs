@@ -21,6 +21,7 @@ internal interface IAudioPlaybackEngine : IDisposable
     void Play();
     void Pause();
     void Close();
+    void Seek(TimeSpan position);
 }
 
 /// <summary>
@@ -31,11 +32,23 @@ internal sealed class MediaPlayerAudioEngine : IAudioPlaybackEngine
     private MediaPlayer? _player;
     private bool _opened;
     private bool _playWhenOpened;
+    private TimeSpan? _pendingSeek;
 
     public event EventHandler? PlaybackEnded;
     public event EventHandler<string>? PlaybackFailed;
 
-    public TimeSpan Position => _player?.Position ?? TimeSpan.Zero;
+    public TimeSpan Position
+    {
+        get
+        {
+            if (_player is not null && _opened)
+            {
+                return _player.Position;
+            }
+
+            return _pendingSeek ?? TimeSpan.Zero;
+        }
+    }
 
     public TimeSpan Duration
     {
@@ -61,7 +74,37 @@ internal sealed class MediaPlayerAudioEngine : IAudioPlaybackEngine
         ClosePlayer(player);
         _opened = false;
         _playWhenOpened = false;
+        _pendingSeek = null;
         player.Open(new Uri(Path.GetFullPath(filePath), UriKind.Absolute));
+    }
+
+    public void Seek(TimeSpan position)
+    {
+        if (position < TimeSpan.Zero)
+        {
+            position = TimeSpan.Zero;
+        }
+
+        var duration = Duration;
+        if (duration > TimeSpan.Zero && position > duration)
+        {
+            position = duration;
+        }
+
+        if (_player is not null && _opened)
+        {
+            try
+            {
+                _player.Position = position;
+                _pendingSeek = null;
+                return;
+            }
+            catch
+            {
+            }
+        }
+
+        _pendingSeek = position;
     }
 
     public void Play()
@@ -91,6 +134,7 @@ internal sealed class MediaPlayerAudioEngine : IAudioPlaybackEngine
     {
         _opened = false;
         _playWhenOpened = false;
+        _pendingSeek = null;
         if (_player is not null)
         {
             ClosePlayer(_player);
@@ -104,6 +148,7 @@ internal sealed class MediaPlayerAudioEngine : IAudioPlaybackEngine
         _player = null;
         _opened = false;
         _playWhenOpened = false;
+        _pendingSeek = null;
         player.MediaOpened -= OnMediaOpened;
         player.MediaEnded -= OnMediaEnded;
         player.MediaFailed -= OnMediaFailed;
@@ -150,6 +195,19 @@ internal sealed class MediaPlayerAudioEngine : IAudioPlaybackEngine
     private void OnMediaOpened(object? sender, EventArgs e)
     {
         _opened = true;
+        if (_pendingSeek.HasValue)
+        {
+            var pendingSeek = _pendingSeek.Value;
+            _pendingSeek = null;
+            try
+            {
+                _player!.Position = pendingSeek;
+            }
+            catch
+            {
+            }
+        }
+
         if (!_playWhenOpened) return;
         _playWhenOpened = false;
         try
@@ -166,6 +224,7 @@ internal sealed class MediaPlayerAudioEngine : IAudioPlaybackEngine
     {
         _opened = false;
         _playWhenOpened = false;
+        _pendingSeek = null;
         PlaybackEnded?.Invoke(this, EventArgs.Empty);
     }
 
@@ -173,6 +232,7 @@ internal sealed class MediaPlayerAudioEngine : IAudioPlaybackEngine
     {
         _opened = false;
         _playWhenOpened = false;
+        _pendingSeek = null;
         PlaybackFailed?.Invoke(
             this,
             e.ErrorException?.Message ?? "Audio playback failed.");
@@ -189,11 +249,14 @@ public sealed class AudioPlaybackService : IDisposable
     private bool _sourceOpened;
     private bool _disposed;
     private AudioPlaybackState _state = AudioPlaybackState.Stopped;
+    private TimeSpan? _pendingSeek;
 
     public AudioPlaybackState State => _state;
     public string? SourcePath => _sourcePath;
     public bool HasSource => !string.IsNullOrWhiteSpace(_sourcePath);
-    public TimeSpan Position => _state == AudioPlaybackState.Stopped ? TimeSpan.Zero : _engine.Position;
+    public TimeSpan Position => _state == AudioPlaybackState.Stopped
+        ? (_pendingSeek ?? TimeSpan.Zero)
+        : _engine.Position;
     public TimeSpan Duration => _engine.Duration;
 
     public event EventHandler? StateChanged;
@@ -242,8 +305,15 @@ public sealed class AudioPlaybackService : IDisposable
             return;
         }
 
+        var pendingSeek = _pendingSeek;
+        _pendingSeek = null;
         _engine.Open(_sourcePath);
         _sourceOpened = true;
+        if (pendingSeek.HasValue && pendingSeek.Value > TimeSpan.Zero)
+        {
+            _engine.Seek(pendingSeek.Value);
+        }
+
         _engine.Play();
         SetState(AudioPlaybackState.Playing);
     }
@@ -257,6 +327,43 @@ public sealed class AudioPlaybackService : IDisposable
 
         _engine.Pause();
         SetState(AudioPlaybackState.Paused);
+    }
+
+    public void Seek(TimeSpan position)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(_sourcePath))
+        {
+            return;
+        }
+
+        if (position < TimeSpan.Zero)
+        {
+            position = TimeSpan.Zero;
+        }
+
+        var duration = Duration;
+        if (duration > TimeSpan.Zero && position > duration)
+        {
+            position = duration;
+        }
+
+        if (_state == AudioPlaybackState.Stopped || !_sourceOpened)
+        {
+            _pendingSeek = position;
+        }
+        else
+        {
+            _pendingSeek = null;
+            try
+            {
+                _engine.Seek(position);
+            }
+            catch
+            {
+            }
+        }
+
+        StateChanged?.Invoke(this, EventArgs.Empty);
     }
 
     public void Stop()
@@ -280,6 +387,7 @@ public sealed class AudioPlaybackService : IDisposable
         }
 
         _sourceOpened = false;
+        _pendingSeek = null;
         _engine.Dispose();
         _sourcePath = null;
         _state = AudioPlaybackState.Stopped;
@@ -287,6 +395,8 @@ public sealed class AudioPlaybackService : IDisposable
 
     private void CloseEngineSource(bool notifyStopped)
     {
+        var hadPendingSeek = _pendingSeek.HasValue;
+        _pendingSeek = null;
         if (_sourceOpened)
         {
             _sourceOpened = false;
@@ -301,7 +411,12 @@ public sealed class AudioPlaybackService : IDisposable
 
         if (notifyStopped)
         {
+            var wasStopped = _state == AudioPlaybackState.Stopped;
             SetState(AudioPlaybackState.Stopped);
+            if (wasStopped && hadPendingSeek)
+            {
+                StateChanged?.Invoke(this, EventArgs.Empty);
+            }
         }
         else
         {
@@ -320,6 +435,7 @@ public sealed class AudioPlaybackService : IDisposable
     {
         if (_disposed) return;
         _sourceOpened = false;
+        _pendingSeek = null;
         try
         {
             _engine.Close();
@@ -335,6 +451,7 @@ public sealed class AudioPlaybackService : IDisposable
     {
         if (_disposed) return;
         _sourceOpened = false;
+        _pendingSeek = null;
         try
         {
             _engine.Close();

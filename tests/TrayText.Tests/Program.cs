@@ -4144,7 +4144,7 @@ internal static class Program
                 // A. Service state machine with fake playback backend
                 var audioFile = Path.Combine(tempDir, "playback.wav");
                 File.WriteAllBytes(audioFile, [0x52, 0x49, 0x46, 0x46]);
-                var engine = new FakeAudioPlaybackEngine();
+                var engine = new FakeAudioPlaybackEngine { Duration = TimeSpan.FromSeconds(58) };
                 using (var service = new AudioPlaybackService(engine))
                 {
                     var stateEvents = 0;
@@ -4178,14 +4178,32 @@ internal static class Program
                     engine.Position = TimeSpan.FromSeconds(12);
                     AssertEqual(TimeSpan.FromSeconds(12), service.Position);
 
+                    // Seeking while playing / paused delegates to the engine and clamps to duration
+                    service.Seek(TimeSpan.FromSeconds(25));
+                    AssertEqual(1, engine.SeekCount);
+                    AssertEqual(TimeSpan.FromSeconds(25), engine.LastSeekPosition);
+                    AssertEqual(TimeSpan.FromSeconds(25), service.Position);
+                    service.Seek(TimeSpan.FromSeconds(999));
+                    AssertEqual(TimeSpan.FromSeconds(58), service.Position, "Seek beyond duration must clamp to the end");
+                    service.Seek(TimeSpan.FromSeconds(-5));
+                    AssertEqual(TimeSpan.Zero, service.Position, "Negative seek must clamp to zero");
+
                     service.Stop();
                     AssertEqual(AudioPlaybackState.Stopped, service.State);
                     AssertTrue(engine.IsClosed, "Stop must close the backend to release the audio file handle");
                     AssertEqual(TimeSpan.Zero, service.Position, "Stopped playback position must reset to zero");
 
+                    // Seeking while stopped stores a pending position that Play applies after Open
+                    service.Seek(TimeSpan.FromSeconds(20));
+                    AssertEqual(AudioPlaybackState.Stopped, service.State);
+                    AssertEqual(TimeSpan.FromSeconds(20), service.Position, "Stopped seek must persist pending position");
+                    engine.Calls.Clear();
                     service.Play();
                     AssertEqual(AudioPlaybackState.Playing, service.State);
+                    AssertEqual("Open,Seek:20.0,Play", string.Join(",", engine.Calls),
+                        "Pending position must be applied after Open and before Play");
                     AssertEqual(2, engine.OpenCount, "Play after Stop must reopen the audio file");
+
                     engine.RaiseEnded();
                     AssertEqual(AudioPlaybackState.Stopped, service.State);
                     AssertTrue(engine.IsClosed, "Natural end must release the audio file");
@@ -4242,7 +4260,7 @@ internal static class Program
                     var stopBtn = (Button)win.FindName("StopAudioPlaybackButton");
                     var playLabel = (TextBlock)win.FindName("PlayPauseAudioLabel");
                     var stopLabel = (TextBlock)win.FindName("StopAudioPlaybackLabel");
-                    var progress = (ProgressBar)win.FindName("AudioPlaybackProgressBar");
+                    var slider = (Slider)win.FindName("AudioPlaybackSlider");
                     var timeText = (TextBlock)win.FindName("AudioPlaybackTimeText");
 
                     win.SetAttachedAudio(new AudioAttachment(
@@ -4255,24 +4273,40 @@ internal static class Program
                     AssertEqual(Visibility.Visible, audioBar.Visibility, "Audio attachment bar must be visible");
                     AssertTrue(playBtn.IsEnabled, "Play button must be enabled for attached audio");
                     AssertTrue(!stopBtn.IsEnabled, "Stop button must be disabled before playback starts");
+                    AssertTrue(slider.IsEnabled, "Seek slider must be enabled for attached audio");
                     AssertEqual(L.Get("Main.AudioPlay"), playLabel.Text);
                     AssertEqual(L.Get("Main.AudioStop"), stopLabel.Text);
                     AssertEqual("00:00 / 00:58", timeText.Text);
-                    AssertEqual(0.0, progress.Value);
+                    AssertEqual(0.0, slider.Value);
 
                     var playHandler = typeof(MainWindow).GetMethod("PlayPauseAudioButton_Click", BindingFlags.NonPublic | BindingFlags.Instance)!;
                     var stopHandler = typeof(MainWindow).GetMethod("StopAudioPlaybackButton_Click", BindingFlags.NonPublic | BindingFlags.Instance)!;
                     var refreshHandler = typeof(MainWindow).GetMethod("RefreshAudioPlaybackUi", BindingFlags.NonPublic | BindingFlags.Instance)!;
 
+                    // Seeking while stopped stores pending position; Play starts from that position
+                    slider.Value = 500; // 50% of 58s = 29s
+                    AssertEqual(AudioPlaybackState.Stopped, playback.State);
+                    AssertEqual(TimeSpan.FromSeconds(29), playback.Position);
+                    AssertEqual("00:29 / 00:58", timeText.Text);
+
+                    uiEngine.Calls.Clear();
                     playHandler.Invoke(win, [playBtn, new RoutedEventArgs()]);
+                    AssertEqual("Open,Seek:29.0,Play", string.Join(",", uiEngine.Calls),
+                        "Dragging the progress slider before Play must start playback from the chosen position");
                     AssertEqual(AudioPlaybackState.Playing, playback.State);
                     AssertEqual(L.Get("Main.AudioPause"), playLabel.Text);
                     AssertTrue(stopBtn.IsEnabled, "Stop button must be enabled while playing");
 
+                    // Seek while playing updates playback position immediately
+                    slider.Value = 750; // 75% of 58s = 43.5s
+                    AssertEqual(TimeSpan.FromMilliseconds(43500), uiEngine.LastSeekPosition);
+                    AssertEqual("00:43 / 00:58", timeText.Text);
+                    AssertTrue(Math.Abs(slider.Value - 750.0) < 0.01, $"Seek slider value should remain 750, got {slider.Value}");
+
                     uiEngine.Position = TimeSpan.FromSeconds(29);
                     refreshHandler.Invoke(win, null);
                     AssertEqual("00:29 / 00:58", timeText.Text);
-                    AssertTrue(Math.Abs(progress.Value - 50.0) < 0.01, $"Progress should be ~50%, got {progress.Value}");
+                    AssertTrue(Math.Abs(slider.Value - 500.0) < 0.01, $"Progress should track ~50% (500), got {slider.Value}");
 
                     playHandler.Invoke(win, [playBtn, new RoutedEventArgs()]);
                     AssertEqual(AudioPlaybackState.Paused, playback.State);
@@ -4288,12 +4322,13 @@ internal static class Program
                     AssertEqual(L.Get("Main.AudioPlay"), playLabel.Text);
                     AssertTrue(!stopBtn.IsEnabled, "Stop button must disable after stopping");
                     AssertEqual("00:00 / 00:58", timeText.Text);
-                    AssertEqual(0.0, progress.Value);
+                    AssertEqual(0.0, slider.Value);
 
                     win.ClearAttachedAudio();
                     AssertEqual(Visibility.Collapsed, audioBar.Visibility, "Clearing audio must hide the attachment bar");
                     AssertTrue(!playback.HasSource, "Clearing audio must clear playback source");
                     AssertTrue(!playBtn.IsEnabled, "Play button must be disabled without attached audio");
+                    AssertTrue(!slider.IsEnabled, "Seek slider must be disabled without attached audio");
 
                     win.PrepareForExit();
                     win.Close();
@@ -4390,17 +4425,38 @@ internal static class Program
             OpenCount++;
             IsClosed = false;
             Position = TimeSpan.Zero;
+            Calls.Add("Open");
         }
 
-        public void Play() => PlayCount++;
+        public void Play()
+        {
+            PlayCount++;
+            Calls.Add("Play");
+        }
 
-        public void Pause() => PauseCount++;
+        public void Pause()
+        {
+            PauseCount++;
+            Calls.Add("Pause");
+        }
 
         public void Close()
         {
             CloseCount++;
             IsClosed = true;
             Position = TimeSpan.Zero;
+        }
+
+        public int SeekCount { get; private set; }
+        public TimeSpan LastSeekPosition { get; private set; }
+        public List<string> Calls { get; } = [];
+
+        public void Seek(TimeSpan position)
+        {
+            SeekCount++;
+            LastSeekPosition = position;
+            Position = position;
+            Calls.Add($"Seek:{position.TotalSeconds:F1}");
         }
 
         public void Dispose()
