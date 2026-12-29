@@ -654,7 +654,11 @@ internal static class Program
                     "StatusDot.Fill must dynamically update on theme switch");
                 AssertEqual(expectedDarkOk, ((SolidColorBrush)configDot.Fill).Color,
                     "ConfigStatusDot.Fill must dynamically update on theme switch");
+                AssertEqual(Color.FromRgb(0x18, 0x18, 0x1B), ((SolidColorBrush)app.FindResource("PrimaryButtonFgBrush")).Color,
+                    "Dark Monochrome PrimaryButtonFgBrush must invert to charcoal");
                 ThemeService.ApplyTheme(AppThemeMode.Light);
+                AssertEqual(Color.FromRgb(0xFF, 0xFF, 0xFF), ((SolidColorBrush)app.FindResource("PrimaryButtonFgBrush")).Color,
+                    "Light Monochrome PrimaryButtonFgBrush must be white");
 
                 // Color-themed top-left window icon live sync across open windows
                 ThemeService.ApplyColorTheme(AppColorTheme.Azure);
@@ -3736,32 +3740,7 @@ internal static class Program
             AssertTrue(emeraldPx.A > 200 && emeraldPx.G > emeraldPx.R && emeraldPx.G > emeraldPx.B, $"Emerald icon must have green dominance (got R={emeraldPx.R}, G={emeraldPx.G}, B={emeraldPx.B})");
             AssertTrue(rosePx.A > 200 && rosePx.R > rosePx.G && rosePx.R > rosePx.B, $"Rose icon must have rose/red dominance (got R={rosePx.R}, G={rosePx.G}, B={rosePx.B})");
 
-            // Verify Monochrome inverted PrimaryButtonFgBrush in Dark mode
             var origColor = ThemeService.CurrentColorTheme;
-            var app = Application.Current;
-            if (app is not null)
-            {
-                app.Dispatcher.Invoke(() =>
-                {
-                    var origMode = ThemeService.CurrentMode;
-                    try
-                    {
-                        ThemeService.ApplyColorTheme(AppColorTheme.Monochrome);
-                        ThemeService.ApplyTheme(AppThemeMode.Light);
-                        var lightBtnFg = ((SolidColorBrush)app.FindResource("PrimaryButtonFgBrush")).Color;
-                        AssertEqual(Color.FromRgb(0xFF, 0xFF, 0xFF), lightBtnFg, "Light Monochrome PrimaryButtonFgBrush must be white");
-
-                        ThemeService.ApplyTheme(AppThemeMode.Dark);
-                        var darkBtnFg = ((SolidColorBrush)app.FindResource("PrimaryButtonFgBrush")).Color;
-                        AssertEqual(Color.FromRgb(0x18, 0x18, 0x1B), darkBtnFg, "Dark Monochrome PrimaryButtonFgBrush must invert to charcoal");
-                    }
-                    finally
-                    {
-                        ThemeService.ApplyTheme(origMode);
-                        ThemeService.ApplyColorTheme(origColor);
-                    }
-                });
-            }
 
             // Live sync across open MainWindow, ApiSetupWindow & SettingsWindow cancel revert
             var tempDir = Path.Combine(Path.GetTempPath(), "TrayTextTests_" + Guid.NewGuid().ToString("N"));
