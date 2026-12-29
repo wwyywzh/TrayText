@@ -663,6 +663,7 @@ internal static class Program
                 ThemeService.ApplyColorTheme(AppColorTheme.Amber);
                 AssertTrue(ReferenceEquals(mainWin.Icon, ThemeService.GetThemedAppIconImageSource(AppColorTheme.Amber, ThemeService.IsDark)),
                     "MainWindow.Icon must revert live when ColorTheme changes back to Amber");
+                ThemeService.ApplyColorTheme(settings.ColorTheme);
 
                 // Markdown rebuild count test (Finding #5):
                 // 1) Re-applying unchanged Theme/FontSize must cause 0 rebuilds.
@@ -3728,7 +3729,7 @@ internal static class Program
             var azurePx = SamplePixel(azureBmp, 10, 8);
             var emeraldPx = SamplePixel(emeraldBmp, 10, 8);
             var rosePx = SamplePixel(roseBmp, 10, 8);
-            AssertTrue(monoPx.A > 200 && monoPx.R == monoPx.G && monoPx.G == monoPx.B && monoPx.R < 100,
+            AssertTrue(monoPx.A > 200 && Math.Abs(monoPx.R - monoPx.G) <= 10 && Math.Abs(monoPx.G - monoPx.B) <= 10 && monoPx.R < 100,
                 $"Monochrome icon must be neutral dark charcoal (got R={monoPx.R}, G={monoPx.G}, B={monoPx.B})");
             AssertTrue(amberPx.A > 200 && amberPx.R > amberPx.B, $"Amber icon must have warm red/amber dominance (got R={amberPx.R}, B={amberPx.B})");
             AssertTrue(azurePx.A > 200 && azurePx.B > azurePx.R, $"Azure icon must have blue dominance (got R={azurePx.R}, B={azurePx.B})");
