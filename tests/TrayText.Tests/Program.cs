@@ -3737,12 +3737,12 @@ internal static class Program
             AssertTrue(rosePx.A > 200 && rosePx.R > rosePx.G && rosePx.R > rosePx.B, $"Rose icon must have rose/red dominance (got R={rosePx.R}, G={rosePx.G}, B={rosePx.B})");
 
             // Verify Monochrome inverted PrimaryButtonFgBrush in Dark mode
+            var origColor = ThemeService.CurrentColorTheme;
             var app = Application.Current;
             if (app is not null)
             {
                 app.Dispatcher.Invoke(() =>
                 {
-                    var origColor = ThemeService.CurrentColorTheme;
                     var origMode = ThemeService.CurrentMode;
                     try
                     {
