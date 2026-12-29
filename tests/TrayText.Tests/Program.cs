@@ -3738,26 +3738,29 @@ internal static class Program
 
             // Verify Monochrome inverted PrimaryButtonFgBrush in Dark mode
             var app = Application.Current;
-            var origColor = ThemeService.CurrentColorTheme;
-            var origMode = ThemeService.CurrentMode;
-            try
+            if (app is not null)
             {
-                if (app is not null)
+                app.Dispatcher.Invoke(() =>
                 {
-                    ThemeService.ApplyColorTheme(AppColorTheme.Monochrome);
-                    ThemeService.ApplyTheme(AppThemeMode.Light);
-                    var lightBtnFg = ((SolidColorBrush)app.FindResource("PrimaryButtonFgBrush")).Color;
-                    AssertEqual(Color.FromRgb(0xFF, 0xFF, 0xFF), lightBtnFg, "Light Monochrome PrimaryButtonFgBrush must be white");
+                    var origColor = ThemeService.CurrentColorTheme;
+                    var origMode = ThemeService.CurrentMode;
+                    try
+                    {
+                        ThemeService.ApplyColorTheme(AppColorTheme.Monochrome);
+                        ThemeService.ApplyTheme(AppThemeMode.Light);
+                        var lightBtnFg = ((SolidColorBrush)app.FindResource("PrimaryButtonFgBrush")).Color;
+                        AssertEqual(Color.FromRgb(0xFF, 0xFF, 0xFF), lightBtnFg, "Light Monochrome PrimaryButtonFgBrush must be white");
 
-                    ThemeService.ApplyTheme(AppThemeMode.Dark);
-                    var darkBtnFg = ((SolidColorBrush)app.FindResource("PrimaryButtonFgBrush")).Color;
-                    AssertEqual(Color.FromRgb(0x18, 0x18, 0x1B), darkBtnFg, "Dark Monochrome PrimaryButtonFgBrush must invert to charcoal");
-                }
-            }
-            finally
-            {
-                ThemeService.ApplyTheme(origMode);
-                ThemeService.ApplyColorTheme(origColor);
+                        ThemeService.ApplyTheme(AppThemeMode.Dark);
+                        var darkBtnFg = ((SolidColorBrush)app.FindResource("PrimaryButtonFgBrush")).Color;
+                        AssertEqual(Color.FromRgb(0x18, 0x18, 0x1B), darkBtnFg, "Dark Monochrome PrimaryButtonFgBrush must invert to charcoal");
+                    }
+                    finally
+                    {
+                        ThemeService.ApplyTheme(origMode);
+                        ThemeService.ApplyColorTheme(origColor);
+                    }
+                });
             }
 
             // Live sync across open MainWindow, ApiSetupWindow & SettingsWindow cancel revert
