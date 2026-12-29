@@ -4894,6 +4894,220 @@ internal static class Program
             });
         });
 
+        // KeepAwakeService Isolated Thread, Monotonic Timer, Failure Rollback & Hardened Tray Icon Badge
+        await RunTest("KeepAwakeService Win32 Flags, Timed Auto-Off & Subtle Tray Icon Badge", async () =>
+        {
+            await RunOnStaThread(() =>
+            {
+                var callerThreadId = Environment.CurrentManagedThreadId;
+                var recorded = new List<(int ThreadId, KeepAwakeService.ExecutionState Flags)>();
+                var wallNow = new DateTimeOffset(2026, 12, 29, 10, 0, 0, TimeSpan.Zero);
+                var monoNow = TimeSpan.FromMinutes(100);
+                var events = new List<KeepAwakeState>();
+                var secondSubscriberCount = 0;
+
+                using (var svc = new KeepAwakeService(
+                    setExecutionState: flags =>
+                    {
+                        lock (recorded) { recorded.Add((Environment.CurrentManagedThreadId, flags)); }
+                        return KeepAwakeService.ExecutionState.Continuous;
+                    },
+                    utcNow: () => wallNow,
+                    monotonicNow: () => monoNow,
+                    reassertInterval: TimeSpan.FromSeconds(10)))
+                {
+                    svc.StateChanged += (_, _) => throw new InvalidOperationException("Subscriber failure must be isolated");
+                    svc.StateChanged += (_, s) => { events.Add(s); secondSubscriberCount++; };
+
+                    AssertEqual(KeepAwakeMode.Off, svc.CurrentState.Mode);
+                    AssertTrue(svc.CurrentState.KeepScreenOn, "KeepScreenOn should default to true");
+                    AssertEqual(0, recorded.Count, "Initial Off state must not invoke SetThreadExecutionState");
+
+                    // TurnOff while already Off is a pure no-op
+                    svc.TurnOff();
+                    AssertEqual(0, recorded.Count, "TurnOff when already Off must not call Win32");
+                    AssertEqual(0, events.Count, "TurnOff when already Off must not raise StateChanged");
+
+                    // Toggling KeepScreenOn while Off updates preference without spawning thread or calling Win32
+                    svc.SetKeepScreenOn(false);
+                    AssertEqual(0, recorded.Count, "Toggling KeepScreenOn while Off should not invoke Win32");
+                    AssertEqual(1, events.Count, "Toggling KeepScreenOn updates preference state");
+
+                    // Enable Indefinite -> executes on dedicated isolated thread (never caller UI thread)
+                    svc.SetIndefinite();
+                    AssertEqual(KeepAwakeMode.Indefinite, svc.CurrentState.Mode);
+                    AssertTrue(recorded.Count >= 1, "SetIndefinite must call SetThreadExecutionState");
+                    var workerTid = recorded[^1].ThreadId;
+                    AssertTrue(workerTid != callerThreadId, "SetThreadExecutionState must run on isolated worker thread, not UI thread");
+                    AssertEqual(
+                        KeepAwakeService.ExecutionState.Continuous | KeepAwakeService.ExecutionState.SystemRequired,
+                        recorded[^1].Flags,
+                        "System-only awake must set ES_CONTINUOUS | ES_SYSTEM_REQUIRED");
+
+                    // Enable KeepScreenOn while active -> runs on SAME isolated worker thread with DisplayRequired
+                    svc.SetKeepScreenOn(true);
+                    AssertEqual(workerTid, recorded[^1].ThreadId, "Flag updates must stay on the same isolated worker thread");
+                    AssertEqual(
+                        KeepAwakeService.ExecutionState.Continuous |
+                        KeepAwakeService.ExecutionState.SystemRequired |
+                        KeepAwakeService.ExecutionState.DisplayRequired,
+                        recorded[^1].Flags,
+                        "Enabling KeepScreenOn while active must add ES_DISPLAY_REQUIRED");
+
+                    // Timed 30m mode: wall-clock jump forward must NOT prematurely expire monotonic timer
+                    svc.SetTimed(TimeSpan.FromMinutes(30));
+                    AssertEqual(KeepAwakeMode.Timed, svc.CurrentState.Mode);
+                    AssertEqual(TimeSpan.FromMinutes(30), svc.CurrentState.Duration);
+                    wallNow = wallNow.AddHours(2); // simulated NTP jump
+                    svc.CheckExpiration();
+                    AssertEqual(KeepAwakeMode.Timed, svc.CurrentState.Mode, "Wall-clock jump must not prematurely expire monotonic timer");
+
+                    // Advance monotonic clock 15m -> stays active, then past 30m -> auto-turns Off on SAME worker thread
+                    monoNow += TimeSpan.FromMinutes(15);
+                    svc.CheckExpiration();
+                    AssertEqual(KeepAwakeMode.Timed, svc.CurrentState.Mode, "Should stay active at 15m of 30m");
+
+                    monoNow += TimeSpan.FromMinutes(16);
+                    svc.CheckExpiration();
+                    AssertEqual(KeepAwakeMode.Off, svc.CurrentState.Mode, "Timed awake must auto-turn Off after monotonic expiration");
+                    AssertEqual(workerTid, recorded[^1].ThreadId, "Expiration ES_CONTINUOUS reset must run on same worker thread");
+                    AssertEqual(KeepAwakeService.ExecutionState.Continuous, recorded[^1].Flags);
+
+                    // Extreme / invalid timed durations: MaxValue clamps safely, zero/negative turns Off
+                    svc.SetTimed(TimeSpan.MaxValue);
+                    AssertEqual(KeepAwakeMode.Timed, svc.CurrentState.Mode, "TimeSpan.MaxValue must clamp without throwing");
+                    AssertEqual(KeepAwakeService.MaxTimedDuration, svc.CurrentState.Duration);
+                    svc.SetTimed(TimeSpan.Zero);
+                    AssertEqual(KeepAwakeMode.Off, svc.CurrentState.Mode, "Zero duration must turn Off");
+                    svc.SetTimed(TimeSpan.FromSeconds(-10));
+                    AssertEqual(KeepAwakeMode.Off, svc.CurrentState.Mode, "Negative duration must stay Off");
+
+                    // Re-enable before Dispose -> Dispose cleanly resets ES_CONTINUOUS and ignores post-dispose calls
+                    svc.SetIndefinite(keepScreenOn: true);
+                    var countBeforeDispose = recorded.Count;
+                    svc.Dispose();
+                    AssertTrue(recorded.Count >= countBeforeDispose + 1, "Dispose while active must reset ES_CONTINUOUS");
+                    AssertEqual(KeepAwakeService.ExecutionState.Continuous, recorded[^1].Flags);
+                    var countAfterDispose = recorded.Count;
+                    svc.Dispose();
+                    svc.SetIndefinite();
+                    svc.SetTimed(TimeSpan.FromMinutes(30));
+                    AssertEqual(countAfterDispose, recorded.Count, "Second Dispose and post-dispose calls must be no-ops");
+                    AssertTrue(secondSubscriberCount >= 6, "Throwing first subscriber must never block second subscriber");
+                }
+
+                // Real short timed auto-expiration via worker thread wait (without manual CheckExpiration)
+                using (var autoExpireSvc = new KeepAwakeService(
+                    setExecutionState: _ => KeepAwakeService.ExecutionState.Continuous,
+                    reassertInterval: TimeSpan.FromMilliseconds(20)))
+                {
+                    autoExpireSvc.SetTimed(TimeSpan.FromMilliseconds(60));
+                    AssertEqual(KeepAwakeMode.Timed, autoExpireSvc.CurrentState.Mode);
+                    var deadline = DateTime.UtcNow.AddSeconds(2);
+                    while (autoExpireSvc.CurrentState.IsActive && DateTime.UtcNow < deadline)
+                    {
+                        Thread.Sleep(20);
+                    }
+                    AssertEqual(KeepAwakeMode.Off, autoExpireSvc.CurrentState.Mode, "Short timed awake must auto-expire on worker thread");
+                }
+
+                // Win32 failure (returning ExecutionState.None) must roll back state to Off instead of showing fake badge
+                using (var failSvc = new KeepAwakeService(setExecutionState: _ => KeepAwakeService.ExecutionState.None))
+                {
+                    failSvc.SetIndefinite();
+                    AssertEqual(KeepAwakeMode.Off, failSvc.CurrentState.Mode,
+                        "Failed SetThreadExecutionState (0) must roll back to Off");
+                }
+
+                // Subtle tray icon visual badge verification across ALL 7 themes (light & dark) + Recording + Awake
+                foreach (var theme in Enum.GetValues<AppColorTheme>())
+                {
+                    foreach (var dark in new[] { false, true })
+                    {
+                        using var bmp = TrayIconService.RenderTrayIconBitmap(theme, dark, isRecording: false, isAwake: true);
+                        var dotPx = bmp.GetPixel(25, 6);
+                        var ringPx = bmp.GetPixel(25, 1);
+                        AssertTrue(ringPx.R < 60 && ringPx.G < 60 && ringPx.B < 60,
+                            $"Theme {theme}/{dark} awake badge must have high-contrast dark outer ring, got RGB({ringPx.R},{ringPx.G},{ringPx.B})");
+                        if (theme == AppColorTheme.Amber)
+                        {
+                            AssertTrue(dotPx.G > 160 && dotPx.G > dotPx.R + 70,
+                                $"Amber/{dark} awake dot must be high-contrast emerald, got RGB({dotPx.R},{dotPx.G},{dotPx.B})");
+                        }
+                        else
+                        {
+                            AssertTrue(dotPx.R > 220 && dotPx.G > 140 && dotPx.B < 90,
+                                $"{theme}/{dark} awake dot must be warm amber-gold, got RGB({dotPx.R},{dotPx.G},{dotPx.B})");
+                        }
+                    }
+                }
+
+                using (var normalMono = TrayIconService.RenderTrayIconBitmap(AppColorTheme.Monochrome, false, isRecording: false, isAwake: false))
+                using (var recAwakeMono = TrayIconService.RenderTrayIconBitmap(AppColorTheme.Monochrome, false, isRecording: true, isAwake: true))
+                {
+                    var offPixel = normalMono.GetPixel(25, 6);
+                    var bothTopPixel = recAwakeMono.GetPixel(25, 6);
+                    var bothBottomPixel = recAwakeMono.GetPixel(23, 23);
+
+                    AssertTrue(Math.Abs(offPixel.R - offPixel.B) <= 10,
+                        $"Normal Monochrome top-right corner should be neutral gray, got RGB({offPixel.R},{offPixel.G},{offPixel.B})");
+                    AssertTrue(bothTopPixel.R > 220 && bothTopPixel.G > 140 && bothTopPixel.B < 90,
+                        "Recording + Awake must preserve top-right awake dot");
+                    AssertTrue(bothBottomPixel.R > 210 && bothBottomPixel.G < 90 && bothBottomPixel.B < 90,
+                        "Recording + Awake must preserve bottom-right red recording dot");
+                }
+
+                // FormatRemainingDuration & BuildTooltipText edge cases (30s < 1 min, TimeSpan.MaxValue no overflow, <= 63 chars)
+                var origLang = L.CurrentLanguage;
+                try
+                {
+                    var baseTime = new DateTimeOffset(2026, 12, 29, 10, 0, 0, TimeSpan.Zero);
+                    var timed90m = new KeepAwakeState(KeepAwakeMode.Timed, KeepScreenOn: true, ExpiresAtUtc: baseTime.AddMinutes(90), Duration: TimeSpan.FromMinutes(90));
+                    var timedSys45m = new KeepAwakeState(KeepAwakeMode.Timed, KeepScreenOn: false, ExpiresAtUtc: baseTime.AddMinutes(45), Duration: TimeSpan.FromMinutes(45));
+                    var indefScreen = new KeepAwakeState(KeepAwakeMode.Indefinite, KeepScreenOn: true, ExpiresAtUtc: null);
+                    var indefSys = new KeepAwakeState(KeepAwakeMode.Indefinite, KeepScreenOn: false, ExpiresAtUtc: null);
+
+                    L.SetLanguage("zh-CN");
+                    AssertEqual("< 1 分钟", TrayIconService.FormatRemainingDuration(TimeSpan.FromSeconds(30)), "30s must format as '< 1 分钟'");
+                    AssertEqual("< 1 分钟", TrayIconService.FormatRemainingDuration(TimeSpan.Zero));
+                    AssertEqual("< 1 分钟", TrayIconService.FormatRemainingDuration(null));
+                    AssertEqual("2 小时", TrayIconService.FormatRemainingDuration(TimeSpan.FromHours(2)));
+                    AssertEqual("45 分钟", TrayIconService.FormatRemainingDuration(TimeSpan.FromMinutes(45)));
+                    var maxDurStr = TrayIconService.FormatRemainingDuration(TimeSpan.MaxValue);
+                    AssertTrue(maxDurStr.Contains("小时", StringComparison.Ordinal), $"TimeSpan.MaxValue must not overflow int: {maxDurStr}");
+
+                    AssertEqual("TrayText", TrayIconService.BuildTooltipText(RecordingState.Idle, new KeepAwakeState(KeepAwakeMode.Off, true, null), baseTime));
+                    var zhTimed = TrayIconService.BuildTooltipText(RecordingState.Idle, timed90m, baseTime);
+                    AssertTrue(zhTimed.Contains("1 小时 30 分钟", StringComparison.Ordinal) && zhTimed.Length <= 63, $"Unexpected zh timed tooltip: {zhTimed}");
+                    var zhSysTimed = TrayIconService.BuildTooltipText(RecordingState.Idle, timedSys45m, baseTime);
+                    AssertTrue(zhSysTimed.Contains("防休眠", StringComparison.Ordinal) && zhSysTimed.Contains("45 分钟", StringComparison.Ordinal) && zhSysTimed.Length <= 63,
+                        $"Unexpected zh system timed tooltip: {zhSysTimed}");
+                    var zhPausedAwake = TrayIconService.BuildTooltipText(RecordingState.Paused, indefScreen, baseTime);
+                    AssertTrue(zhPausedAwake.Contains("暂停", StringComparison.Ordinal) && zhPausedAwake.Contains("常亮", StringComparison.Ordinal) && zhPausedAwake.Length <= 63,
+                        $"Unexpected zh paused+awake tooltip: {zhPausedAwake}");
+
+                    L.SetLanguage("en-US");
+                    AssertEqual("<1m", TrayIconService.FormatRemainingDuration(TimeSpan.FromSeconds(30)), "30s must format as '<1m'");
+                    var enTimed = TrayIconService.BuildTooltipText(RecordingState.Idle, timed90m, baseTime);
+                    AssertTrue(enTimed.Contains("1h 30m", StringComparison.Ordinal) && enTimed.Length <= 63, $"Unexpected en timed tooltip: {enTimed}");
+                    var enSys = TrayIconService.BuildTooltipText(RecordingState.Idle, indefSys, baseTime);
+                    AssertTrue(enSys.Contains("System Awake", StringComparison.Ordinal) && enSys.Length <= 63, $"Unexpected en system awake tooltip: {enSys}");
+
+                    // TrayIconService live instantiation, state updates, and idempotent Dispose safety
+                    var tray = new TrayIconService();
+                    tray.SetKeepAwakeState(timed90m);
+                    tray.SetRecordingState(RecordingState.Recording);
+                    tray.Dispose();
+                    tray.Dispose(); // idempotent
+                    tray.SetKeepAwakeState(indefScreen); // post-dispose must not throw
+                }
+                finally
+                {
+                    L.SetLanguage(origLang);
+                }
+            });
+        });
+
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
         return failed == 0 ? 0 : 1;
     }

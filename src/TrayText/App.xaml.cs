@@ -11,6 +11,7 @@ public partial class App : Application
 {
     private SingleInstanceManager? _singleInstance;
     private TrayIconService? _trayIcon;
+    private KeepAwakeService? _keepAwake;
     private OpenAiCompatibleClient? _aiClient;
     private HistoryService? _historyService;
     private RecordingHistoryService? _recordingHistoryService;
@@ -135,15 +136,23 @@ public partial class App : Application
         MainWindow = _mainWindow;
         _ = Task.Run(MeetingAudioRecorder.CleanupOldTempRecordings);
 
+        _keepAwake = new KeepAwakeService();
+
         _trayIcon = new TrayIconService();
         _trayIcon.ToggleWindowRequested += (_, _) => _mainWindow.ToggleVisibilityFromTray();
         _trayIcon.ToggleRecordingRequested += (_, _) => _mainWindow.ToggleMeetingRecordingFromTray();
+        _trayIcon.MenuOpening += (_, _) => _keepAwake.CheckExpiration();
+        _trayIcon.KeepAwakeOffRequested += (_, _) => _keepAwake.TurnOff();
+        _trayIcon.KeepAwakeIndefiniteRequested += (_, _) => _keepAwake.SetIndefinite();
+        _trayIcon.KeepAwakeTimedRequested += (_, duration) => _keepAwake.SetTimed(duration);
+        _trayIcon.KeepAwakeScreenOnChanged += (_, keepScreenOn) => _keepAwake.SetKeepScreenOn(keepScreenOn);
         _trayIcon.OpenSettingsRequested += (_, _) => _mainWindow.OpenSettingsFromTray();
         _trayIcon.CheckUpdatesRequested += (_, _) => _mainWindow.CheckUpdatesFromTray();
         _trayIcon.ExitRequested += (_, _) => Dispatcher.BeginInvoke(ExitApplication);
 
-        _mainWindow.TrayBalloonRequested += (_, args) => _trayIcon.ShowBalloonTip(args.Title, args.Message);
-        _mainWindow.RecordingStateChanged += (_, state) => _trayIcon.SetRecordingState(state);
+        _keepAwake.StateChanged += OnKeepAwakeStateChanged;
+        _mainWindow.TrayBalloonRequested += OnTrayBalloonRequested;
+        _mainWindow.RecordingStateChanged += OnRecordingStateChanged;
 
         _singleInstance.StartListening(() =>
         {
@@ -199,16 +208,40 @@ public partial class App : Application
         e.SetObserved();
     }
 
+    private void OnKeepAwakeStateChanged(object? sender, KeepAwakeState state) => _trayIcon?.SetKeepAwakeState(state);
+
+    private void OnTrayBalloonRequested(object? sender, TrayBalloonArgs args) => _trayIcon?.ShowBalloonTip(args.Title, args.Message);
+
+    private void OnRecordingStateChanged(object? sender, RecordingState state) => _trayIcon?.SetRecordingState(state);
+
+    private static void SafeDispose(IDisposable? disposable)
+    {
+        try { disposable?.Dispose(); } catch { }
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
         DispatcherUnhandledException -= OnDispatcherUnhandledException;
         TaskScheduler.UnobservedTaskException -= OnUnobservedTaskException;
-        ThemeService.StopSystemThemeWatcher();
-        _trayIcon?.Dispose();
-        _aiClient?.Dispose();
-        _historyService?.Dispose();
-        _recordingHistoryService?.Dispose();
-        _singleInstance?.Dispose();
+
+        if (_keepAwake is not null)
+        {
+            _keepAwake.StateChanged -= OnKeepAwakeStateChanged;
+        }
+
+        if (_mainWindow is not null)
+        {
+            _mainWindow.TrayBalloonRequested -= OnTrayBalloonRequested;
+            _mainWindow.RecordingStateChanged -= OnRecordingStateChanged;
+        }
+
+        try { ThemeService.StopSystemThemeWatcher(); } catch { }
+        SafeDispose(_keepAwake);
+        SafeDispose(_trayIcon);
+        SafeDispose(_aiClient);
+        SafeDispose(_historyService);
+        SafeDispose(_recordingHistoryService);
+        SafeDispose(_singleInstance);
         base.OnExit(e);
     }
 }
