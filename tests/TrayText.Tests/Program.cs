@@ -2043,6 +2043,20 @@ internal static class Program
                     out _, out _),
                 "Relative target path must be rejected");
 
+            AssertTrue(
+                InPlaceUpdateService.TryParseHandoffApplyArgs(
+                    ["--handoff-apply", "4321", @"C:\traytext\TrayText.exe"],
+                    out var handoffPid, out var handoffTarget),
+                "Valid handoff apply args must parse");
+            AssertEqual(4321, handoffPid);
+            AssertEqual(@"C:\traytext\TrayText.exe", handoffTarget);
+
+            AssertTrue(
+                !InPlaceUpdateService.TryParseHandoffApplyArgs(
+                    ["--handoff-apply", "4321", @"C:\Windows\System32\cmd.exe"],
+                    out _, out _),
+                "Non-TrayText handoff target must be rejected");
+
             var p = new ApiProfile { Name = "DeepSeek Prod" };
             AssertEqual("DeepSeek Prod", p.ToString());
 

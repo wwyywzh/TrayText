@@ -24,6 +24,7 @@ public static class InPlaceUpdateService
 {
     public const string WaitPidArg = "--wait-pid";
     public const string ElevatedApplyArg = "--elevated-apply";
+    public const string HandoffApplyArg = "--handoff-apply";
     public const string OldExeExtension = ".old";
     public const string MainExeFileName = "TrayText.exe";
 
@@ -103,6 +104,23 @@ public static class InPlaceUpdateService
                 return (false, isEnglish
                     ? $"Failed to request administrator permission: {ex.Message}"
                     : $"请求管理员权限失败：{ex.Message}");
+            }
+        }
+
+        // 真实运行环境下优先走非提权接力模式：先启动暂存的新版 EXE 等待当前进程完全退出后再替换 TrayText.exe，
+        // 避免单文件 EXE（lite）在旧进程仍运行时被改名/覆盖导致后续延迟加载 NAudio.Core 等程序集失败。
+        if (startNewProcess is null)
+        {
+            try
+            {
+                if (StartHandoffApplyProcess(stagedPath, currentProcessId, currentPath))
+                {
+                    return (true, null);
+                }
+            }
+            catch
+            {
+                // 若启动接力进程失败（如目录权限受限），回退到原有原子重命名流程或提权兜底
             }
         }
 
@@ -469,7 +487,26 @@ public static class InPlaceUpdateService
         return true;
     }
 
+    private static bool StartHandoffApplyProcess(string stagedExePath, int oldProcessId, string targetExePath)
+    {
+        var psi = new ProcessStartInfo(stagedExePath)
+        {
+            WorkingDirectory = Path.GetDirectoryName(stagedExePath) ?? string.Empty,
+            UseShellExecute = false,
+            Arguments = $"{HandoffApplyArg} {oldProcessId} {QuoteWindowsArgument(targetExePath)}"
+        };
+
+        using var proc = Process.Start(psi);
+        return proc is not null;
+    }
+
+    public static bool TryParseHandoffApplyArgs(string[]? args, out int oldProcessId, out string targetExePath)
+        => TryParseApplyArgs(args, HandoffApplyArg, out oldProcessId, out targetExePath);
+
     public static bool TryParseElevatedApplyArgs(string[]? args, out int oldProcessId, out string targetExePath)
+        => TryParseApplyArgs(args, ElevatedApplyArg, out oldProcessId, out targetExePath);
+
+    private static bool TryParseApplyArgs(string[]? args, string expectedFlag, out int oldProcessId, out string targetExePath)
     {
         oldProcessId = 0;
         targetExePath = string.Empty;
@@ -480,7 +517,7 @@ public static class InPlaceUpdateService
 
         for (var i = 0; i < args.Length - 2; i++)
         {
-            if (string.Equals(args[i], ElevatedApplyArg, StringComparison.OrdinalIgnoreCase) &&
+            if (string.Equals(args[i], expectedFlag, StringComparison.OrdinalIgnoreCase) &&
                 int.TryParse(args[i + 1], NumberStyles.Integer, CultureInfo.InvariantCulture, out oldProcessId) &&
                 oldProcessId > 0 &&
                 !string.IsNullOrWhiteSpace(args[i + 2]))

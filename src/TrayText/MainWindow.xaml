@@ -375,7 +375,8 @@
                                     BorderThickness="1"
                                     CornerRadius="8"
                                     Padding="10,7"
-                                    Margin="0,0,0,8">
+                                    Margin="0,0,0,8"
+                                    ClipToBounds="True">
                                 <Grid>
                                     <Grid.RowDefinitions>
                                         <RowDefinition Height="Auto" />
@@ -505,6 +506,7 @@
                                                 Minimum="0"
                                                 Maximum="1000"
                                                 Value="0"
+                                                MinWidth="52"
                                                 SmallChange="5"
                                                 LargeChange="100"
                                                 Margin="0,0,8,0"
@@ -849,6 +851,8 @@
             <!-- Collapsible Right History Drawer (docked on wide windows, overlays on narrow windows) -->
             <Border x:Name="HistoryDrawerBorder"
                     Grid.Column="1"
+                    Panel.ZIndex="10"
+                    ClipToBounds="True"
                     Background="{DynamicResource CardBgBrush}"
                     BorderBrush="{DynamicResource BorderBrushLight}"
                     BorderThickness="1,0,0,0"
@@ -948,7 +952,7 @@
                     </Border>
 
                     <!-- History Flat Hairline Rows List -->
-                    <Grid Grid.Row="1">
+                    <Grid Grid.Row="1" ClipToBounds="True">
                         <ListBox x:Name="HistoryListBox"
                                  Background="Transparent"
                                  BorderThickness="0"

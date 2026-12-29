@@ -49,6 +49,30 @@ public partial class App : Application
             return;
         }
 
+        // 非提权原地升级接力：由旧进程启动暂存的新版 EXE，等待旧进程彻底退出后再替换 TrayText.exe，
+        // 避免在单文件 EXE 仍运行时改名/覆盖导致旧进程后续延迟加载程序集（如 NAudio.Core）失败。
+        if (InPlaceUpdateService.TryParseHandoffApplyArgs(e.Args, out var handoffOldPid, out var handoffTargetExePath))
+        {
+            if (!InPlaceUpdateService.ExecuteElevatedApply(
+                    Environment.ProcessPath ?? string.Empty,
+                    handoffOldPid,
+                    handoffTargetExePath,
+                    out var handoffError,
+                    enforceFallbackStagingDir: false))
+            {
+                MessageBox.Show(
+                    string.IsNullOrWhiteSpace(handoffError)
+                        ? "Update failed. The existing executable was not modified."
+                        : $"Update failed:\n{handoffError}",
+                    "TrayText",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
+
+            Shutdown(0);
+            return;
+        }
+
         // 原地升级接力：新版由旧版以 --wait-pid 启动，需先等旧进程退出再接管单实例与清理备份。
         // 暂存目录由新旧进程按固定规则推导（程序目录下 .traytext-update-staging），不从命令行接收。
         var appDir = Path.GetDirectoryName(Environment.ProcessPath);
@@ -116,7 +140,7 @@ public partial class App : Application
         _trayIcon.ToggleRecordingRequested += (_, _) => _mainWindow.ToggleMeetingRecordingFromTray();
         _trayIcon.OpenSettingsRequested += (_, _) => _mainWindow.OpenSettingsFromTray();
         _trayIcon.CheckUpdatesRequested += (_, _) => _mainWindow.CheckUpdatesFromTray();
-        _trayIcon.ExitRequested += (_, _) => ExitApplication();
+        _trayIcon.ExitRequested += (_, _) => Dispatcher.BeginInvoke(ExitApplication);
 
         _mainWindow.TrayBalloonRequested += (_, args) => _trayIcon.ShowBalloonTip(args.Title, args.Message);
         _mainWindow.RecordingStateChanged += (_, state) => _trayIcon.SetRecordingState(state);
@@ -137,10 +161,24 @@ public partial class App : Application
         }
     }
 
+    private int _exiting;
+
     public void ExitApplication()
     {
+        if (Interlocked.Exchange(ref _exiting, 1) != 0)
+        {
+            return;
+        }
+
         // 原地升级交接时也复用此路径：立即退出，让出单实例锁与旧 EXE 文件句柄
-        _mainWindow?.PrepareForExit();
+        try
+        {
+            _mainWindow?.PrepareForExit();
+        }
+        catch
+        {
+        }
+
         Shutdown(0);
     }
 

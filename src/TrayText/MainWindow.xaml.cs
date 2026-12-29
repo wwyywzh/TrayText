@@ -266,39 +266,55 @@ public partial class MainWindow : Window
         ScheduleAutoUpdateCheck();
     }
 
+    private int _exitPrepared;
+
+    private static void SafeDisposeCts(ref CancellationTokenSource? ctsField)
+    {
+        var cts = Interlocked.Exchange(ref ctsField, null);
+        if (cts is null)
+        {
+            return;
+        }
+
+        try { cts.Cancel(); } catch { }
+        try { cts.Dispose(); } catch { }
+    }
+
     public void PrepareForExit()
     {
+        if (Interlocked.Exchange(ref _exitPrepared, 1) != 0)
+        {
+            return;
+        }
+
         _isExiting = true;
         ThemeService.ThemeChanged -= OnThemeChanged;
-        _activeCts?.Cancel();
-        _activeCts?.Dispose();
-        _updateCheckCts?.Cancel();
-        _updateCheckCts?.Dispose();
-        _updateDownloadCts?.Cancel();
-        _updateDownloadCts?.Dispose();
-        _renderTimer.Stop();
-        _audioPlaybackTimer.Stop();
+        SafeDisposeCts(ref _activeCts);
+        SafeDisposeCts(ref _updateCheckCts);
+        SafeDisposeCts(ref _updateDownloadCts);
+        try { _renderTimer.Stop(); } catch { }
+        try { _audioPlaybackTimer.Stop(); } catch { }
         _speechService.SpeakingChanged -= OnSpeechStateChanged;
-        _speechService.Dispose();
+        try { _speechService.Dispose(); } catch { }
         _audioPlayback.StateChanged -= OnAudioPlaybackStateChanged;
         _audioPlayback.PlaybackFailed -= OnAudioPlaybackFailed;
-        _audioPlayback.Stop();
-        _audioPlayback.SetSource(null);
+        try { _audioPlayback.Stop(); } catch { }
+        try { _audioPlayback.SetSource(null); } catch { }
         if (_ownsAudioPlayback)
         {
-            _audioPlayback.Dispose();
+            try { _audioPlayback.Dispose(); } catch { }
         }
         _audioRecorder.StatusUpdated -= OnRecordingStatusUpdated;
         _audioRecorder.WarningOccurred -= OnRecordingWarningOccurred;
-        _audioRecorder.Dispose();
-        CleanupTemporaryAudioFile(_attachedAudio);
+        try { _audioRecorder.Dispose(); } catch { }
+        try { CleanupTemporaryAudioFile(_attachedAudio); } catch { }
         _attachedAudio = null;
         if (_ownsRecordingHistoryService)
         {
-            _recordingHistoryService.Dispose();
+            try { _recordingHistoryService.Dispose(); } catch { }
         }
-        _memoryTrimService.Dispose();
-        _hotKeyManager.Dispose();
+        try { _memoryTrimService.Dispose(); } catch { }
+        try { _hotKeyManager.Dispose(); } catch { }
     }
 
     public static string GetCurrentAppVersion()
@@ -449,8 +465,7 @@ public partial class MainWindow : Window
         }
 
         _autoUpdateCheckScheduled = true;
-        _updateCheckCts?.Cancel();
-        _updateCheckCts?.Dispose();
+        SafeDisposeCts(ref _updateCheckCts);
         var cts = new CancellationTokenSource();
         _updateCheckCts = cts;
         var token = cts.Token;
@@ -503,8 +518,7 @@ public partial class MainWindow : Window
             SetStatus(L.Get("Main.CheckingUpdates"));
         }
 
-        _updateCheckCts?.Cancel();
-        _updateCheckCts?.Dispose();
+        SafeDisposeCts(ref _updateCheckCts);
         var cts = new CancellationTokenSource();
         _updateCheckCts = cts;
         var settingsSnapshot = _settings.Clone();
@@ -589,8 +603,7 @@ public partial class MainWindow : Window
         }
 
         _isUpdatingInPlace = true;
-        _updateDownloadCts?.Cancel();
-        _updateDownloadCts?.Dispose();
+        SafeDisposeCts(ref _updateDownloadCts);
         _updateDownloadCts = new CancellationTokenSource();
         var ct = _updateDownloadCts.Token;
 
@@ -1125,8 +1138,7 @@ public partial class MainWindow : Window
             }
         }
 
-        _activeCts?.Cancel();
-        _activeCts?.Dispose();
+        SafeDisposeCts(ref _activeCts);
         _activeCts = new CancellationTokenSource();
         var ct = _activeCts.Token;
 
@@ -1722,10 +1734,12 @@ public partial class MainWindow : Window
             Grid.SetColumn(HistoryDrawerBorder, 1);
             HistoryDrawerBorder.HorizontalAlignment = HorizontalAlignment.Stretch;
             HistoryDrawerBorder.Width = double.NaN;
+            HistoryDrawerBorder.Effect = null;
+            HistoryDrawerBorder.SetResourceReference(Border.BorderBrushProperty, "BorderBrushLight");
             return;
         }
 
-        // 宽屏并排停靠（保证主区至少保留 ~620px 避免挤压变形），窄屏改为右侧覆盖
+        // 宽屏并排停靠（保证主区至少保留 ~620px 避免挤压变形），窄屏改为右侧浮层覆盖并带阴影隔离
         var effectiveWidth = ActualWidth > 0 ? ActualWidth : Width;
         if (effectiveWidth >= HistoryDrawerDockMinWidth)
         {
@@ -1733,13 +1747,24 @@ public partial class MainWindow : Window
             Grid.SetColumn(HistoryDrawerBorder, 1);
             HistoryDrawerBorder.HorizontalAlignment = HorizontalAlignment.Stretch;
             HistoryDrawerBorder.Width = double.NaN;
+            HistoryDrawerBorder.Effect = null;
+            HistoryDrawerBorder.SetResourceReference(Border.BorderBrushProperty, "BorderBrushLight");
         }
         else
         {
             HistoryColumn.Width = new GridLength(0);
             Grid.SetColumn(HistoryDrawerBorder, 0);
             HistoryDrawerBorder.HorizontalAlignment = HorizontalAlignment.Right;
-            HistoryDrawerBorder.Width = 294;
+            HistoryDrawerBorder.Width = Math.Clamp(effectiveWidth - 28, 220, 294);
+            HistoryDrawerBorder.SetResourceReference(Border.BorderBrushProperty, "BorderStrongBrush");
+            HistoryDrawerBorder.Effect = new System.Windows.Media.Effects.DropShadowEffect
+            {
+                Color = System.Windows.Media.Colors.Black,
+                BlurRadius = 18,
+                ShadowDepth = 0,
+                Opacity = ThemeService.IsDark ? 0.38 : 0.14,
+                Direction = 180
+            };
         }
     }
 
