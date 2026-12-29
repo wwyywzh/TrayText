@@ -825,7 +825,7 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- Recent History Card (N configurable up to 20) -->
+                    <!-- Recent History Card (retention in days 0-365; starred entries kept forever) -->
                     <Border Style="{StaticResource FluentCardStyle}" Padding="18,14" Margin="0,0,0,12">
                         <StackPanel>
                             <TextBlock x:Name="SectionHistoryTitle" FontSize="13.5" FontWeight="SemiBold"
@@ -837,26 +837,31 @@
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
-                                    <TextBlock x:Name="HistoryMaxCountLabel" FontSize="13" FontWeight="Medium"
+                                    <TextBlock x:Name="HistoryRetentionDaysLabel" FontSize="13" FontWeight="Medium"
                                                Foreground="{DynamicResource TextPrimaryBrush}" />
-                                    <TextBlock x:Name="HistoryMaxCountHint" FontSize="11.5"
+                                    <TextBlock x:Name="HistoryRetentionDaysHint" FontSize="11.5"
                                                Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,2,0,0" TextWrapping="Wrap" />
                                 </StackPanel>
 
-                                <!-- Stepper strictly bounded to [0, 20] -->
+                                <!-- Stepper strictly bounded to [0, 365] days -->
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                                     <Button x:Name="HistoryDecButton"
                                             Style="{StaticResource ActionButtonStyle}"
                                             Content="−"
                                             Width="32" Height="32" Padding="0"
                                             Click="HistoryDecButton_Click" />
-                                    <TextBox x:Name="HistoryMaxCountTextBox"
+                                    <TextBox x:Name="HistoryRetentionDaysTextBox"
                                              Style="{StaticResource ModernTextBoxStyle}"
-                                             Width="54" Height="32"
+                                             Width="60" Height="32"
                                              Margin="6,0,6,0"
+                                             MaxLength="4"
+                                             InputMethod.IsInputMethodEnabled="False"
                                              HorizontalContentAlignment="Center"
                                              VerticalContentAlignment="Center"
-                                             TextChanged="HistoryMaxCountTextBox_TextChanged" />
+                                             PreviewTextInput="HistoryRetentionDaysTextBox_PreviewTextInput"
+                                             DataObject.Pasting="HistoryRetentionDaysTextBox_Pasting"
+                                             LostFocus="HistoryRetentionDaysTextBox_LostFocus"
+                                             TextChanged="HistoryRetentionDaysTextBox_TextChanged" />
                                     <Button x:Name="HistoryIncButton"
                                             Style="{StaticResource ActionButtonStyle}"
                                             Content="+"

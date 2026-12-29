@@ -20,8 +20,27 @@ public readonly record struct TrayBalloonArgs(string Title, string Message);
 
 public partial class MainWindow : Window
 {
-    private sealed class HistoryDisplayItem(HistoryEntry entry, string timeLabel, string copyLabel, string deleteLabel)
+    private static readonly SolidColorBrush OverlayScrimLightBrush = CreateFrozenBrush(Color.FromArgb(0x34, 0, 0, 0));
+    private static readonly SolidColorBrush OverlayScrimDarkBrush = CreateFrozenBrush(Color.FromArgb(0x66, 0, 0, 0));
+
+    private static SolidColorBrush CreateFrozenBrush(Color color)
     {
+        var b = new SolidColorBrush(color);
+        b.Freeze();
+        return b;
+    }
+
+    private sealed class HistoryDisplayItem(
+        HistoryEntry entry,
+        string timeLabel,
+        string copyLabel,
+        string deleteLabel,
+        string starToolTip) : INotifyPropertyChanged
+    {
+        private string _starToolTip = starToolTip;
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+
         public HistoryEntry Entry { get; } = entry;
         public string ActionName => string.IsNullOrWhiteSpace(Entry.ActionName) ? "-" : Entry.ActionName;
         public string TimeLabel { get; } = timeLabel;
@@ -29,6 +48,18 @@ public partial class MainWindow : Window
         public string OutputPreview { get; } = ToSingleLinePreview(entry.OutputText, 140);
         public string CopyButtonLabel { get; } = copyLabel;
         public string DeleteButtonLabel { get; } = deleteLabel;
+        public bool IsStarred => Entry.IsStarred;
+        public string StarGlyph => Entry.IsStarred ? "★" : "☆";
+        public string StarToolTip => _starToolTip;
+
+        public void SetStarredState(bool isStarred, string newToolTip)
+        {
+            Entry.IsStarred = isStarred;
+            _starToolTip = newToolTip;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsStarred)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(StarGlyph)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(StarToolTip)));
+        }
 
         private static string ToSingleLinePreview(string? text, int maxLen)
         {
@@ -98,6 +129,13 @@ public partial class MainWindow : Window
     private bool _initialSetupChecked;
     private bool _autoUpdateCheckScheduled;
     private bool _isHistoryDrawerOpen;
+    private bool _historyStarredOnly;
+    private double? _historyAutoExpandedBaseWidth;
+    private double? _historyAutoExpandedBaseLeft;
+    private double? _historyAutoExpandedTargetLeft;
+    private double? _historyAutoExpandedTargetWidth;
+    private bool _suppressAutoExpandClearOnResize;
+    internal Func<Rect>? WorkAreaProviderOverride { get; set; }
     private int _activeHistoryTab;
     private bool _suppressHistorySelection;
     private bool _suppressRecordingSelection;
@@ -183,7 +221,7 @@ public partial class MainWindow : Window
         _audioRecorder.StatusUpdated += OnRecordingStatusUpdated;
         _audioRecorder.WarningOccurred += OnRecordingWarningOccurred;
 
-        _historyService.Load(_settings.HistoryMaxCount, _settings.PersistHistory);
+        _historyService.Load(_settings.HistoryRetentionDays, _settings.PersistHistory);
 
         _renderTimer = new DispatcherTimer
         {
@@ -219,6 +257,11 @@ public partial class MainWindow : Window
             loadWarnings.Add(_recordingHistoryService.LastLoadWarning);
         }
 
+        if (!string.IsNullOrWhiteSpace(_historyService.LastLoadWarning))
+        {
+            loadWarnings.Add(_historyService.LastLoadWarning);
+        }
+
         if (loadWarnings.Count > 0)
         {
             SetStatus(L.Format("Main.Failed", string.Join("; ", loadWarnings)), isError: true);
@@ -231,7 +274,17 @@ public partial class MainWindow : Window
 
     private void OnThemeChanged(object? sender, EventArgs e)
     {
-        if (_isExiting || !_settings.RenderMarkdown || _themeRenderPending)
+        if (_isExiting)
+        {
+            return;
+        }
+
+        if (_isHistoryDrawerOpen)
+        {
+            UpdateHistoryDrawerLayout();
+        }
+
+        if (!_settings.RenderMarkdown || _themeRenderPending)
         {
             return;
         }
@@ -431,9 +484,29 @@ public partial class MainWindow : Window
 
     private void Window_SizeChanged(object sender, SizeChangedEventArgs e)
     {
+        if (!_suppressAutoExpandClearOnResize &&
+            _historyAutoExpandedTargetWidth.HasValue &&
+            Math.Abs(Width - _historyAutoExpandedTargetWidth.Value) >= 2.0)
+        {
+            // 用户手动拖拽调整过窗口宽度，关闭历史抽屉时不再强行恢复旧宽度
+            ClearHistoryAutoExpandState();
+        }
+
         if (_isHistoryDrawerOpen)
         {
             UpdateHistoryDrawerLayout();
+        }
+    }
+
+    private void Window_LocationChanged(object? sender, EventArgs e)
+    {
+        if (!_suppressAutoExpandClearOnResize &&
+            _historyAutoExpandedTargetLeft.HasValue &&
+            Math.Abs(Left - _historyAutoExpandedTargetLeft.Value) >= 2.0)
+        {
+            // 用户手动拖动过窗口位置，收起历史抽屉时不再恢复原 Left 坐标
+            _historyAutoExpandedBaseLeft = null;
+            _historyAutoExpandedTargetLeft = null;
         }
     }
 
@@ -1335,7 +1408,7 @@ public partial class MainWindow : Window
             _renderTimer.Stop();
             FlushOutputToUi();
 
-            // 记录最近 N 次成功操作（N 上限 20）；图片和音频不落盘仅记录轻量标记
+            // 记录最近成功操作（按保留天数清理，星标记录豁免）；图片和音频不落盘仅记录轻量标记
             string finalAnswer;
             string finalReasoning;
             lock (_answerBuilder)
@@ -1344,7 +1417,7 @@ public partial class MainWindow : Window
                 finalReasoning = _reasoningBuilder.ToString();
             }
 
-            // 若当前处理的是永久保存的会议录音，将转写文字稿 / AI 纪要同步写回会议录音历史（不受 20 条上限限制）
+            // 若当前处理的是永久保存的会议录音，将转写文字稿 / AI 纪要同步写回会议录音历史（不受文字历史保留天数限制）
             if (!string.IsNullOrWhiteSpace(finalAnswer) &&
                 attachedAudio is { RecordingId.Length: > 0 } persistentAudio)
             {
@@ -1378,7 +1451,7 @@ public partial class MainWindow : Window
 
             var historySaveResult = new HistoryOperationResult(true);
             if (!string.IsNullOrWhiteSpace(finalAnswer) &&
-                _settings.HistoryMaxCount > 0 &&
+                _settings.HistoryRetentionDays > 0 &&
                 !transcriptStoredInRecording)
             {
                 historySaveResult = await _historyService.AddRecordAsync(
@@ -1393,7 +1466,7 @@ public partial class MainWindow : Window
                         ReasoningText = finalReasoning,
                         ElapsedSeconds = sw.Elapsed.TotalSeconds
                     },
-                    _settings.HistoryMaxCount,
+                    _settings.HistoryRetentionDays,
                     _settings.PersistHistory);
                 RefreshHistoryList();
             }
@@ -1699,6 +1772,7 @@ public partial class MainWindow : Window
 
         HistoryListBox.Visibility = isRecordings ? Visibility.Collapsed : Visibility.Visible;
         RecordingsListBox.Visibility = isRecordings ? Visibility.Visible : Visibility.Collapsed;
+        HistoryStarFilterButton.Visibility = isRecordings ? Visibility.Collapsed : Visibility.Visible;
         HistorySearchPlaceholder.Text = isRecordings
             ? L.Get("Main.HistoryRecordingsSearchPlaceholder")
             : L.Get("Main.HistorySearchPlaceholder");
@@ -1709,12 +1783,24 @@ public partial class MainWindow : Window
 
     private void SetHistoryDrawerOpen(bool open)
     {
+        var wasOpen = _isHistoryDrawerOpen;
         _isHistoryDrawerOpen = open;
         _reclickCandidateEntry = null;
         _reclickCandidateRecording = null;
         HistoryToggleButton.IsChecked = open;
+
+        double? overrideWidth = null;
+        if (!wasOpen && open)
+        {
+            overrideWidth = TryAutoExpandForHistoryDrawer();
+        }
+        else if (wasOpen && !open)
+        {
+            TryRestoreWidthAfterHistoryDrawer();
+        }
+
         HistoryDrawerBorder.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
-        UpdateHistoryDrawerLayout();
+        UpdateHistoryDrawerLayout(overrideWidth);
 
         if (open)
         {
@@ -1723,10 +1809,160 @@ public partial class MainWindow : Window
         }
     }
 
+    private void ClearHistoryAutoExpandState()
+    {
+        _historyAutoExpandedBaseWidth = null;
+        _historyAutoExpandedBaseLeft = null;
+        _historyAutoExpandedTargetLeft = null;
+        _historyAutoExpandedTargetWidth = null;
+    }
+
+    private Rect GetCurrentMonitorWorkAreaDip()
+    {
+        if (WorkAreaProviderOverride is { } overrideProvider)
+        {
+            return overrideProvider();
+        }
+
+        try
+        {
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero)
+            {
+                var screen = System.Windows.Forms.Screen.FromHandle(hwnd);
+                var wa = screen.WorkingArea;
+                var source = PresentationSource.FromVisual(this);
+                if (source?.CompositionTarget is { } ct)
+                {
+                    var topLeft = ct.TransformFromDevice.Transform(new Point(wa.Left, wa.Top));
+                    var bottomRight = ct.TransformFromDevice.Transform(new Point(wa.Right, wa.Bottom));
+                    var w = bottomRight.X - topLeft.X;
+                    var h = bottomRight.Y - topLeft.Y;
+                    if (w > 200 && h > 200)
+                    {
+                        return new Rect(topLeft.X, topLeft.Y, w, h);
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return SystemParameters.WorkArea;
+    }
+
+    private double? TryAutoExpandForHistoryDrawer()
+    {
+        if (WindowState != WindowState.Normal)
+        {
+            ClearHistoryAutoExpandState();
+            return null;
+        }
+
+        var currentWidth = ActualWidth > 0 ? ActualWidth : Width;
+        if (double.IsNaN(currentWidth) || currentWidth >= HistoryDrawerDockMinWidth)
+        {
+            ClearHistoryAutoExpandState();
+            return null;
+        }
+
+        var workArea = GetCurrentMonitorWorkAreaDip();
+        var maxFitWidth = Math.Max(MinWidth, workArea.Width - 16);
+        var desiredWidth = Math.Min(
+            Math.Max(currentWidth + HistoryDrawerDockedWidth, HistoryDrawerDockMinWidth),
+            maxFitWidth);
+
+        // 仅当屏幕空间足以放下并排停靠（>= HistoryDrawerDockMinWidth）时自动加宽；否则保持宽度走带半透明遮罩的浮层模式
+        if (desiredWidth < HistoryDrawerDockMinWidth || desiredWidth <= currentWidth + 1)
+        {
+            ClearHistoryAutoExpandState();
+            return null;
+        }
+
+        _suppressAutoExpandClearOnResize = true;
+        try
+        {
+            _historyAutoExpandedBaseWidth = currentWidth;
+            _historyAutoExpandedBaseLeft = null;
+            _historyAutoExpandedTargetLeft = null;
+
+            Width = desiredWidth;
+            _historyAutoExpandedTargetWidth = Width;
+
+            if (!double.IsNaN(Left) && Left + Width > workArea.Right)
+            {
+                var origLeft = Left;
+                var shiftedLeft = Math.Max(workArea.Left, workArea.Right - Width);
+                if (Math.Abs(shiftedLeft - origLeft) >= 1.0)
+                {
+                    _historyAutoExpandedBaseLeft = origLeft;
+                    Left = shiftedLeft;
+                    _historyAutoExpandedTargetLeft = Left;
+                }
+            }
+
+            return Width;
+        }
+        finally
+        {
+            _suppressAutoExpandClearOnResize = false;
+        }
+    }
+
+    private void TryRestoreWidthAfterHistoryDrawer()
+    {
+        if (!_historyAutoExpandedBaseWidth.HasValue)
+        {
+            return;
+        }
+
+        var baseWidth = _historyAutoExpandedBaseWidth.Value;
+        var baseLeft = _historyAutoExpandedBaseLeft;
+        var targetLeft = _historyAutoExpandedTargetLeft;
+        var targetWidth = _historyAutoExpandedTargetWidth;
+        ClearHistoryAutoExpandState();
+
+        if (WindowState != WindowState.Normal)
+        {
+            return;
+        }
+
+        if (targetWidth.HasValue && Math.Abs(Width - targetWidth.Value) >= 2.0)
+        {
+            return;
+        }
+
+        _suppressAutoExpandClearOnResize = true;
+        try
+        {
+            Width = Math.Max(MinWidth, baseWidth);
+            if (baseLeft.HasValue &&
+                targetLeft.HasValue &&
+                !double.IsNaN(Left) &&
+                Math.Abs(Left - targetLeft.Value) < 2.0)
+            {
+                Left = baseLeft.Value;
+            }
+        }
+        finally
+        {
+            _suppressAutoExpandClearOnResize = false;
+        }
+    }
+
+    private void HistoryOverlayScrim_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_isHistoryDrawerOpen)
+        {
+            SetHistoryDrawerOpen(false);
+        }
+    }
+
     internal const double HistoryDrawerDockedWidth = 298;
     internal const double HistoryDrawerDockMinWidth = 920;
 
-    private void UpdateHistoryDrawerLayout()
+    private void UpdateHistoryDrawerLayout(double? overrideWidth = null)
     {
         if (!_isHistoryDrawerOpen)
         {
@@ -1736,11 +1972,20 @@ public partial class MainWindow : Window
             HistoryDrawerBorder.Width = double.NaN;
             HistoryDrawerBorder.Effect = null;
             HistoryDrawerBorder.SetResourceReference(Border.BorderBrushProperty, "BorderBrushLight");
+            KeyboardNavigation.SetTabNavigation(HistoryDrawerBorder, KeyboardNavigationMode.Continue);
+            if (MainWorkspaceGrid is not null)
+            {
+                KeyboardNavigation.SetTabNavigation(MainWorkspaceGrid, KeyboardNavigationMode.Continue);
+            }
+            if (HistoryOverlayScrim is not null)
+            {
+                HistoryOverlayScrim.Visibility = Visibility.Collapsed;
+            }
             return;
         }
 
-        // 宽屏并排停靠（保证主区至少保留 ~620px 避免挤压变形），窄屏改为右侧浮层覆盖并带阴影隔离
-        var effectiveWidth = ActualWidth > 0 ? ActualWidth : Width;
+        // 宽屏并排停靠（保证主区至少保留 ~620px 避免挤压变形），窄屏改为带半透明遮罩的右侧浮层覆盖
+        var effectiveWidth = overrideWidth ?? (ActualWidth > 0 ? ActualWidth : Width);
         if (effectiveWidth >= HistoryDrawerDockMinWidth)
         {
             HistoryColumn.Width = new GridLength(HistoryDrawerDockedWidth);
@@ -1749,33 +1994,67 @@ public partial class MainWindow : Window
             HistoryDrawerBorder.Width = double.NaN;
             HistoryDrawerBorder.Effect = null;
             HistoryDrawerBorder.SetResourceReference(Border.BorderBrushProperty, "BorderBrushLight");
+            KeyboardNavigation.SetTabNavigation(HistoryDrawerBorder, KeyboardNavigationMode.Continue);
+            if (MainWorkspaceGrid is not null)
+            {
+                KeyboardNavigation.SetTabNavigation(MainWorkspaceGrid, KeyboardNavigationMode.Continue);
+            }
+            if (HistoryOverlayScrim is not null)
+            {
+                HistoryOverlayScrim.Visibility = Visibility.Collapsed;
+            }
         }
         else
         {
             HistoryColumn.Width = new GridLength(0);
             Grid.SetColumn(HistoryDrawerBorder, 0);
             HistoryDrawerBorder.HorizontalAlignment = HorizontalAlignment.Right;
-            HistoryDrawerBorder.Width = Math.Clamp(effectiveWidth - 28, 220, 294);
+            HistoryDrawerBorder.Width = Math.Clamp(effectiveWidth - 40, 240, 300);
             HistoryDrawerBorder.SetResourceReference(Border.BorderBrushProperty, "BorderStrongBrush");
             HistoryDrawerBorder.Effect = new System.Windows.Media.Effects.DropShadowEffect
             {
                 Color = System.Windows.Media.Colors.Black,
-                BlurRadius = 18,
+                BlurRadius = 22,
                 ShadowDepth = 0,
-                Opacity = ThemeService.IsDark ? 0.38 : 0.14,
+                Opacity = ThemeService.IsDark ? 0.45 : 0.18,
                 Direction = 180
             };
+            KeyboardNavigation.SetTabNavigation(HistoryDrawerBorder, KeyboardNavigationMode.Cycle);
+            if (MainWorkspaceGrid is not null)
+            {
+                KeyboardNavigation.SetTabNavigation(MainWorkspaceGrid, KeyboardNavigationMode.None);
+            }
+            if (HistoryOverlayScrim is not null)
+            {
+                HistoryOverlayScrim.Background = ThemeService.IsDark ? OverlayScrimDarkBrush : OverlayScrimLightBrush;
+                HistoryOverlayScrim.Visibility = Visibility.Visible;
+            }
         }
     }
 
     private void UpdateHistoryHeaderAndFooter()
     {
         var totalText = _historyService.Count;
+        var starredText = _historyService.StarredCount;
         var totalRecordings = _recordingHistoryService.Count;
-        var limit = AppSettings.ClampHistoryMaxCount(_settings.HistoryMaxCount);
-        HistoryToggleLabel.Text = limit > 0
-            ? L.Format("Main.HistoryWithCount", totalText, limit)
+        var days = AppSettings.ClampHistoryRetentionDays(_settings.HistoryRetentionDays);
+        HistoryToggleLabel.Text = totalText > 0
+            ? L.Format("Main.HistoryWithCount", totalText)
             : L.Get("Main.History");
+
+        HistoryStarFilterButton.IsChecked = _historyStarredOnly;
+        HistoryStarFilterButton.Content = starredText > 0 ? $"★ {starredText}" : "★";
+        HistoryStarFilterButton.ToolTip = _historyStarredOnly
+            ? L.Get("Main.HistoryStarFilterActiveTip")
+            : L.Get("Main.HistoryStarFilterTip");
+        if (_historyStarredOnly || starredText > 0)
+        {
+            HistoryStarFilterButton.SetResourceReference(Control.ForegroundProperty, "StarActiveBrush");
+        }
+        else
+        {
+            HistoryStarFilterButton.ClearValue(Control.ForegroundProperty);
+        }
 
         UpdateHistoryTabVisuals();
 
@@ -1786,9 +2065,17 @@ public partial class MainWindow : Window
         }
         else
         {
-            HistoryLimitFooterButton.Content = L.Format("Main.HistoryLimitFooter", limit);
+            HistoryLimitFooterButton.Content = days > 0
+                ? L.Format("Main.HistoryRetentionFooter", days)
+                : L.Get("Main.HistoryRetentionDisabledFooter");
             ClearHistoryButton.IsEnabled = totalText > 0;
         }
+    }
+
+    private void HistoryStarFilterButton_Click(object sender, RoutedEventArgs e)
+    {
+        _historyStarredOnly = HistoryStarFilterButton.IsChecked == true;
+        RefreshHistoryList(forcePopulate: true);
     }
 
     private void RefreshHistoryList(bool forcePopulate = false)
@@ -1809,37 +2096,72 @@ public partial class MainWindow : Window
             return;
         }
 
-        var limit = AppSettings.ClampHistoryMaxCount(_settings.HistoryMaxCount);
-        var matched = limit > 0 ? _historyService.Search(query) : [];
-        HistoryCountBadgeText.Text = $"{matched.Count} / {limit}";
+        var days = AppSettings.ClampHistoryRetentionDays(_settings.HistoryRetentionDays);
+        var total = _historyService.Count;
+        var matched = _historyService.Search(query, starredOnly: _historyStarredOnly);
+        HistoryCountBadgeText.Text = _historyStarredOnly
+            ? $"★ {matched.Count}"
+            : (!string.IsNullOrWhiteSpace(query) && matched.Count != total ? $"{matched.Count} / {total}" : total.ToString());
 
         var copyLabel = L.Get("Main.HistoryCopy");
         var deleteLabel = L.Get("Main.HistoryDelete");
+        var addStarTip = L.Get("Main.HistoryStarTip");
+        var removeStarTip = L.Get("Main.HistoryUnstarTip");
         var items = matched
-            .Select(e => new HistoryDisplayItem(e, FormatRelativeTime(e.TimestampUtc), copyLabel, deleteLabel))
+            .Select(e => new HistoryDisplayItem(
+                e,
+                FormatRelativeTime(e.TimestampUtc),
+                copyLabel,
+                deleteLabel,
+                e.IsStarred ? removeStarTip : addStarTip))
             .ToList();
+
+        var scrollViewer = FindDescendant<ScrollViewer>(HistoryListBox);
+        var savedOffset = scrollViewer?.VerticalOffset ?? 0;
+        var selectedId = (HistoryListBox.SelectedItem as HistoryDisplayItem)?.Entry.Id;
 
         _suppressHistorySelection = true;
         try
         {
             HistoryListBox.ItemsSource = items;
-            HistoryListBox.SelectedIndex = -1;
+            if (!string.IsNullOrEmpty(selectedId))
+            {
+                var idx = items.FindIndex(i => string.Equals(i.Entry.Id, selectedId, StringComparison.Ordinal));
+                HistoryListBox.SelectedIndex = idx;
+            }
+            else
+            {
+                HistoryListBox.SelectedIndex = -1;
+            }
         }
         finally
         {
             _suppressHistorySelection = false;
         }
 
+        if (scrollViewer is not null && savedOffset > 0 && items.Count > 0)
+        {
+            scrollViewer.ScrollToVerticalOffset(savedOffset);
+        }
+
         if (items.Count == 0)
         {
             HistoryEmptyText.Visibility = Visibility.Visible;
-            if (limit <= 0)
+            if (_historyStarredOnly && !string.IsNullOrWhiteSpace(query))
             {
-                HistoryEmptyText.Text = L.Get("Main.HistoryDisabled");
+                HistoryEmptyText.Text = L.Format("Main.HistoryStarredNoMatch", query.Trim());
+            }
+            else if (_historyStarredOnly)
+            {
+                HistoryEmptyText.Text = L.Get("Main.HistoryStarredEmpty");
             }
             else if (!string.IsNullOrWhiteSpace(query))
             {
                 HistoryEmptyText.Text = L.Format("Main.HistoryNoMatch", query.Trim());
+            }
+            else if (days <= 0)
+            {
+                HistoryEmptyText.Text = L.Get("Main.HistoryDisabled");
             }
             else
             {
@@ -2037,12 +2359,27 @@ public partial class MainWindow : Window
         }
     }
 
+    private static T? FindDescendant<T>(DependencyObject? root) where T : DependencyObject
+    {
+        if (root is null) return null;
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T typed) return typed;
+            var nested = FindDescendant<T>(child);
+            if (nested is not null) return nested;
+        }
+
+        return null;
+    }
+
     private static bool IsInsideButton(object? source)
     {
         var current = source as DependencyObject;
         while (current is not null)
         {
-            if (current is Button)
+            if (current is System.Windows.Controls.Primitives.ButtonBase)
             {
                 return true;
             }
@@ -2052,7 +2389,9 @@ public partial class MainWindow : Window
                 return false;
             }
 
-            current = VisualTreeHelper.GetParent(current);
+            current = current is Visual or System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(current) ?? LogicalTreeHelper.GetParent(current)
+                : LogicalTreeHelper.GetParent(current);
         }
 
         return false;
@@ -2219,6 +2558,66 @@ public partial class MainWindow : Window
         else
         {
             SetStatus(L.Get("Main.RecordingAudioMissing"), isError: true);
+        }
+    }
+
+    private async void HistoryItemStarButton_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is not Button btn || !btn.IsEnabled)
+        {
+            return;
+        }
+
+        HistoryDisplayItem? displayItem = btn.Tag as HistoryDisplayItem;
+        HistoryEntry? entry = displayItem?.Entry ?? btn.Tag as HistoryEntry;
+        if (entry is null)
+        {
+            return;
+        }
+
+        btn.IsEnabled = false;
+        try
+        {
+            var nextStarred = !entry.IsStarred;
+            var res = await _historyService.ToggleStarAsync(entry.Id, _settings.PersistHistory);
+            if (_isExiting)
+            {
+                return;
+            }
+
+            if (res.Success)
+            {
+                if (!_historyStarredOnly && displayItem is not null)
+                {
+                    displayItem.SetStarredState(
+                        nextStarred,
+                        nextStarred ? L.Get("Main.HistoryUnstarTip") : L.Get("Main.HistoryStarTip"));
+                    UpdateHistoryHeaderAndFooter();
+                }
+                else
+                {
+                    RefreshHistoryList();
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(res.ErrorMessage))
+            {
+                SetStatus(L.Format("Main.HistorySyncFailed", res.ErrorMessage), isError: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!_isExiting)
+            {
+                SetStatus(L.Format("Main.Failed", ex.Message), isError: true);
+            }
+        }
+        finally
+        {
+            if (!_isExiting)
+            {
+                btn.IsEnabled = true;
+            }
         }
     }
 
@@ -2524,9 +2923,14 @@ public partial class MainWindow : Window
             var count = _historyService.Count;
             if (count == 0) return;
 
+            var starred = _historyService.StarredCount;
+            var confirmBody = starred > 0
+                ? L.Format("Main.HistoryClearConfirmBodyWithStarred", count, starred)
+                : L.Format("Main.HistoryClearConfirmBody", count);
+
             var confirm = MessageBox.Show(
                 this,
-                L.Format("Main.HistoryClearConfirmBody", count),
+                confirmBody,
                 L.Get("Main.HistoryClearConfirmTitle"),
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Question);
@@ -2538,6 +2942,11 @@ public partial class MainWindow : Window
 
             ClearHistoryButton.IsEnabled = false;
             var res = await _historyService.ClearAsync(deleteDiskFile: true);
+            if (res.Success)
+            {
+                _historyStarredOnly = false;
+            }
+
             RefreshHistoryList();
             if (res.Success)
             {
@@ -4063,7 +4472,7 @@ public partial class MainWindow : Window
             HideVisionWarning();
             SetStatus(L.Get("Main.SettingsSaved"));
 
-            _ = ApplyHistoryRetentionAfterSettingsSaveAsync(_settings.HistoryMaxCount, _settings.PersistHistory);
+            _ = ApplyHistoryRetentionAfterSettingsSaveAsync(_settings.HistoryRetentionDays, _settings.PersistHistory);
         }
         else
         {
@@ -4074,9 +4483,9 @@ public partial class MainWindow : Window
         AttachAndRegisterHotKey();
     }
 
-    private async Task ApplyHistoryRetentionAfterSettingsSaveAsync(int maxCount, bool persistHistory)
+    private async Task ApplyHistoryRetentionAfterSettingsSaveAsync(int retentionDays, bool persistHistory)
     {
-        var retentionResult = await _historyService.ApplyRetentionAsync(maxCount, persistHistory);
+        var retentionResult = await _historyService.ApplyRetentionAsync(retentionDays, persistHistory);
         if (_isExiting)
         {
             return;

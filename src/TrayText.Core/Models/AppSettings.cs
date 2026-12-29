@@ -149,9 +149,9 @@ public sealed class AppSettings
     public const string DefaultMistralSttModel = "voxtral-mini-transcribe-3";
     public const string DefaultXaiSttModel = "grok-voice-transcribe-2.0";
     public const string DefaultOpenRouterSttModel = "openai/gpt-transcribe";
-    public const int MinHistoryMaxCount = 0;
-    public const int MaxHistoryMaxCount = 20;
-    public const int DefaultHistoryMaxCount = 20;
+    public const int MinHistoryRetentionDays = 0;
+    public const int MaxHistoryRetentionDays = 365;
+    public const int DefaultHistoryRetentionDays = 30;
 
     public string BaseUrl { get; set; } = DefaultOpenAiBaseUrl;
 
@@ -304,9 +304,9 @@ public sealed class AppSettings
     public AppFontSizePreset FontSizePreset { get; set; } = AppFontSizePreset.Normal;
 
     /// <summary>
-    /// 保留最近 N 次操作历史（范围 0~20，0 表示关闭）
+    /// 保留最近 N 天的文字操作历史（范围 0~365，0 表示停止记录新历史；加星标的记录永久保留，不受天数限制）
     /// </summary>
-    public int HistoryMaxCount { get; set; } = DefaultHistoryMaxCount;
+    public int HistoryRetentionDays { get; set; } = DefaultHistoryRetentionDays;
 
     /// <summary>
     /// True: 使用 Windows DPAPI 本地加密保存历史（跨重启保留）；False: 仅本次会话内存保存
@@ -318,9 +318,9 @@ public sealed class AppSettings
     /// </summary>
     public List<string> SeededBuiltInActionIds { get; set; } = [];
 
-    public static int ClampHistoryMaxCount(int value)
+    public static int ClampHistoryRetentionDays(int value)
     {
-        return Math.Clamp(value, MinHistoryMaxCount, MaxHistoryMaxCount);
+        return Math.Clamp(value, MinHistoryRetentionDays, MaxHistoryRetentionDays);
     }
 
     public static List<string> NormalizeCachedModels(IEnumerable<string>? models)
@@ -916,7 +916,7 @@ public sealed class AppSettings
             ThemeMode = ThemeMode,
             ColorTheme = ColorTheme,
             FontSizePreset = FontSizePreset,
-            HistoryMaxCount = ClampHistoryMaxCount(HistoryMaxCount),
+            HistoryRetentionDays = ClampHistoryRetentionDays(HistoryRetentionDays),
             PersistHistory = PersistHistory,
             SeededBuiltInActionIds = NormalizeCachedModels(SeededBuiltInActionIds)
         };

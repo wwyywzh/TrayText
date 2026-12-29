@@ -7,7 +7,7 @@ namespace TrayText.Core.Services;
 public readonly record struct HistoryOperationResult(bool Success, string? ErrorMessage = null);
 
 /// <summary>
-/// 管理最近 N 次操作历史（N 上限严格为 20）。
+/// 管理文字操作历史（不限条数，按最长保存天数自动清理；加星标的记录永久保留，不受天数限制）。
 /// 支持本地 DPAPI 加密持久化（不以明文落盘）或仅本次会话内存留存。
 /// 所有磁盘加密与文件 I/O 均通过串行门控在后台线程顺序执行，避免阻塞 UI 线程与并发写乱序。
 /// </summary>
@@ -20,6 +20,7 @@ public sealed class HistoryService : IDisposable
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
 
+    private readonly Func<DateTimeOffset> _utcNow;
     private readonly object _sync = new();
     private readonly SemaphoreSlim _ioGate = new(1, 1);
     private List<HistoryEntry> _entries = [];
@@ -27,17 +28,20 @@ public sealed class HistoryService : IDisposable
     private long _persistedRevision = -1;
     private bool _lastPersistedEnabled;
     private bool _desiredPersistEnabled;
+    private bool _loadBlockedByIoError;
     private volatile bool _disposed;
 
+    public string? LastLoadWarning { get; private set; }
     public string ConfigDirectory { get; }
     public string HistoryFilePath => Path.Combine(ConfigDirectory, "history.dat");
     public string TempHistoryFilePath => HistoryFilePath + ".tmp";
 
-    public HistoryService(string? configDirectory = null)
+    public HistoryService(string? configDirectory = null, Func<DateTimeOffset>? utcNow = null)
     {
         ConfigDirectory = string.IsNullOrWhiteSpace(configDirectory)
             ? AppDataDirectory.Current
             : configDirectory;
+        _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
     }
 
     public IReadOnlyList<HistoryEntry> GetAll()
@@ -59,75 +63,204 @@ public sealed class HistoryService : IDisposable
         }
     }
 
-    public IReadOnlyList<HistoryEntry> Load(int maxCount, bool persistHistory)
+    public int StarredCount
     {
-        var limit = AppSettings.ClampHistoryMaxCount(maxCount);
-        if (_disposed) return [];
-
-        _ioGate.Wait();
-        try
+        get
         {
             lock (_sync)
             {
-                _entries = [];
-                _revision++;
-
-                if (!persistHistory || limit <= 0)
+                var count = 0;
+                foreach (var e in _entries)
                 {
-                    // 若上次因文件锁定未能删除旧历史文件，启动时自动重试清理，防止旧记录复活
-                    var cleanup = TryDeleteDiskFiles();
+                    if (e.IsStarred) count++;
+                }
+
+                return count;
+            }
+        }
+    }
+
+    private bool ShouldKeepEntry(HistoryEntry entry, int retentionDays, DateTimeOffset cutoffUtc)
+    {
+        if (entry.IsStarred)
+        {
+            return true;
+        }
+
+        return retentionDays > 0 && entry.TimestampUtc >= cutoffUtc;
+    }
+
+    public IReadOnlyList<HistoryEntry> Load(int retentionDays, bool persistHistory)
+    {
+        var days = AppSettings.ClampHistoryRetentionDays(retentionDays);
+        if (_disposed) return [];
+
+        try
+        {
+            _ioGate.Wait();
+        }
+        catch (ObjectDisposedException)
+        {
+            return [];
+        }
+
+        if (_disposed)
+        {
+            SafeReleaseIoGate();
+            return [];
+        }
+
+        try
+        {
+            LastLoadWarning = null;
+
+            if (!persistHistory)
+            {
+                // 若上次因文件锁定未能删除旧历史文件，启动时自动重试清理，防止旧记录复活
+                var cleanup = TryDeleteDiskFiles();
+                lock (_sync)
+                {
+                    _entries = [];
+                    _loadBlockedByIoError = false;
+                    _revision++;
                     _persistedRevision = cleanup.Success ? _revision : -1;
                     _lastPersistedEnabled = false;
                     _desiredPersistEnabled = false;
                     return [];
                 }
+            }
 
-                _desiredPersistEnabled = true;
-
-                if (!File.Exists(HistoryFilePath))
-                {
-                    TryDeleteSingleFile(TempHistoryFilePath, out _);
-                    _persistedRevision = _revision;
-                    _lastPersistedEnabled = true;
-                    return [];
-                }
-
-                try
-                {
-                    var protectedBlob = File.ReadAllText(HistoryFilePath).Trim();
-                    var plainJson = CredentialProtector.Unprotect(protectedBlob);
-                    if (string.IsNullOrWhiteSpace(plainJson))
-                    {
-                        return [];
-                    }
-
-                    var loaded = JsonSerializer.Deserialize<List<HistoryEntry>>(plainJson, JsonOptions);
-                    if (loaded is null || loaded.Count == 0)
-                    {
-                        return [];
-                    }
-
-                    _entries = loaded
-                        .Where(e => !string.IsNullOrWhiteSpace(e.InputText) || !string.IsNullOrWhiteSpace(e.OutputText))
-                        .OrderByDescending(e => e.TimestampUtc)
-                        .Take(limit)
-                        .ToList();
-
-                    foreach (var item in _entries)
-                    {
-                        if (string.IsNullOrWhiteSpace(item.Id))
-                        {
-                            item.Id = Guid.NewGuid().ToString("N")[..10];
-                        }
-                    }
-
-                    _persistedRevision = _revision;
-                    _lastPersistedEnabled = true;
-                    return _entries.Select(e => e.Clone()).ToList();
-                }
-                catch
+            if (!File.Exists(HistoryFilePath))
+            {
+                TryDeleteSingleFile(TempHistoryFilePath, out _);
+                lock (_sync)
                 {
                     _entries = [];
+                    _loadBlockedByIoError = false;
+                    _revision++;
+                    _persistedRevision = _revision;
+                    _lastPersistedEnabled = false;
+                    _desiredPersistEnabled = false;
+                    return [];
+                }
+            }
+
+            string rawFileText;
+            try
+            {
+                rawFileText = ReadAllTextWithRetry(HistoryFilePath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // 瞬时文件锁定或权限错误：绝不把磁盘历史视为空并覆盖清空，等待下次成功加载或用户主动清空
+                LastLoadWarning = ex.Message;
+                lock (_sync)
+                {
+                    _entries = [];
+                    _loadBlockedByIoError = true;
+                    _revision++;
+                    _persistedRevision = -1;
+                    _lastPersistedEnabled = false;
+                    _desiredPersistEnabled = false;
+                    return [];
+                }
+            }
+
+            try
+            {
+                var protectedBlob = rawFileText.Trim();
+                var plainJson = CredentialProtector.Unprotect(protectedBlob);
+                if (string.IsNullOrWhiteSpace(plainJson))
+                {
+                    if (!string.IsNullOrWhiteSpace(protectedBlob))
+                    {
+                        var backup = TryBackupCorruptHistoryFile();
+                        LastLoadWarning = string.IsNullOrWhiteSpace(backup)
+                            ? "History file could not be decrypted."
+                            : $"History file could not be decrypted (backup: {Path.GetFileName(backup)})";
+                    }
+
+                    lock (_sync)
+                    {
+                        _entries = [];
+                        _loadBlockedByIoError = false;
+                        _revision++;
+                        _persistedRevision = -1;
+                        _lastPersistedEnabled = false;
+                        _desiredPersistEnabled = false;
+                        return [];
+                    }
+                }
+
+                var loaded = JsonSerializer.Deserialize<List<HistoryEntry?>>(plainJson, JsonOptions);
+                if (loaded is null || loaded.Count == 0)
+                {
+                    lock (_sync)
+                    {
+                        _entries = [];
+                        _loadBlockedByIoError = false;
+                        _revision++;
+                        _persistedRevision = -1;
+                        _lastPersistedEnabled = false;
+                        _desiredPersistEnabled = false;
+                        return [];
+                    }
+                }
+
+                var cutoffUtc = days > 0 ? _utcNow() - TimeSpan.FromDays(days) : DateTimeOffset.MaxValue;
+                var validLoaded = loaded
+                    .Where(e => e is not null &&
+                                (!string.IsNullOrWhiteSpace(e.InputText) || !string.IsNullOrWhiteSpace(e.OutputText)))
+                    .Select(e => e!)
+                    .ToList();
+
+                var retained = validLoaded
+                    .Where(e => ShouldKeepEntry(e, days, cutoffUtc))
+                    .OrderByDescending(e => e.TimestampUtc)
+                    .ToList();
+
+                foreach (var item in retained)
+                {
+                    if (string.IsNullOrWhiteSpace(item.Id))
+                    {
+                        item.Id = Guid.NewGuid().ToString("N")[..10];
+                    }
+                }
+
+                var shouldPersist = retained.Count > 0;
+                var needsDiskSync = retained.Count < loaded.Count;
+                var syncSuccess = true;
+                if (needsDiskSync)
+                {
+                    var sync = WriteOrDeleteFiles(retained, persistHistory: true);
+                    syncSuccess = sync.Success;
+                }
+
+                lock (_sync)
+                {
+                    _entries = retained;
+                    _loadBlockedByIoError = false;
+                    _revision++;
+                    _desiredPersistEnabled = shouldPersist;
+                    _persistedRevision = syncSuccess ? _revision : -1;
+                    _lastPersistedEnabled = syncSuccess ? shouldPersist : _lastPersistedEnabled;
+                    return _entries.Select(e => e.Clone()).ToList();
+                }
+            }
+            catch (Exception ex)
+            {
+                var backup = TryBackupCorruptHistoryFile();
+                LastLoadWarning = string.IsNullOrWhiteSpace(backup)
+                    ? ex.Message
+                    : $"{ex.Message} (backup: {Path.GetFileName(backup)})";
+                lock (_sync)
+                {
+                    _entries = [];
+                    _loadBlockedByIoError = false;
+                    _revision++;
+                    _persistedRevision = -1;
+                    _lastPersistedEnabled = false;
+                    _desiredPersistEnabled = false;
                     return [];
                 }
             }
@@ -138,18 +271,30 @@ public sealed class HistoryService : IDisposable
         }
     }
 
-    public Task<HistoryOperationResult> AddRecordAsync(HistoryEntry entry, int maxCount, bool persistHistory)
+    public Task<HistoryOperationResult> AddRecordAsync(HistoryEntry entry, int retentionDays, bool persistHistory)
     {
         ArgumentNullException.ThrowIfNull(entry);
-        var limit = AppSettings.ClampHistoryMaxCount(maxCount);
+        var days = AppSettings.ClampHistoryRetentionDays(retentionDays);
+        var nowUtc = _utcNow();
+        var cutoffUtc = days > 0 ? nowUtc - TimeSpan.FromDays(days) : DateTimeOffset.MaxValue;
 
         lock (_sync)
         {
-            if (limit <= 0)
+            if (_loadBlockedByIoError)
             {
-                _entries.Clear();
-                _revision++;
-                _desiredPersistEnabled = false;
+                return Task.FromResult(new HistoryOperationResult(false, LastLoadWarning ?? "History file failed to load."));
+            }
+
+            if (days <= 0)
+            {
+                // 天数为 0 时停止记录新历史，并清理未星标记录，但保留已加星标的记录
+                var removed = _entries.RemoveAll(e => !e.IsStarred);
+                if (removed > 0)
+                {
+                    _revision++;
+                }
+
+                _desiredPersistEnabled = persistHistory && _entries.Count > 0;
             }
             else
             {
@@ -161,57 +306,67 @@ public sealed class HistoryService : IDisposable
 
                 if (item.TimestampUtc == default)
                 {
-                    item.TimestampUtc = DateTimeOffset.UtcNow;
+                    item.TimestampUtc = nowUtc;
                 }
 
-                _entries.Insert(0, item);
-                if (_entries.Count > limit)
-                {
-                    _entries.RemoveRange(limit, _entries.Count - limit);
-                }
-
+                InsertSortedDescending(_entries, item);
+                _entries.RemoveAll(e => !ShouldKeepEntry(e, days, cutoffUtc));
                 _revision++;
-                _desiredPersistEnabled = persistHistory;
+                _desiredPersistEnabled = persistHistory && _entries.Count > 0;
             }
         }
 
         return PersistLatestAsync();
     }
 
-    public Task<HistoryOperationResult> ApplyRetentionAsync(int maxCount, bool persistHistory)
+    private static void InsertSortedDescending(List<HistoryEntry> list, HistoryEntry item)
     {
-        var limit = AppSettings.ClampHistoryMaxCount(maxCount);
-        var shouldPersist = persistHistory && limit > 0;
+        if (list.Count == 0 || item.TimestampUtc >= list[0].TimestampUtc)
+        {
+            list.Insert(0, item);
+            return;
+        }
+
+        var idx = list.Count;
+        for (var i = 1; i < list.Count; i++)
+        {
+            if (item.TimestampUtc >= list[i].TimestampUtc)
+            {
+                idx = i;
+                break;
+            }
+        }
+
+        list.Insert(idx, item);
+    }
+
+    public Task<HistoryOperationResult> ApplyRetentionAsync(int retentionDays, bool persistHistory)
+    {
+        var days = AppSettings.ClampHistoryRetentionDays(retentionDays);
+        var cutoffUtc = days > 0 ? _utcNow() - TimeSpan.FromDays(days) : DateTimeOffset.MaxValue;
         bool canSkipIo;
 
         lock (_sync)
         {
-            var mutated = false;
-            if (limit <= 0)
+            if (_loadBlockedByIoError)
             {
-                if (_entries.Count > 0)
-                {
-                    _entries.Clear();
-                    mutated = true;
-                }
-            }
-            else if (_entries.Count > limit)
-            {
-                _entries.RemoveRange(limit, _entries.Count - limit);
-                mutated = true;
+                return Task.FromResult(new HistoryOperationResult(false, LastLoadWarning ?? "History file failed to load."));
             }
 
+            var removed = _entries.RemoveAll(e => !ShouldKeepEntry(e, days, cutoffUtc));
+            var mutated = removed > 0;
             if (mutated)
             {
                 _revision++;
             }
 
+            var shouldPersist = persistHistory && _entries.Count > 0;
             _desiredPersistEnabled = shouldPersist;
             canSkipIo = !mutated &&
                         _persistedRevision == _revision &&
                         _lastPersistedEnabled == shouldPersist &&
                         (shouldPersist
-                            ? (_entries.Count == 0 ? !File.Exists(HistoryFilePath) : File.Exists(HistoryFilePath))
+                            ? File.Exists(HistoryFilePath)
                             : !File.Exists(HistoryFilePath) && !File.Exists(TempHistoryFilePath));
         }
 
@@ -221,6 +376,116 @@ public sealed class HistoryService : IDisposable
         }
 
         return PersistLatestAsync();
+    }
+
+    public Task<HistoryOperationResult> SetStarredAsync(string id, bool isStarred, bool persistHistory) =>
+        UpdateStarInternalAsync(id, explicitStarred: isStarred, persistHistory);
+
+    public Task<HistoryOperationResult> ToggleStarAsync(string id, bool persistHistory) =>
+        UpdateStarInternalAsync(id, explicitStarred: null, persistHistory);
+
+    private async Task<HistoryOperationResult> UpdateStarInternalAsync(string id, bool? explicitStarred, bool persistHistory)
+    {
+        if (string.IsNullOrWhiteSpace(id) || _disposed)
+        {
+            return new HistoryOperationResult(false);
+        }
+
+        return await Task.Run(async () =>
+        {
+            if (!await TryEnterIoGateAsync().ConfigureAwait(false))
+            {
+                return new HistoryOperationResult(false, "HistoryService has been disposed.");
+            }
+
+            try
+            {
+                List<HistoryEntry> candidate;
+                long baseRevision;
+                bool targetStarred;
+                lock (_sync)
+                {
+                    if (_loadBlockedByIoError)
+                    {
+                        return new HistoryOperationResult(false, LastLoadWarning ?? "History file failed to load.");
+                    }
+
+                    var targetIdx = _entries.FindIndex(e => string.Equals(e.Id, id, StringComparison.Ordinal));
+                    if (targetIdx < 0)
+                    {
+                        return new HistoryOperationResult(false);
+                    }
+
+                    targetStarred = explicitStarred ?? !_entries[targetIdx].IsStarred;
+                    if (_entries[targetIdx].IsStarred == targetStarred)
+                    {
+                        return new HistoryOperationResult(true);
+                    }
+
+                    baseRevision = _revision;
+                    candidate = _entries.Select(e => e.Clone()).ToList();
+                    candidate[targetIdx].IsStarred = targetStarred;
+                }
+
+                var sync = WriteOrDeleteFiles(candidate, persistHistory);
+                if (!sync.Success)
+                {
+                    return sync;
+                }
+
+                List<HistoryEntry>? followUpSnapshot = null;
+                long followUpRev = 0;
+                bool followUpPersist = false;
+
+                lock (_sync)
+                {
+                    var currentTarget = _entries.FirstOrDefault(e => string.Equals(e.Id, id, StringComparison.Ordinal));
+                    if (currentTarget is not null)
+                    {
+                        currentTarget.IsStarred = targetStarred;
+                    }
+
+                    if (_revision == baseRevision)
+                    {
+                        _desiredPersistEnabled = persistHistory && _entries.Count > 0;
+                        _revision++;
+                        _persistedRevision = _revision;
+                        _lastPersistedEnabled = _desiredPersistEnabled;
+                    }
+                    else
+                    {
+                        _revision++;
+                        followUpRev = _revision;
+                        followUpPersist = _desiredPersistEnabled;
+                        followUpSnapshot = _entries.Select(e => e.Clone()).ToList();
+                    }
+                }
+
+                if (followUpSnapshot is not null)
+                {
+                    var followUpRes = WriteOrDeleteFiles(followUpSnapshot, followUpPersist);
+                    if (followUpRes.Success)
+                    {
+                        lock (_sync)
+                        {
+                            if (_revision == followUpRev)
+                            {
+                                _persistedRevision = followUpRev;
+                                _lastPersistedEnabled = followUpPersist;
+                            }
+                        }
+                    }
+
+                    return followUpRes;
+                }
+
+                return new HistoryOperationResult(true);
+            }
+            finally
+            {
+                SafeReleaseIoGate();
+            }
+        }).ConfigureAwait(false);
     }
 
     public async Task<HistoryOperationResult> RemoveAsync(string id, bool persistHistory)
@@ -271,10 +536,10 @@ public sealed class HistoryService : IDisposable
                     _entries.RemoveAll(e => string.Equals(e.Id, id, StringComparison.Ordinal));
                     if (_revision == baseRevision)
                     {
-                        _desiredPersistEnabled = persistHistory;
+                        _desiredPersistEnabled = persistHistory && _entries.Count > 0;
                         _revision++;
                         _persistedRevision = _revision;
-                        _lastPersistedEnabled = persistHistory;
+                        _lastPersistedEnabled = _desiredPersistEnabled;
                     }
                     else
                     {
@@ -341,6 +606,8 @@ public sealed class HistoryService : IDisposable
                 lock (_sync)
                 {
                     _entries.Clear();
+                    _loadBlockedByIoError = false;
+                    LastLoadWarning = null;
                     _revision++;
                     _persistedRevision = _revision;
                     _lastPersistedEnabled = false;
@@ -356,24 +623,27 @@ public sealed class HistoryService : IDisposable
         }).ConfigureAwait(false);
     }
 
-    public IReadOnlyList<HistoryEntry> Search(string? query)
+    public IReadOnlyList<HistoryEntry> Search(string? query, bool starredOnly = false)
     {
         var keyword = query?.Trim() ?? string.Empty;
         lock (_sync)
         {
-            if (string.IsNullOrEmpty(keyword))
+            IEnumerable<HistoryEntry> seq = _entries;
+            if (starredOnly)
             {
-                return _entries.Select(e => e.Clone()).ToList();
+                seq = seq.Where(e => e.IsStarred);
             }
 
-            return _entries
-                .Where(e =>
+            if (!string.IsNullOrEmpty(keyword))
+            {
+                seq = seq.Where(e =>
                     e.ActionName.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
                     e.InputText.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
                     e.OutputText.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
-                    e.Model.Contains(keyword, StringComparison.OrdinalIgnoreCase))
-                .Select(e => e.Clone())
-                .ToList();
+                    e.Model.Contains(keyword, StringComparison.OrdinalIgnoreCase));
+            }
+
+            return seq.Select(e => e.Clone()).ToList();
         }
     }
 
@@ -402,6 +672,11 @@ public sealed class HistoryService : IDisposable
 
                 lock (_sync)
                 {
+                    if (_loadBlockedByIoError)
+                    {
+                        return new HistoryOperationResult(false, LastLoadWarning ?? "History file failed to load.");
+                    }
+
                     currentRevision = _revision;
                     persistHistory = _desiredPersistEnabled;
                     if (_persistedRevision == currentRevision &&
@@ -466,6 +741,49 @@ public sealed class HistoryService : IDisposable
         }
         catch (ObjectDisposedException)
         {
+        }
+    }
+
+    private static string ReadAllTextWithRetry(string path)
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                return File.ReadAllText(path);
+            }
+            catch (IOException) when (attempt < 2)
+            {
+                Thread.Sleep(60 * (attempt + 1));
+            }
+        }
+
+        return File.ReadAllText(path);
+    }
+
+    private string? TryBackupCorruptHistoryFile()
+    {
+        try
+        {
+            if (!File.Exists(HistoryFilePath))
+            {
+                return null;
+            }
+
+            var info = new FileInfo(HistoryFilePath);
+            if (info.Length == 0)
+            {
+                return null;
+            }
+
+            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            var backupPath = Path.Combine(ConfigDirectory, $"history.dat.corrupt.{stamp}");
+            File.Copy(HistoryFilePath, backupPath, overwrite: true);
+            return backupPath;
+        }
+        catch
+        {
+            return null;
         }
     }
 

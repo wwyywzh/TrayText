@@ -42,6 +42,7 @@
     <SolidColorBrush x:Key="SuccessBorderBrush" Color="#A7F3D0" />
     <SolidColorBrush x:Key="SuccessFgBrush" Color="#15803D" />
     <SolidColorBrush x:Key="StatusDotOkBrush" Color="#22C55E" />
+    <SolidColorBrush x:Key="StarActiveBrush" Color="#D97706" />
 
     <SolidColorBrush x:Key="ToggleTrackOffBrush" Color="#D4D4D8" />
     <SolidColorBrush x:Key="ScrollThumbBrush" Color="#D4D4D8" />

@@ -609,9 +609,24 @@ internal static class Program
                 AssertEqual(13.5, actionPromptBox.FontSize,
                     "Action prompt must use the standard settings input font size instead of the main editor preset");
 
-                var countBox = (TextBox)sw.FindName("HistoryMaxCountTextBox");
-                countBox.Text = "50";
-                AssertEqual("20", countBox.Text, "Typing > 20 in HistoryMaxCountTextBox must clamp to 20");
+                var daysBox = (TextBox)sw.FindName("HistoryRetentionDaysTextBox");
+                var decBtn = (Button)sw.FindName("HistoryDecButton");
+                var incBtn = (Button)sw.FindName("HistoryIncButton");
+                daysBox.Text = "500";
+                AssertEqual("365", daysBox.Text, "Typing > 365 in HistoryRetentionDaysTextBox must clamp to 365");
+                daysBox.Text = "9999999999999999999999";
+                AssertEqual("365", daysBox.Text, "Overflowing all-digit string must clamp to 365 instead of resetting to default");
+                daysBox.Text = "90";
+                AssertEqual("90", daysBox.Text, "Valid retention days 90 should stay 90");
+                daysBox.Text = "90a";
+                AssertEqual("90", daysBox.Text, "Invalid non-digit text must restore prior valid value (90) rather than clobbering to 30");
+                daysBox.Text = "0";
+                AssertTrue(!decBtn.IsEnabled && incBtn.IsEnabled, "At 0 days, decrement must be disabled and increment enabled");
+                daysBox.Text = "";
+                AssertTrue(!decBtn.IsEnabled && incBtn.IsEnabled, "Clearing box from 0 must keep stepper states consistent");
+                daysBox.RaiseEvent(new RoutedEventArgs(UIElement.LostFocusEvent, daysBox));
+                AssertEqual("0", daysBox.Text, "LostFocus on empty box must restore last valid retention days");
+                daysBox.Text = "30";
 
                 // Selecting Large in Settings previews live, closing without Save reverts to original Normal
                 ((RadioButton)sw.FindName("FontLargeRadio")).IsChecked = true;
@@ -627,14 +642,15 @@ internal static class Program
                 {
                     ActionName = "Polish English",
                     InputText = "original source sentence",
-                    OutputText = "polished output sentence"
-                }, maxCount: 20, persistHistory: true).GetAwaiter().GetResult();
+                    OutputText = "polished output sentence",
+                    IsStarred = true
+                }, retentionDays: 30, persistHistory: true).GetAwaiter().GetResult();
                 histSvc.AddRecordAsync(new HistoryEntry
                 {
                     ActionName = "Summarize",
                     InputText = "second source sentence",
                     OutputText = "second output sentence"
-                }, maxCount: 20, persistHistory: true).GetAwaiter().GetResult();
+                }, retentionDays: 30, persistHistory: true).GetAwaiter().GetResult();
 
                 var mainWin = new MainWindow(settingsSvc, histSvc, ai, updSvc, settings, actions);
                 AssertTrue(mainWin.FindName("ThemeToggleButton") is null,
@@ -749,6 +765,48 @@ internal static class Program
                 upMethod.Invoke(mainWin, [lbi, fakeMouseUp]);
                 AssertEqual("original source sentence", inputBox.Text, "Re-clicking an already-selected history card must restore it again");
 
+                // Quick star filter button in History drawer filters to starred records & updates badge
+                var setDrawerOpen = typeof(MainWindow).GetMethod("SetHistoryDrawerOpen", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                setDrawerOpen.Invoke(mainWin, [true]);
+                var starFilterBtn = (System.Windows.Controls.Primitives.ToggleButton)mainWin.FindName("HistoryStarFilterButton");
+                var historyBadgeText = (TextBlock)mainWin.FindName("HistoryCountBadgeText");
+                var historySearchBox = (TextBox)mainWin.FindName("HistorySearchTextBox");
+                var historyEmptyText = (TextBlock)mainWin.FindName("HistoryEmptyText");
+                var tabTextBtn = (System.Windows.Controls.Primitives.ToggleButton)mainWin.FindName("HistoryTabTextButton");
+                var tabRecBtn = (System.Windows.Controls.Primitives.ToggleButton)mainWin.FindName("HistoryTabRecordingsButton");
+                AssertEqual("★ 1", starFilterBtn.Content?.ToString(), "HistoryStarFilterButton should show starred count");
+                AssertEqual(2, historyList.Items.Count, "All history items should be shown before activating star filter");
+                starFilterBtn.IsChecked = true;
+                starFilterBtn.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent, starFilterBtn));
+                AssertEqual(1, historyList.Items.Count, "Activating star filter must show only starred history entries");
+                AssertEqual("★ 1", historyBadgeText.Text, "HistoryCountBadgeText should show starred match count when filtered");
+
+                // Star filter + non-matching search displays starred-specific empty state
+                historySearchBox.Text = "no-such-starred-token";
+                AssertEqual(0, historyList.Items.Count, "Star filter + unmatched search must return 0 items");
+                AssertEqual(L.Format("Main.HistoryStarredNoMatch", "no-such-starred-token"), historyEmptyText.Text,
+                    "Empty state under star filter + search must clarify searching starred records");
+                historySearchBox.Text = string.Empty;
+
+                // Switching to Recordings tab hides star filter button; switching back restores it
+                tabRecBtn.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent, tabRecBtn));
+                AssertEqual(Visibility.Collapsed, starFilterBtn.Visibility, "Star filter button must hide on Recordings tab");
+                tabTextBtn.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent, tabTextBtn));
+                AssertEqual(Visibility.Visible, starFilterBtn.Visibility, "Star filter button must reappear on Text tab");
+
+                starFilterBtn.IsChecked = false;
+                starFilterBtn.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent, starFilterBtn));
+                AssertEqual(2, historyList.Items.Count, "Deactivating star filter must restore all history entries");
+                setDrawerOpen.Invoke(mainWin, [false]);
+
+                // IsInsideButton must safely handle non-Visual ContentElement sources (e.g. Run) without throwing
+                var isInsideBtnMethod = typeof(MainWindow).GetMethod("IsInsideButton", BindingFlags.NonPublic | BindingFlags.Static)!;
+                var runInBtn = new System.Windows.Documents.Run("★");
+                var tbInBtn = new TextBlock(runInBtn);
+                _ = new Button { Content = tbInBtn };
+                AssertEqual(true, (bool)isInsideBtnMethod.Invoke(null, [runInBtn])!,
+                    "IsInsideButton must traverse LogicalTree for ContentElement inside a Button without throwing");
+
                 // End-to-end RunActionAsync when history.dat is locked: output preserved & status warns history save failed
                 var mockPort = GetFreePort();
                 using var mockServer = new HttpListener();
@@ -772,7 +830,7 @@ internal static class Program
                         Model = "m",
                         ProxyMode = ProxyMode.Direct,
                         UiLanguage = "en-US",
-                        HistoryMaxCount = 20,
+                        HistoryRetentionDays = 30,
                         PersistHistory = true
                     };
                     var lockedWin = new MainWindow(settingsSvc, histSvc, ai, updSvc, lockedSettings, actions);
@@ -902,7 +960,7 @@ internal static class Program
                         Model = "text-only-llm",
                         ProxyMode = ProxyMode.Direct,
                         UiLanguage = "en-US",
-                        HistoryMaxCount = 20,
+                        HistoryRetentionDays = 30,
                         PersistHistory = false
                     };
                     var visionWin = new MainWindow(settingsSvc, histSvc, ai, updSvc, visionSettings, actions);
@@ -1339,75 +1397,190 @@ internal static class Program
             }
         });
 
-        // 13. HistoryService Retention Cap (Max 20), Async Serial Persistence, DPAPI Encryption, N=0 Recovery & Search
-        await RunTest("HistoryService Retention Cap (<= 20), Async Serial DPAPI & N=0 Cleanup", async () =>
+        // 13. HistoryService Day-Based Retention (No Count Cap), Starring Exemption, Quick Filter, Async Serial DPAPI & Cleanup
+        await RunTest("HistoryService Day Retention, Star Exemption, Filter & Async Serial DPAPI", async () =>
         {
-            AssertEqual(0, AppSettings.ClampHistoryMaxCount(-5));
-            AssertEqual(0, AppSettings.ClampHistoryMaxCount(0));
-            AssertEqual(12, AppSettings.ClampHistoryMaxCount(12));
-            AssertEqual(20, AppSettings.ClampHistoryMaxCount(20));
-            AssertEqual(20, AppSettings.ClampHistoryMaxCount(999), "History max count must strictly cap at 20");
+            AssertEqual(0, AppSettings.ClampHistoryRetentionDays(-5));
+            AssertEqual(0, AppSettings.ClampHistoryRetentionDays(0));
+            AssertEqual(30, AppSettings.ClampHistoryRetentionDays(30));
+            AssertEqual(365, AppSettings.ClampHistoryRetentionDays(365));
+            AssertEqual(365, AppSettings.ClampHistoryRetentionDays(999), "History retention days must strictly cap at 365");
 
             var tempDir = Path.Combine(Path.GetTempPath(), "TrayTextHistTest_" + Guid.NewGuid().ToString("N")[..8]);
             try
             {
                 var settingsSvc = new SettingsService(tempDir);
-                var s = new AppSettings { HistoryMaxCount = 150, PersistHistory = true, ThemeMode = AppThemeMode.Dark, FontSizePreset = AppFontSizePreset.ExtraLarge };
+                var s = new AppSettings { HistoryRetentionDays = 999, PersistHistory = true, ThemeMode = AppThemeMode.Dark, FontSizePreset = AppFontSizePreset.ExtraLarge };
                 settingsSvc.SaveSettings(s);
                 var reloadedSettings = settingsSvc.LoadSettings();
-                AssertEqual(20, reloadedSettings.HistoryMaxCount, "SettingsService must clamp HistoryMaxCount to 20");
+                AssertEqual(365, reloadedSettings.HistoryRetentionDays, "SettingsService must clamp HistoryRetentionDays to 365");
                 AssertEqual(AppThemeMode.Dark, reloadedSettings.ThemeMode);
                 AssertEqual(AppFontSizePreset.ExtraLarge, reloadedSettings.FontSizePreset);
                 AssertTrue(reloadedSettings.PersistHistory, "PersistHistory should persist");
 
-                using var svc = new HistoryService(tempDir);
-                for (var idx = 1; idx <= 25; idx++)
+                // Legacy settings migration edge cases
+                File.WriteAllText(settingsSvc.SettingsFilePath, "{\"HistoryMaxCount\":0,\"PersistHistory\":true}");
+                AssertEqual(0, settingsSvc.LoadSettings().HistoryRetentionDays, "Legacy HistoryMaxCount=0 should migrate to HistoryRetentionDays=0");
+                File.WriteAllText(settingsSvc.SettingsFilePath, "{\"historymaxcount\":-5,\"PersistHistory\":true}");
+                AssertEqual(0, settingsSvc.LoadSettings().HistoryRetentionDays, "Case-insensitive negative legacy HistoryMaxCount should migrate to 0");
+                File.WriteAllText(settingsSvc.SettingsFilePath, "{\"HistoryMaxCount\":0.0,\"PersistHistory\":true}");
+                AssertEqual(0, settingsSvc.LoadSettings().HistoryRetentionDays, "Floating zero legacy HistoryMaxCount should migrate to 0");
+                File.WriteAllText(settingsSvc.SettingsFilePath, "{\"HistoryMaxCount\":0,\"HistoryRetentionDays\":14,\"PersistHistory\":true}");
+                AssertEqual(14, settingsSvc.LoadSettings().HistoryRetentionDays, "Explicit HistoryRetentionDays must win over legacy HistoryMaxCount=0");
+                File.WriteAllText(settingsSvc.SettingsFilePath, "{\"HistoryMaxCount\":\"bad\",\"PersistHistory\":true}");
+                AssertEqual(AppSettings.DefaultHistoryRetentionDays, settingsSvc.LoadSettings().HistoryRetentionDays,
+                    "Non-numeric legacy HistoryMaxCount should fall back to default 30 days");
+                File.WriteAllText(settingsSvc.SettingsFilePath, "{\"HistoryMaxCount\":20,\"PersistHistory\":true}");
+                AssertEqual(AppSettings.DefaultHistoryRetentionDays, settingsSvc.LoadSettings().HistoryRetentionDays,
+                    "Legacy HistoryMaxCount>0 should default to 30-day retention");
+
+                var fakeNow = new DateTimeOffset(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
+                using var svc = new HistoryService(tempDir, () => fakeNow);
+
+                // Unlimited count within retention window: add 35 recent records -> ALL 35 kept!
+                for (var idx = 1; idx <= 35; idx++)
                 {
                     var addRes = await svc.AddRecordAsync(new HistoryEntry
                     {
-                        TimestampUtc = DateTimeOffset.UtcNow.AddSeconds(idx),
+                        TimestampUtc = fakeNow.AddMinutes(-36 + idx),
                         ActionName = idx % 2 == 0 ? "Translate to Chinese" : "Polish English",
                         InputText = $"UniqueInputSecret_{idx}",
                         OutputText = $"UniqueOutputSecret_{idx}"
-                    }, maxCount: 99, persistHistory: true);
+                    }, retentionDays: 30, persistHistory: true);
                     AssertTrue(addRes.Success, "AddRecordAsync should succeed: " + addRes.ErrorMessage);
                 }
 
-                // Strictly capped at 20, keeping most recent (25 down to 6)
-                AssertEqual(20, svc.Count, "HistoryService must enforce upper cap of 20 even if caller passes 99");
+                AssertEqual(35, svc.Count, "HistoryService must NOT impose an entry-count cap within retention days");
                 var all = svc.GetAll();
-                AssertEqual("UniqueInputSecret_25", all[0].InputText, "Newest item should be first");
-                AssertEqual("UniqueInputSecret_6", all[^1].InputText, "Oldest retained item should be #6");
+                AssertEqual("UniqueInputSecret_35", all[0].InputText, "Newest item should be first");
+                AssertEqual("UniqueInputSecret_1", all[^1].InputText, "Oldest recent item should still be retained");
+
+                // Add an old entry (120 days ago) as starred and another old entry (15 days ago) as unstarred
+                var starredOldId = Guid.NewGuid().ToString("N");
+                var addStarredOld = await svc.AddRecordAsync(new HistoryEntry
+                {
+                    Id = starredOldId,
+                    TimestampUtc = fakeNow.AddDays(-120),
+                    ActionName = "Summarize",
+                    InputText = "Ancient starred meeting notes",
+                    OutputText = "Key starred takeaways",
+                    IsStarred = true
+                }, retentionDays: 30, persistHistory: true);
+                AssertTrue(addStarredOld.Success, "Starred entry older than retention window must be accepted");
+
+                var midOldId = Guid.NewGuid().ToString("N");
+                var addMidOld = await svc.AddRecordAsync(new HistoryEntry
+                {
+                    Id = midOldId,
+                    TimestampUtc = fakeNow.AddDays(-15),
+                    ActionName = "Polish English",
+                    InputText = "Fifteen day old draft",
+                    OutputText = "Fifteen day old result"
+                }, retentionDays: 30, persistHistory: true);
+                AssertTrue(addMidOld.Success, "15-day old entry should be accepted under 30-day retention");
+                AssertEqual(37, svc.Count);
+                AssertEqual(1, svc.StarredCount);
+                var sortedBeforeReload = svc.GetAll();
+                AssertEqual("UniqueInputSecret_35", sortedBeforeReload[0].InputText, "Newest item must remain first after adding older timestamps");
+                AssertEqual(starredOldId, sortedBeforeReload[^1].Id, "120-day older entry must be inserted in descending TimestampUtc order");
+
+                // Toggle star on #18 -> StarredCount becomes 2, then test Search with starredOnly
+                var item18 = svc.Search("UniqueOutputSecret_18")[0];
+                var starRes = await svc.ToggleStarAsync(item18.Id, persistHistory: true);
+                AssertTrue(starRes.Success, "ToggleStarAsync should succeed");
+                AssertEqual(2, svc.StarredCount, "StarredCount should reflect toggled item");
+
+                var starredOnly = svc.Search(null, starredOnly: true);
+                AssertEqual(2, starredOnly.Count, "Search(starredOnly: true) must return only starred records");
+                var starredFiltered = svc.Search("UniqueOutputSecret_18", starredOnly: true);
+                AssertEqual(1, starredFiltered.Count);
+                AssertEqual("UniqueInputSecret_18", starredFiltered[0].InputText);
+                AssertEqual(0, svc.Search("UniqueOutputSecret_19", starredOnly: true).Count,
+                    "Unstarred item must be excluded when starredOnly=true");
 
                 // Disk file must be DPAPI encrypted, NEVER plaintext
                 AssertTrue(File.Exists(svc.HistoryFilePath), "Encrypted history.dat should exist");
                 var rawDisk = File.ReadAllText(svc.HistoryFilePath);
                 AssertTrue(rawDisk.StartsWith("dpapi:", StringComparison.Ordinal), "history.dat must be DPAPI-encrypted");
-                AssertTrue(!rawDisk.Contains("UniqueInputSecret_25", StringComparison.Ordinal), "history.dat must not contain plaintext");
+                AssertTrue(!rawDisk.Contains("UniqueInputSecret_35", StringComparison.Ordinal), "history.dat must not contain plaintext");
 
-                // Reload in fresh instance
-                using var svc2 = new HistoryService(tempDir);
-                var loaded = svc2.Load(maxCount: 20, persistHistory: true);
-                AssertEqual(20, loaded.Count);
-                AssertEqual("UniqueInputSecret_25", loaded[0].InputText);
+                // Reload in fresh instance with 30-day retention -> all 37 entries (including 120-day starred) survive
+                using var svc2 = new HistoryService(tempDir, () => fakeNow);
+                var loaded = svc2.Load(retentionDays: 30, persistHistory: true);
+                AssertEqual(37, loaded.Count);
+                AssertEqual(2, svc2.StarredCount);
+                AssertTrue(loaded.Any(e => e.Id == starredOldId && e.IsStarred), "120-day starred record must survive Load(30)");
 
                 // Unchanged ApplyRetentionAsync must skip redundant disk rewrite
                 var writeTimeBefore = File.GetLastWriteTimeUtc(svc2.HistoryFilePath);
                 await Task.Delay(30);
-                var noopRetention = await svc2.ApplyRetentionAsync(maxCount: 20, persistHistory: true);
+                var noopRetention = await svc2.ApplyRetentionAsync(retentionDays: 30, persistHistory: true);
                 AssertTrue(noopRetention.Success, "No-op retention should succeed");
                 AssertEqual(writeTimeBefore, File.GetLastWriteTimeUtc(svc2.HistoryFilePath),
                     "Unchanged ApplyRetentionAsync must skip redundant re-encryption/write");
 
-                // Search
-                var hits = svc2.Search("UniqueOutputSecret_18");
-                AssertEqual(1, hits.Count);
-                AssertEqual("UniqueInputSecret_18", hits[0].InputText);
+                // Lower retention to 7 days -> 15-day unstarred entry pruned, 120-day starred entry EXEMPT!
+                var trimRes = await svc2.ApplyRetentionAsync(retentionDays: 7, persistHistory: true);
+                AssertTrue(trimRes.Success, "7-day retention trim should succeed");
+                AssertEqual(36, svc2.Count, "15-day unstarred entry must be pruned while 35 recent + 1 ancient starred survive");
+                AssertTrue(svc2.GetAll().Any(e => e.Id == starredOldId), "Starred record must remain exempt from 7-day expiration");
+                AssertTrue(!svc2.GetAll().Any(e => e.Id == midOldId), "Expired unstarred record must be pruned");
 
-                // Lower retention N -> trims immediately
-                var trimRes = await svc2.ApplyRetentionAsync(maxCount: 5, persistHistory: true);
-                AssertTrue(trimRes.Success, "Retention trim should succeed");
-                AssertEqual(5, svc2.Count);
+                // Setting retentionDays = 0 clears unstarred entries immediately, while PRESERVING starred records!
+                var zeroRes = await svc2.ApplyRetentionAsync(retentionDays: 0, persistHistory: true);
+                AssertTrue(zeroRes.Success, "Retention=0 with starred entries should persist starred records cleanly");
+                AssertEqual(2, svc2.Count, "Retention=0 must keep starred records and drop unstarred ones");
+                AssertEqual(2, svc2.StarredCount);
+                var addWhileZero = await svc2.AddRecordAsync(new HistoryEntry { InputText = "ignored", OutputText = "ignored" }, retentionDays: 0, persistHistory: true);
+                AssertTrue(addWhileZero.Success, "AddRecordAsync while retentionDays=0 should succeed as no-op");
+                AssertEqual(2, svc2.Count, "New unstarred entries must not be recorded when retentionDays=0");
+
+                // Startup Load(retentionDays: 0) when starred entries exist must preserve starred records on disk!
+                using (var svcZeroReload = new HistoryService(tempDir, () => fakeNow))
+                {
+                    var zeroLoaded = svcZeroReload.Load(retentionDays: 0, persistHistory: true);
+                    AssertEqual(2, zeroLoaded.Count, "Startup Load(0) must keep starred entries");
+                    AssertEqual(2, svcZeroReload.StarredCount, "Startup Load(0) must preserve StarredCount");
+                    AssertTrue(File.Exists(svcZeroReload.HistoryFilePath), "history.dat must remain on disk while starred entries exist");
+                }
+
+                // Transient I/O lock during Load() must NOT silently wipe history.dat on subsequent writes!
+                using (var loadLock = new FileStream(svc2.HistoryFilePath, FileMode.Open, FileAccess.Read, FileShare.None))
+                using (var svcBlocked = new HistoryService(tempDir, () => fakeNow))
+                {
+                    var blockedLoaded = svcBlocked.Load(retentionDays: 30, persistHistory: true);
+                    AssertEqual(0, blockedLoaded.Count, "Locked Load should return empty list without throwing");
+                    AssertTrue(!string.IsNullOrWhiteSpace(svcBlocked.LastLoadWarning), "Locked Load must record LastLoadWarning");
+                    var blockedAdd = await svcBlocked.AddRecordAsync(new HistoryEntry { TimestampUtc = fakeNow, InputText = "x", OutputText = "y" }, 30, true);
+                    AssertTrue(!blockedAdd.Success, "AddRecordAsync after locked Load must refuse to overwrite history.dat");
+                    var blockedApply = await svcBlocked.ApplyRetentionAsync(30, true);
+                    AssertTrue(!blockedApply.Success, "ApplyRetentionAsync after locked Load must refuse to overwrite/delete history.dat");
+                }
+
+                // Once unlocked, fresh Load() recovers all starred records intact!
+                using (var svcRecovered = new HistoryService(tempDir, () => fakeNow))
+                {
+                    var recovered = svcRecovered.Load(retentionDays: 30, persistHistory: true);
+                    AssertEqual(2, recovered.Count, "History file must remain completely intact after transient locked Load");
+                    AssertTrue(string.IsNullOrWhiteSpace(svcRecovered.LastLoadWarning), "Successful Load must clear LastLoadWarning");
+                }
+
+                // Locked history.dat during ToggleStarAsync / SetStarredAsync must NOT diverge memory from disk!
+                using (var starLock = new FileStream(svc2.HistoryFilePath, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    var lockedToggle = await svc2.ToggleStarAsync(starredOldId, persistHistory: true);
+                    AssertTrue(!lockedToggle.Success, "ToggleStarAsync must fail when history.dat is locked");
+                    AssertEqual(2, svc2.StarredCount, "In-memory StarredCount must stay unchanged when ToggleStarAsync disk write fails");
+                    var lockedSet = await svc2.SetStarredAsync(starredOldId, false, persistHistory: true);
+                    AssertTrue(!lockedSet.Success, "SetStarredAsync must fail when history.dat is locked");
+                    AssertEqual(2, svc2.StarredCount, "In-memory StarredCount must stay unchanged when SetStarredAsync disk write fails");
+                }
+
+                // Unstar both entries -> then retentionDays = 0 removes disk file cleanly when unlocked
+                var unstar1 = await svc2.SetStarredAsync(starredOldId, false, persistHistory: true);
+                var unstar2 = await svc2.SetStarredAsync(item18.Id, false, persistHistory: true);
+                AssertTrue(unstar1.Success && unstar2.Success, "Unstarring unlocked entries should succeed");
+                AssertEqual(0, svc2.StarredCount);
 
                 // Locked history.dat must report ClearAsync failure (not silent success),
                 // failed AddRecordAsync must clean up history.dat.tmp,
@@ -1417,25 +1590,25 @@ internal static class Program
                 {
                     var lockedClear = await svc2.ClearAsync(deleteDiskFile: true);
                     AssertTrue(!lockedClear.Success, "ClearAsync must report failure when history.dat is locked");
-                    AssertEqual(5, svc2.Count, "In-memory entries must remain consistent when ClearAsync fails");
+                    AssertEqual(2, svc2.Count, "In-memory entries must remain consistent when ClearAsync fails");
 
-                    var lockedAdd = await svc2.AddRecordAsync(new HistoryEntry { InputText = "tmp-in", OutputText = "tmp-out" }, 20, true);
+                    var lockedAdd = await svc2.AddRecordAsync(new HistoryEntry { TimestampUtc = fakeNow, InputText = "tmp-in", OutputText = "tmp-out" }, 30, true);
                     AssertTrue(!lockedAdd.Success, "AddRecordAsync must report failure when atomic rename is blocked");
                     AssertTrue(!File.Exists(svc2.TempHistoryFilePath), "Failed write must clean up leftover .tmp file");
 
-                    var lockedDisable = await svc2.ApplyRetentionAsync(maxCount: 0, persistHistory: true);
-                    AssertTrue(!lockedDisable.Success, "Disabling N=0 while file locked must report cleanup failure");
-                    AssertEqual(0, svc2.Count, "Disabling N=0 must stop showing/searching entries immediately");
+                    var lockedDisable = await svc2.ApplyRetentionAsync(retentionDays: 0, persistHistory: true);
+                    AssertTrue(!lockedDisable.Success, "Disabling retention=0 while file locked must report cleanup failure");
+                    AssertEqual(0, svc2.Count, "Disabling retention=0 must stop showing/searching unstarred entries immediately");
                 }
 
-                // Startup Load(0, true) after lock release must clean up stale history.dat so re-enabling sees 0 zombie records
-                using var svcRestart = new HistoryService(tempDir);
-                svcRestart.Load(maxCount: 0, persistHistory: true);
-                AssertTrue(!File.Exists(svcRestart.HistoryFilePath), "Startup Load(0) must delete leftover history.dat");
-                AssertEqual(0, svcRestart.Load(maxCount: 20, persistHistory: true).Count, "Re-enabling after N=0 must not resurrect old records");
+                // Startup Load(0, true) after lock release must clean up stale history.dat (when no starred entries exist)
+                using var svcRestart = new HistoryService(tempDir, () => fakeNow);
+                svcRestart.Load(retentionDays: 0, persistHistory: true);
+                AssertTrue(!File.Exists(svcRestart.HistoryFilePath), "Startup Load(0) must delete leftover unstarred history.dat");
+                AssertEqual(0, svcRestart.Load(retentionDays: 30, persistHistory: true).Count, "Re-enabling after 0-day cleanup must not resurrect old unstarred records");
 
                 // Stale leftover .tmp file must also be removed by ClearAsync()
-                await svcRestart.AddRecordAsync(new HistoryEntry { InputText = "a", OutputText = "b" }, 5, persistHistory: true);
+                await svcRestart.AddRecordAsync(new HistoryEntry { TimestampUtc = fakeNow, InputText = "a", OutputText = "b" }, 30, persistHistory: true);
                 File.WriteAllText(svcRestart.TempHistoryFilePath, "stale-tmp");
                 var cleanClear = await svcRestart.ClearAsync(deleteDiskFile: true);
                 AssertTrue(cleanClear.Success, "ClearAsync should succeed");
@@ -1444,16 +1617,16 @@ internal static class Program
                 AssertTrue(!File.Exists(svcRestart.TempHistoryFilePath), "history.dat.tmp must also be deleted");
 
                 // Serial ordering: concurrent AddRecordAsync + ClearAsync must end cleanly with no resurrected file
-                var addT = svcRestart.AddRecordAsync(new HistoryEntry { InputText = "race-in", OutputText = "race-out" }, 5, persistHistory: true);
+                var addT = svcRestart.AddRecordAsync(new HistoryEntry { TimestampUtc = fakeNow, InputText = "race-in", OutputText = "race-out" }, 30, persistHistory: true);
                 var clearT = svcRestart.ClearAsync(deleteDiskFile: true);
                 await Task.WhenAll(addT, clearT);
                 AssertEqual(0, svcRestart.Count);
                 AssertTrue(!File.Exists(svcRestart.HistoryFilePath), "ClearAsync after AddRecordAsync must not be overwritten by stale snapshot");
 
                 // Session-only switch deletes disk file
-                await svcRestart.AddRecordAsync(new HistoryEntry { InputText = "session-in", OutputText = "session-out" }, 5, persistHistory: true);
+                await svcRestart.AddRecordAsync(new HistoryEntry { TimestampUtc = fakeNow, InputText = "session-in", OutputText = "session-out" }, 30, persistHistory: true);
                 AssertTrue(File.Exists(svcRestart.HistoryFilePath), "history.dat should exist before session-only switch");
-                var sessRes = await svcRestart.ApplyRetentionAsync(maxCount: 5, persistHistory: false);
+                var sessRes = await svcRestart.ApplyRetentionAsync(retentionDays: 30, persistHistory: false);
                 AssertTrue(sessRes.Success, "Switching to session-only should succeed");
                 AssertEqual(1, svcRestart.Count);
                 AssertTrue(!File.Exists(svcRestart.HistoryFilePath), "Switching to session-only must delete history.dat");
@@ -3560,7 +3733,7 @@ internal static class Program
                             SttModel = "voxtral-mini-transcribe-3",
                             ProxyMode = ProxyMode.Direct,
                             UiLanguage = "en-US",
-                            HistoryMaxCount = 20,
+                            HistoryRetentionDays = 30,
                             PersistHistory = false
                         };
                         var actions = TextAction.CreateDefaults();
@@ -4045,7 +4218,7 @@ internal static class Program
                             SttSuppressBleed = false,
                             ProxyMode = ProxyMode.Direct,
                             UiLanguage = "en-US",
-                            HistoryMaxCount = 20,
+                            HistoryRetentionDays = 30,
                             PersistHistory = true
                         };
                         var actions = TextAction.CreateDefaults("en-US");
@@ -4241,7 +4414,7 @@ internal static class Program
                         SttBaseUrl = AppSettings.MistralBaseUrl,
                         SttApiKey = "stt-key",
                         SttModel = AppSettings.DefaultMistralSttModel,
-                        HistoryMaxCount = 20,
+                        HistoryRetentionDays = 30,
                         UiLanguage = "en-US"
                     };
                     var actions = TextAction.CreateDefaults("en-US");
@@ -4861,11 +5034,16 @@ internal static class Program
                 {
                     AssertTrue(win.Width >= 1040, $"Default MainWindow width should be >= 1040, got {win.Width}");
                     var mainRoot = (UIElement)win.Content;
+                    var workspaceGrid = (Grid)win.FindName("MainWorkspaceGrid")!;
                     var historyColumn = (ColumnDefinition)win.FindName("HistoryColumn")!;
                     var historyDrawer = (Border)win.FindName("HistoryDrawerBorder")!;
+                    var historyScrim = (Border)win.FindName("HistoryOverlayScrim")!;
                     var setOpenMethod = typeof(MainWindow).GetMethod("SetHistoryDrawerOpen", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                    var locChangedMethod = typeof(MainWindow).GetMethod("Window_LocationChanged", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                    var scrimClickMethod = typeof(MainWindow).GetMethod("HistoryOverlayScrim_MouseLeftButtonDown", BindingFlags.NonPublic | BindingFlags.Instance)!;
 
-                    // At default width (1040), opening history drawer docks side-by-side and leaves >= 700px for main area
+                    // 1) At default width (1040), opening history drawer docks side-by-side without scrim and leaves >= 700px
+                    win.WorkAreaProviderOverride = () => new Rect(0, 0, 1920, 1080);
                     mainRoot.Measure(new Size(win.Width, win.Height));
                     mainRoot.Arrange(new Rect(0, 0, win.Width, win.Height));
                     mainRoot.UpdateLayout();
@@ -4874,17 +5052,80 @@ internal static class Program
                     AssertEqual(MainWindow.HistoryDrawerDockedWidth, historyColumn.Width.Value,
                         "Default width should dock history drawer side-by-side");
                     AssertEqual(1, Grid.GetColumn(historyDrawer), "Docked history drawer must live in column 1");
+                    AssertEqual(Visibility.Collapsed, historyScrim.Visibility, "Docked mode must keep overlay scrim hidden");
+                    AssertEqual(KeyboardNavigationMode.Continue, KeyboardNavigation.GetTabNavigation(historyDrawer),
+                        "Docked drawer should keep normal Tab navigation");
                     var remainingWorkspace = win.Width - historyColumn.Width.Value;
                     AssertTrue(remainingWorkspace >= 700,
                         $"Main workspace must retain >= 700px with history drawer docked, got {remainingWorkspace:F0}px");
 
-                    // When shrunk below dock threshold (e.g. 820px), history drawer switches to overlay so workspace never squishes
+                    // 2) Manually shrinking below dock threshold while drawer is open switches to overlay WITH dim scrim + Tab isolation + live theme sync
                     win.Width = 820;
                     var updateLayoutMethod = typeof(MainWindow).GetMethod("UpdateHistoryDrawerLayout", BindingFlags.NonPublic | BindingFlags.Instance)!;
-                    updateLayoutMethod.Invoke(win, null);
+                    updateLayoutMethod.Invoke(win, [null]);
                     AssertEqual(0d, historyColumn.Width.Value,
                         "Narrower window below dock threshold must overlay history drawer instead of shrinking workspace");
                     AssertEqual(0, Grid.GetColumn(historyDrawer), "Overlay history drawer must sit in column 0");
+                    AssertEqual(Visibility.Visible, historyScrim.Visibility, "Overlay mode must display dim backdrop scrim");
+                    AssertEqual(KeyboardNavigationMode.Cycle, KeyboardNavigation.GetTabNavigation(historyDrawer),
+                        "Overlay drawer must cycle Tab navigation inside drawer");
+                    AssertEqual(KeyboardNavigationMode.None, KeyboardNavigation.GetTabNavigation(workspaceGrid),
+                        "Overlay mode must isolate main workspace from Tab focus behind scrim");
+
+                    ThemeService.ApplyTheme(AppThemeMode.Dark);
+                    AssertEqual((byte)0x66, ((SolidColorBrush)historyScrim.Background).Color.A,
+                        "Switching to Dark theme must update HistoryOverlayScrim opacity live");
+                    ThemeService.ApplyTheme(AppThemeMode.Light);
+                    AssertEqual((byte)0x34, ((SolidColorBrush)historyScrim.Background).Color.A,
+                        "Switching back to Light theme must update HistoryOverlayScrim opacity live");
+
+                    // Clicking overlay scrim closes drawer & restores Tab navigation
+                    var fakeScrimClick = new MouseButtonEventArgs(Mouse.PrimaryDevice, 0, MouseButton.Left)
+                    {
+                        RoutedEvent = UIElement.MouseLeftButtonDownEvent,
+                        Source = historyScrim
+                    };
+                    scrimClickMethod.Invoke(win, [historyScrim, fakeScrimClick]);
+                    AssertEqual(Visibility.Collapsed, historyScrim.Visibility, "Clicking overlay scrim must close drawer and hide scrim");
+                    AssertEqual(KeyboardNavigationMode.Continue, KeyboardNavigation.GetTabNavigation(workspaceGrid),
+                        "Closing overlay drawer must restore main workspace Tab navigation");
+
+                    // 3) Deterministic wide-monitor auto-expand, idempotent reopen, and non-teleporting Left after user moves window
+                    win.Width = 600;
+                    win.Left = 100;
+                    setOpenMethod.Invoke(win, [true]);
+                    AssertTrue(win.Width >= MainWindow.HistoryDrawerDockMinWidth,
+                        $"Opening history on narrow 600px window should auto-expand to >= {MainWindow.HistoryDrawerDockMinWidth}, got {win.Width}");
+                    AssertEqual(MainWindow.HistoryDrawerDockedWidth, historyColumn.Width.Value,
+                        "Auto-expanded window must dock history drawer side-by-side with zero overlap");
+                    AssertEqual(Visibility.Collapsed, historyScrim.Visibility, "Auto-expanded docked drawer must not show scrim");
+
+                    // Calling SetHistoryDrawerOpen(true) again while already open must be idempotent and NOT lose saved restore width
+                    setOpenMethod.Invoke(win, [true]);
+
+                    // User drags window to Left=250 while open -> closing drawer restores Width=600 without teleporting Left back to 100!
+                    win.Left = 250;
+                    locChangedMethod.Invoke(win, [win, EventArgs.Empty]);
+                    setOpenMethod.Invoke(win, [false]);
+                    AssertEqual(600d, win.Width, "Closing history drawer should restore original narrow window width");
+                    AssertEqual(250d, win.Left, "Closing history drawer must NOT teleport Left back after user moved the window");
+
+                    // 4) Narrow-monitor fallback (WorkArea < 920 + 16) stays at current width and uses overlay scrim
+                    win.WorkAreaProviderOverride = () => new Rect(0, 0, 800, 600);
+                    win.Width = 600;
+                    setOpenMethod.Invoke(win, [true]);
+                    AssertEqual(600d, win.Width, "Narrow monitor must not auto-expand beyond screen fit");
+                    AssertEqual(Visibility.Visible, historyScrim.Visibility, "Narrow monitor fallback must display overlay scrim");
+                    setOpenMethod.Invoke(win, [false]);
+
+                    // 5) Maximized window must not mutate Width when toggling history drawer
+                    win.WorkAreaProviderOverride = () => new Rect(0, 0, 1920, 1080);
+                    win.Width = 600;
+                    win.WindowState = WindowState.Maximized;
+                    setOpenMethod.Invoke(win, [true]);
+                    AssertEqual(600d, win.Width, "Maximized window must not mutate Width on drawer open");
+                    setOpenMethod.Invoke(win, [false]);
+                    win.WindowState = WindowState.Normal;
                 }
                 finally
                 {

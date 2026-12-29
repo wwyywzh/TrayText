@@ -428,6 +428,7 @@ public static class ThemeService
         SetBrush(r, "SuccessBorderBrush", 0xA7, 0xF3, 0xD0);
         SetBrush(r, "SuccessFgBrush", 0x15, 0x80, 0x3D);
         SetBrush(r, "StatusDotOkBrush", 0x22, 0xC5, 0x5E);
+        SetBrush(r, "StarActiveBrush", 0xD9, 0x77, 0x06);
 
         SetBrush(r, "ToggleTrackOffBrush", 0xD4, 0xD4, 0xD8);
         SetBrush(r, "ScrollThumbBrush", 0xD4, 0xD4, 0xD8);
@@ -461,6 +462,7 @@ public static class ThemeService
         SetBrush(r, "SuccessBorderBrush", 0x28, 0x5E, 0x3E);
         SetBrush(r, "SuccessFgBrush", 0x4A, 0xDE, 0x80);
         SetBrush(r, "StatusDotOkBrush", 0x4A, 0xDE, 0x80);
+        SetBrush(r, "StarActiveBrush", 0xFB, 0xBF, 0x24);
 
         SetBrush(r, "ToggleTrackOffBrush", 0x3F, 0x3F, 0x46);
         SetBrush(r, "ScrollThumbBrush", 0x3F, 0x3F, 0x46);

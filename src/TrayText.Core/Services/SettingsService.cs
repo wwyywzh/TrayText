@@ -38,13 +38,23 @@ public sealed class SettingsService
 
             string json = ReadAllTextWithRetry(SettingsFilePath);
             var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
+            using var rawDoc = TryParseJsonObject(json);
+            var rawRoot = rawDoc?.RootElement;
             settings.ApiKey = CredentialProtector.Unprotect(settings.EncryptedApiKey);
             settings.OcrApiKey = CredentialProtector.Unprotect(settings.EncryptedOcrApiKey);
             settings.SttApiKey = CredentialProtector.Unprotect(settings.EncryptedSttApiKey);
             settings.ProxyPassword = CredentialProtector.Unprotect(settings.EncryptedProxyPassword);
             settings.TimeoutSeconds = Math.Clamp(settings.TimeoutSeconds, 10, 600);
             settings.ProxyPort = Math.Clamp(settings.ProxyPort, 1, 65535);
-            settings.HistoryMaxCount = AppSettings.ClampHistoryMaxCount(settings.HistoryMaxCount);
+            if (rawRoot is { } rootObj &&
+                !HasJsonProperty(rootObj, nameof(AppSettings.HistoryRetentionDays)) &&
+                TryReadLegacyHistoryMaxCount(rootObj, out var legacyMaxCount) &&
+                legacyMaxCount <= 0)
+            {
+                // 兼容老版配置：用户曾将条数上限设为 0（关闭历史）时，迁移为 0 天
+                settings.HistoryRetentionDays = 0;
+            }
+            settings.HistoryRetentionDays = AppSettings.ClampHistoryRetentionDays(settings.HistoryRetentionDays);
             settings.CachedModels = AppSettings.NormalizeCachedModels(settings.CachedModels);
             settings.OcrCachedModels = AppSettings.NormalizeCachedModels(settings.OcrCachedModels);
             settings.SttCachedModels = AppSettings.NormalizeCachedModels(settings.SttCachedModels);
@@ -72,7 +82,7 @@ public sealed class SettingsService
 
             // 若旧配置中的 SttProvider / OcrProvider 是已移除或无效的枚举值，已由转换器回退到默认服务商；
             // 此时需用目标服务商的配置（或默认值）重新水合顶层字段，避免旧服务商的 URL/Key 污染并覆盖默认服务商配置。
-            if (WasEnumPropertyFallback<SttProvider>(json, nameof(AppSettings.SttProvider)))
+            if (rawRoot is { } sttRoot && WasEnumPropertyFallback<SttProvider>(sttRoot, nameof(AppSettings.SttProvider)))
             {
                 var hydratedStt = settings.GetSttProviderConfig(settings.SttProvider);
                 settings.SttBaseUrl = hydratedStt.BaseUrl;
@@ -82,7 +92,7 @@ public sealed class SettingsService
                 settings.SttCachedModels = AppSettings.NormalizeCachedModels(hydratedStt.CachedModels);
             }
 
-            if (WasEnumPropertyFallback<OcrProvider>(json, nameof(AppSettings.OcrProvider)))
+            if (rawRoot is { } ocrRoot && WasEnumPropertyFallback<OcrProvider>(ocrRoot, nameof(AppSettings.OcrProvider)))
             {
                 var hydratedOcr = settings.GetOcrProviderConfig(settings.OcrProvider);
                 settings.OcrBaseUrl = hydratedOcr.BaseUrl;
@@ -111,44 +121,90 @@ public sealed class SettingsService
 
     public string? LastLoadWarning { get; private set; }
 
-    private static bool WasEnumPropertyFallback<TEnum>(string json, string propertyName)
-        where TEnum : struct, Enum
+    private static JsonDocument? TryParseJsonObject(string json)
     {
         try
         {
-            using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
             {
-                return false;
+                return doc;
             }
 
-            foreach (var prop in doc.RootElement.EnumerateObject())
-            {
-                if (!string.Equals(prop.Name, propertyName, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                if (prop.Value.ValueKind == JsonValueKind.String)
-                {
-                    var raw = prop.Value.GetString();
-                    return string.IsNullOrWhiteSpace(raw) ||
-                           !Enum.TryParse<TEnum>(raw, ignoreCase: true, out var parsed) ||
-                           !Enum.IsDefined(parsed);
-                }
-
-                if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out var num))
-                {
-                    var val = (TEnum)Enum.ToObject(typeof(TEnum), num);
-                    return !Enum.IsDefined(typeof(TEnum), val);
-                }
-
-                return true;
-            }
+            doc.Dispose();
         }
         catch
         {
-            // 上层已成功反序列化，此处仅作防御性检测
+        }
+
+        return null;
+    }
+
+    private static bool HasJsonProperty(JsonElement root, string propertyName)
+    {
+        foreach (var prop in root.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, propertyName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryReadLegacyHistoryMaxCount(JsonElement root, out double value)
+    {
+        value = 0;
+        foreach (var prop in root.EnumerateObject())
+        {
+            if (!string.Equals(prop.Name, "HistoryMaxCount", StringComparison.OrdinalIgnoreCase) ||
+                prop.Value.ValueKind != JsonValueKind.Number)
+            {
+                continue;
+            }
+
+            if (prop.Value.TryGetInt32(out var intVal))
+            {
+                value = intVal;
+                return true;
+            }
+
+            if (prop.Value.TryGetDouble(out var dblVal) && !double.IsNaN(dblVal))
+            {
+                value = dblVal;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool WasEnumPropertyFallback<TEnum>(JsonElement root, string propertyName)
+        where TEnum : struct, Enum
+    {
+        foreach (var prop in root.EnumerateObject())
+        {
+            if (!string.Equals(prop.Name, propertyName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (prop.Value.ValueKind == JsonValueKind.String)
+            {
+                var raw = prop.Value.GetString();
+                return string.IsNullOrWhiteSpace(raw) ||
+                       !Enum.TryParse<TEnum>(raw, ignoreCase: true, out var parsed) ||
+                       !Enum.IsDefined(parsed);
+            }
+
+            if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out var num))
+            {
+                var val = (TEnum)Enum.ToObject(typeof(TEnum), num);
+                return !Enum.IsDefined(typeof(TEnum), val);
+            }
+
+            return true;
         }
 
         return false;
@@ -201,7 +257,7 @@ public sealed class SettingsService
     {
         Directory.CreateDirectory(ConfigDirectory);
         var toSave = settings.Clone();
-        toSave.HistoryMaxCount = AppSettings.ClampHistoryMaxCount(toSave.HistoryMaxCount);
+        toSave.HistoryRetentionDays = AppSettings.ClampHistoryRetentionDays(toSave.HistoryRetentionDays);
         toSave.CachedModels = AppSettings.NormalizeCachedModels(toSave.CachedModels);
         toSave.OcrCachedModels = AppSettings.NormalizeCachedModels(toSave.OcrCachedModels);
         toSave.SttCachedModels = AppSettings.NormalizeCachedModels(toSave.SttCachedModels);

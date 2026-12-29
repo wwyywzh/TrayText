@@ -6,7 +6,7 @@ namespace TrayText.Core.Services;
 
 /// <summary>
 /// 会议录音持久化历史服务：
-/// - 独立于普通文字历史，不受最多 20 条上限限制；
+/// - 独立于文字历史，永久保留不受天数限制；
 /// - 音频文件永久保存在 ConfigDirectory\recordings\ 下，直到用户主动删除；
 /// - 元数据、会议名称及转写/纪要内容使用 Windows DPAPI 加密持久化至 recordings.dat。
 /// </summary>

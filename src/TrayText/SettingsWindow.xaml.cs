@@ -223,8 +223,8 @@ public partial class SettingsWindow : Window
         LanguageLabel.Text = L.Get("Settings.Language");
 
         SectionHistoryTitle.Text = L.Get("Settings.SectionHistory");
-        HistoryMaxCountLabel.Text = L.Get("Settings.HistoryMaxCount");
-        HistoryMaxCountHint.Text = L.Get("Settings.HistoryMaxCountHint");
+        HistoryRetentionDaysLabel.Text = L.Get("Settings.HistoryRetentionDays");
+        HistoryRetentionDaysHint.Text = L.Get("Settings.HistoryRetentionDaysHint");
         PersistHistoryCheckBox.Content = L.Get("Settings.HistoryPersist");
         ClearHistorySettingsButton.Content = L.Get("Settings.HistoryClearNow");
         UpdateHistoryCountText();
@@ -357,7 +357,7 @@ public partial class SettingsWindow : Window
         LanguageComboBox.SelectedIndex = string.Equals(s.UiLanguage, L.EnUs, StringComparison.OrdinalIgnoreCase) ? 1 : 0;
         _suppressLanguageEvent = false;
 
-        SetHistoryCountValue(AppSettings.ClampHistoryMaxCount(s.HistoryMaxCount));
+        SetHistoryRetentionDaysValue(AppSettings.ClampHistoryRetentionDays(s.HistoryRetentionDays));
         PersistHistoryCheckBox.IsChecked = s.PersistHistory;
 
         MinimizeToTrayCheckBox.IsChecked = s.MinimizeToTray;
@@ -670,7 +670,7 @@ public partial class SettingsWindow : Window
         s.FontSizePreset = GetSelectedFontSizePreset();
 
         s.UiLanguage = LanguageComboBox.SelectedIndex == 1 ? L.EnUs : L.ZhCn;
-        s.HistoryMaxCount = GetCurrentHistoryCountValue();
+        s.HistoryRetentionDays = GetCurrentHistoryRetentionDaysValue();
         s.PersistHistory = PersistHistoryCheckBox.IsChecked == true;
 
         s.MinimizeToTray = MinimizeToTrayCheckBox.IsChecked == true;
@@ -716,26 +716,60 @@ public partial class SettingsWindow : Window
         ApplyLocalization();
     }
 
-    private int GetCurrentHistoryCountValue()
+    private int _lastValidHistoryRetentionDays = AppSettings.DefaultHistoryRetentionDays;
+
+    private int GetCurrentHistoryRetentionDaysValue()
     {
-        if (int.TryParse(HistoryMaxCountTextBox.Text.Trim(), out var parsed))
+        var raw = HistoryRetentionDaysTextBox.Text.Trim();
+        if (TryParseRetentionDays(raw, out var parsed))
         {
-            return AppSettings.ClampHistoryMaxCount(parsed);
+            return parsed;
         }
 
-        return AppSettings.DefaultHistoryMaxCount;
+        return AppSettings.ClampHistoryRetentionDays(_lastValidHistoryRetentionDays);
     }
 
-    private void SetHistoryCountValue(int value)
+    private static bool TryParseRetentionDays(string raw, out int clamped)
     {
-        var clamped = AppSettings.ClampHistoryMaxCount(value);
+        clamped = AppSettings.DefaultHistoryRetentionDays;
+        if (string.IsNullOrEmpty(raw))
+        {
+            return false;
+        }
+
+        // 仅接受纯 ASCII 数字；超大纯数字串（溢出 Int32/Int64）按上限 365 钳制，而非重置回默认值
+        foreach (var ch in raw)
+        {
+            if (ch < '0' || ch > '9')
+            {
+                return false;
+            }
+        }
+
+        if (long.TryParse(raw, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var longVal))
+        {
+            clamped = longVal >= AppSettings.MaxHistoryRetentionDays
+                ? AppSettings.MaxHistoryRetentionDays
+                : AppSettings.ClampHistoryRetentionDays((int)longVal);
+            return true;
+        }
+
+        // 全为数字但超出 Int64，必然大于 365
+        clamped = AppSettings.MaxHistoryRetentionDays;
+        return true;
+    }
+
+    private void SetHistoryRetentionDaysValue(int value)
+    {
+        var clamped = AppSettings.ClampHistoryRetentionDays(value);
+        _lastValidHistoryRetentionDays = clamped;
         _suppressHistoryCountEvent = true;
         try
         {
-            HistoryMaxCountTextBox.Text = clamped.ToString();
-            HistoryMaxCountTextBox.CaretIndex = HistoryMaxCountTextBox.Text.Length;
-            HistoryDecButton.IsEnabled = clamped > AppSettings.MinHistoryMaxCount;
-            HistoryIncButton.IsEnabled = clamped < AppSettings.MaxHistoryMaxCount;
+            HistoryRetentionDaysTextBox.Text = clamped.ToString();
+            HistoryRetentionDaysTextBox.CaretIndex = HistoryRetentionDaysTextBox.Text.Length;
+            HistoryDecButton.IsEnabled = clamped > AppSettings.MinHistoryRetentionDays;
+            HistoryIncButton.IsEnabled = clamped < AppSettings.MaxHistoryRetentionDays;
         }
         finally
         {
@@ -745,47 +779,94 @@ public partial class SettingsWindow : Window
 
     private void HistoryDecButton_Click(object sender, RoutedEventArgs e)
     {
-        SetHistoryCountValue(GetCurrentHistoryCountValue() - 1);
+        SetHistoryRetentionDaysValue(GetCurrentHistoryRetentionDaysValue() - 1);
     }
 
     private void HistoryIncButton_Click(object sender, RoutedEventArgs e)
     {
-        SetHistoryCountValue(GetCurrentHistoryCountValue() + 1);
+        SetHistoryRetentionDaysValue(GetCurrentHistoryRetentionDaysValue() + 1);
     }
 
-    private void HistoryMaxCountTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    private void HistoryRetentionDaysTextBox_PreviewTextInput(object sender, TextCompositionEventArgs e)
     {
-        if (_suppressHistoryCountEvent) return;
-        var raw = HistoryMaxCountTextBox.Text.Trim();
-        if (string.IsNullOrEmpty(raw))
+        if (string.IsNullOrEmpty(e.Text))
         {
             return;
         }
 
-        if (int.TryParse(raw, out var val))
+        foreach (var ch in e.Text)
         {
-            var clamped = AppSettings.ClampHistoryMaxCount(val);
-            if (clamped != val)
+            if (ch < '0' || ch > '9')
             {
-                SetHistoryCountValue(clamped);
+                e.Handled = true;
+                return;
+            }
+        }
+    }
+
+    private void HistoryRetentionDaysTextBox_Pasting(object sender, DataObjectPastingEventArgs e)
+    {
+        if (!e.DataObject.GetDataPresent(DataFormats.UnicodeText))
+        {
+            e.CancelCommand();
+            return;
+        }
+
+        var text = (e.DataObject.GetData(DataFormats.UnicodeText) as string)?.Trim() ?? string.Empty;
+        if (!TryParseRetentionDays(text, out var clamped))
+        {
+            e.CancelCommand();
+            return;
+        }
+
+        e.CancelCommand();
+        SetHistoryRetentionDaysValue(clamped);
+    }
+
+    private void HistoryRetentionDaysTextBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        SetHistoryRetentionDaysValue(GetCurrentHistoryRetentionDaysValue());
+    }
+
+    private void HistoryRetentionDaysTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_suppressHistoryCountEvent) return;
+        var raw = HistoryRetentionDaysTextBox.Text.Trim();
+        if (string.IsNullOrEmpty(raw))
+        {
+            HistoryDecButton.IsEnabled = _lastValidHistoryRetentionDays > AppSettings.MinHistoryRetentionDays;
+            HistoryIncButton.IsEnabled = _lastValidHistoryRetentionDays < AppSettings.MaxHistoryRetentionDays;
+            return;
+        }
+
+        if (TryParseRetentionDays(raw, out var clamped))
+        {
+            _lastValidHistoryRetentionDays = clamped;
+            var normalized = clamped.ToString();
+            if (!string.Equals(raw, normalized, StringComparison.Ordinal))
+            {
+                SetHistoryRetentionDaysValue(clamped);
             }
             else
             {
-                HistoryDecButton.IsEnabled = clamped > AppSettings.MinHistoryMaxCount;
-                HistoryIncButton.IsEnabled = clamped < AppSettings.MaxHistoryMaxCount;
+                HistoryDecButton.IsEnabled = clamped > AppSettings.MinHistoryRetentionDays;
+                HistoryIncButton.IsEnabled = clamped < AppSettings.MaxHistoryRetentionDays;
             }
         }
         else
         {
-            SetHistoryCountValue(AppSettings.DefaultHistoryMaxCount);
+            SetHistoryRetentionDaysValue(_lastValidHistoryRetentionDays);
         }
     }
 
     private void UpdateHistoryCountText()
     {
         var count = _historyService.Count;
+        var starred = _historyService.StarredCount;
         HistoryCountNowText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
-        HistoryCountNowText.Text = L.Format("Settings.HistoryCountNow", count);
+        HistoryCountNowText.Text = starred > 0
+            ? L.Format("Settings.HistoryCountNowWithStarred", count, starred)
+            : L.Format("Settings.HistoryCountNow", count);
         ClearHistorySettingsButton.IsEnabled = count > 0;
     }
 
@@ -794,9 +875,14 @@ public partial class SettingsWindow : Window
         var count = _historyService.Count;
         if (count == 0) return;
 
+        var starred = _historyService.StarredCount;
+        var confirmBody = starred > 0
+            ? L.Format("Main.HistoryClearConfirmBodyWithStarred", count, starred)
+            : L.Format("Main.HistoryClearConfirmBody", count);
+
         var confirm = MessageBox.Show(
             this,
-            L.Format("Main.HistoryClearConfirmBody", count),
+            confirmBody,
             L.Get("Main.HistoryClearConfirmTitle"),
             MessageBoxButton.YesNo,
             MessageBoxImage.Question);

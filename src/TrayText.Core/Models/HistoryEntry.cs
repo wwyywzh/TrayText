@@ -11,6 +11,7 @@ public sealed class HistoryEntry
     public string OutputText { get; set; } = string.Empty;
     public string ReasoningText { get; set; } = string.Empty;
     public double ElapsedSeconds { get; set; }
+    public bool IsStarred { get; set; }
 
     public HistoryEntry Clone()
     {
@@ -24,7 +25,8 @@ public sealed class HistoryEntry
             InputText = InputText,
             OutputText = OutputText,
             ReasoningText = ReasoningText,
-            ElapsedSeconds = ElapsedSeconds
+            ElapsedSeconds = ElapsedSeconds,
+            IsStarred = IsStarred
         };
     }
 }
