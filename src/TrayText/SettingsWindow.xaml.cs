@@ -207,6 +207,7 @@ public partial class SettingsWindow : Window
         ThemeSystemRadio.Content = L.Get("Settings.ThemeSystem");
         ThemeDarkRadio.Content = L.Get("Settings.ThemeDark");
         ColorThemeLabel.Text = L.Get("Settings.ColorTheme");
+        ColorMonochromeLabel.Text = L.Get("Settings.ColorMonochrome");
         ColorAmberLabel.Text = L.Get("Settings.ColorAmber");
         ColorAzureLabel.Text = L.Get("Settings.ColorAzure");
         ColorEmeraldLabel.Text = L.Get("Settings.ColorEmerald");
@@ -336,6 +337,7 @@ public partial class SettingsWindow : Window
         _suppressThemeEvent = false;
 
         _suppressColorThemeEvent = true;
+        ColorMonochromeRadio.IsChecked = s.ColorTheme == AppColorTheme.Monochrome;
         ColorAmberRadio.IsChecked = s.ColorTheme == AppColorTheme.Amber;
         ColorAzureRadio.IsChecked = s.ColorTheme == AppColorTheme.Azure;
         ColorEmeraldRadio.IsChecked = s.ColorTheme == AppColorTheme.Emerald;
@@ -548,12 +550,14 @@ public partial class SettingsWindow : Window
 
     private AppColorTheme GetSelectedColorTheme()
     {
+        if (ColorMonochromeRadio.IsChecked == true) return AppColorTheme.Monochrome;
+        if (ColorAmberRadio.IsChecked == true) return AppColorTheme.Amber;
         if (ColorAzureRadio.IsChecked == true) return AppColorTheme.Azure;
         if (ColorEmeraldRadio.IsChecked == true) return AppColorTheme.Emerald;
         if (ColorVioletRadio.IsChecked == true) return AppColorTheme.Violet;
         if (ColorRoseRadio.IsChecked == true) return AppColorTheme.Rose;
         if (ColorSlateRadio.IsChecked == true) return AppColorTheme.Slate;
-        return AppColorTheme.Amber;
+        return AppColorTheme.Monochrome;
     }
 
     private void ColorThemeRadio_Changed(object sender, RoutedEventArgs e)

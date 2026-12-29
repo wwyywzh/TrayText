@@ -3711,28 +3711,57 @@ internal static class Program
                 return (px[0], px[1], px[2], px[3]);
             }
 
+            var monoBmp = (BitmapSource)ThemeService.GetThemedAppIconImageSource(AppColorTheme.Monochrome, dark: false);
             var amberBmp = (BitmapSource)ThemeService.GetThemedAppIconImageSource(AppColorTheme.Amber, dark: false);
             var azureBmp = (BitmapSource)ThemeService.GetThemedAppIconImageSource(AppColorTheme.Azure, dark: false);
             var emeraldBmp = (BitmapSource)ThemeService.GetThemedAppIconImageSource(AppColorTheme.Emerald, dark: false);
             var roseBmp = (BitmapSource)ThemeService.GetThemedAppIconImageSource(AppColorTheme.Rose, dark: false);
 
+            AssertEqual(AppColorTheme.Monochrome, new AppSettings().ColorTheme, "Default AppSettings.ColorTheme must be Monochrome");
+            AssertEqual(64, monoBmp.PixelWidth, "Monochrome icon width must be 64px");
             AssertEqual(64, amberBmp.PixelWidth, "Themed icon width must be 64px");
             AssertEqual(64, amberBmp.PixelHeight, "Themed icon height must be 64px");
 
             // Sample top-left background region inside rounded square (away from arrows at y=21.5/42.5)
+            var monoPx = SamplePixel(monoBmp, 10, 8);
             var amberPx = SamplePixel(amberBmp, 10, 8);
             var azurePx = SamplePixel(azureBmp, 10, 8);
             var emeraldPx = SamplePixel(emeraldBmp, 10, 8);
             var rosePx = SamplePixel(roseBmp, 10, 8);
+            AssertTrue(monoPx.A > 200 && monoPx.R == monoPx.G && monoPx.G == monoPx.B && monoPx.R < 100,
+                $"Monochrome icon must be neutral dark charcoal (got R={monoPx.R}, G={monoPx.G}, B={monoPx.B})");
             AssertTrue(amberPx.A > 200 && amberPx.R > amberPx.B, $"Amber icon must have warm red/amber dominance (got R={amberPx.R}, B={amberPx.B})");
             AssertTrue(azurePx.A > 200 && azurePx.B > azurePx.R, $"Azure icon must have blue dominance (got R={azurePx.R}, B={azurePx.B})");
             AssertTrue(emeraldPx.A > 200 && emeraldPx.G > emeraldPx.R && emeraldPx.G > emeraldPx.B, $"Emerald icon must have green dominance (got R={emeraldPx.R}, G={emeraldPx.G}, B={emeraldPx.B})");
             AssertTrue(rosePx.A > 200 && rosePx.R > rosePx.G && rosePx.R > rosePx.B, $"Rose icon must have rose/red dominance (got R={rosePx.R}, G={rosePx.G}, B={rosePx.B})");
 
+            // Verify Monochrome inverted PrimaryButtonFgBrush in Dark mode
+            var app = Application.Current;
+            var origColor = ThemeService.CurrentColorTheme;
+            var origMode = ThemeService.CurrentMode;
+            try
+            {
+                if (app is not null)
+                {
+                    ThemeService.ApplyColorTheme(AppColorTheme.Monochrome);
+                    ThemeService.ApplyTheme(AppThemeMode.Light);
+                    var lightBtnFg = ((SolidColorBrush)app.FindResource("PrimaryButtonFgBrush")).Color;
+                    AssertEqual(Color.FromRgb(0xFF, 0xFF, 0xFF), lightBtnFg, "Light Monochrome PrimaryButtonFgBrush must be white");
+
+                    ThemeService.ApplyTheme(AppThemeMode.Dark);
+                    var darkBtnFg = ((SolidColorBrush)app.FindResource("PrimaryButtonFgBrush")).Color;
+                    AssertEqual(Color.FromRgb(0x18, 0x18, 0x1B), darkBtnFg, "Dark Monochrome PrimaryButtonFgBrush must invert to charcoal");
+                }
+            }
+            finally
+            {
+                ThemeService.ApplyTheme(origMode);
+                ThemeService.ApplyColorTheme(origColor);
+            }
+
             // Live sync across open MainWindow, ApiSetupWindow & SettingsWindow cancel revert
             var tempDir = Path.Combine(Path.GetTempPath(), "TrayTextTests_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tempDir);
-            var origColor = ThemeService.CurrentColorTheme;
             try
             {
                 ThemeService.ApplyColorTheme(AppColorTheme.Amber);

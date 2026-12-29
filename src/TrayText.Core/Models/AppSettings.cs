@@ -76,7 +76,8 @@ public enum AppColorTheme
     Emerald,
     Violet,
     Rose,
-    Slate
+    Slate,
+    Monochrome
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -293,9 +294,9 @@ public sealed class AppSettings
     public AppThemeMode ThemeMode { get; set; } = AppThemeMode.System;
 
     /// <summary>
-    /// 配色强调主题：琥珀金 / 湛蓝 / 翡翠绿 / 丁香紫 / 玫瑰红 / 石墨灰
+    /// 配色强调主题：琥珀金 / 湛蓝 / 翡翠绿 / 丁香紫 / 玫瑰红 / 石墨灰 / 极简黑白
     /// </summary>
-    public AppColorTheme ColorTheme { get; set; } = AppColorTheme.Amber;
+    public AppColorTheme ColorTheme { get; set; } = AppColorTheme.Monochrome;
 
     /// <summary>
     /// 字体大小预设：小 / 正常 / 大 / 特大

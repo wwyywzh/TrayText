@@ -18,7 +18,7 @@ public static class ThemeService
     private const int DwmwaCaptionColor = 35;
 
     private static AppThemeMode _currentMode = AppThemeMode.System;
-    private static AppColorTheme _currentColorTheme = AppColorTheme.Amber;
+    private static AppColorTheme _currentColorTheme = AppColorTheme.Monochrome;
     private static AppFontSizePreset _currentFontSizePreset = AppFontSizePreset.Normal;
     private static bool _isDark;
     private static bool _themeApplied;
@@ -283,6 +283,9 @@ public static class ThemeService
     {
         return theme switch
         {
+            AppColorTheme.Monochrome => dark
+                ? new AppIconPalette(Color.FromRgb(0x63, 0x63, 0x6B), Color.FromRgb(0x3A, 0x3A, 0x40), Color.FromRgb(0xE4, 0xE4, 0xE7))
+                : new AppIconPalette(Color.FromRgb(0x3F, 0x3F, 0x46), Color.FromRgb(0x18, 0x18, 0x1B), Color.FromRgb(0xD4, 0xD4, 0xD8)),
             AppColorTheme.Azure => dark
                 ? new AppIconPalette(Color.FromRgb(0x38, 0xBD, 0xF8), Color.FromRgb(0x02, 0x84, 0xC7), Color.FromRgb(0xE0, 0xF2, 0xFE))
                 : new AppIconPalette(Color.FromRgb(0x0E, 0xA5, 0xE9), Color.FromRgb(0x02, 0x84, 0xC7), Color.FromRgb(0xBA, 0xE6, 0xFD)),
@@ -403,21 +406,22 @@ public static class ThemeService
         ApplyAccentPalette(r, _currentColorTheme, dark: false);
         SetBrush(r, "ErrorFgBrush", 0xDC, 0x26, 0x26);
 
-        SetBrush(r, "CanvasBgBrush", 0xF3, 0xF5, 0xF8);
-        SetBrush(r, "NavBgBrush", 0xEB, 0xEF, 0xF4);
+        SetBrush(r, "CanvasBgBrush", 0xFA, 0xFA, 0xFA);
+        SetBrush(r, "NavBgBrush", 0xFA, 0xFA, 0xFA);
         SetBrush(r, "CardBgBrush", 0xFF, 0xFF, 0xFF);
-        SetBrush(r, "CardSubtleBgBrush", 0xF8, 0xFA, 0xFC);
-        SetBrush(r, "BorderBrushLight", 0xE2, 0xE6, 0xEC);
-        SetBrush(r, "BorderStrongBrush", 0xCB, 0xD3, 0xDE);
+        SetBrush(r, "CardSubtleBgBrush", 0xF4, 0xF4, 0xF5);
+        SetBrush(r, "BorderBrushLight", 0xE8, 0xE8, 0xEB);
+        SetBrush(r, "BorderHairlineBrush", 0xED, 0xED, 0xEF);
+        SetBrush(r, "BorderStrongBrush", 0xD4, 0xD4, 0xD8);
 
         SetBrush(r, "TextPrimaryBrush", 0x18, 0x18, 0x1B);
-        SetBrush(r, "TextSecondaryBrush", 0x64, 0x74, 0x8B);
-        SetBrush(r, "TextMutedBrush", 0x94, 0xA3, 0xB8);
+        SetBrush(r, "TextSecondaryBrush", 0x71, 0x71, 0x7A);
+        SetBrush(r, "TextMutedBrush", 0xA1, 0xA1, 0xAA);
 
-        SetBrush(r, "SubtleBgBrush", 0xEE, 0xF2, 0xF6);
-        SetBrush(r, "SubtleHoverBrush", 0xE2, 0xE8, 0xF0);
+        SetBrush(r, "SubtleBgBrush", 0xF4, 0xF4, 0xF6);
+        SetBrush(r, "SubtleHoverBrush", 0xEF, 0xEF, 0xF1);
         SetBrush(r, "InputBgBrush", 0xFF, 0xFF, 0xFF);
-        SetBrush(r, "InputDisabledBgBrush", 0xF1, 0xF5, 0xF9);
+        SetBrush(r, "InputDisabledBgBrush", 0xF4, 0xF4, 0xF5);
 
         SetBrush(r, "SuccessBgBrush", 0xEC, 0xFD, 0xF5);
         SetBrush(r, "SuccessHoverBrush", 0xD1, 0xFA, 0xE5);
@@ -425,9 +429,9 @@ public static class ThemeService
         SetBrush(r, "SuccessFgBrush", 0x15, 0x80, 0x3D);
         SetBrush(r, "StatusDotOkBrush", 0x22, 0xC5, 0x5E);
 
-        SetBrush(r, "ToggleTrackOffBrush", 0xCB, 0xD5, 0xE1);
-        SetBrush(r, "ScrollThumbBrush", 0xCB, 0xD5, 0xE1);
-        SetBrush(r, "ScrollThumbHoverBrush", 0x94, 0xA3, 0xB8);
+        SetBrush(r, "ToggleTrackOffBrush", 0xD4, 0xD4, 0xD8);
+        SetBrush(r, "ScrollThumbBrush", 0xD4, 0xD4, 0xD8);
+        SetBrush(r, "ScrollThumbHoverBrush", 0xA1, 0xA1, 0xAA);
     }
 
     private static void ApplyDarkResources(ResourceDictionary r)
@@ -435,21 +439,22 @@ public static class ThemeService
         ApplyAccentPalette(r, _currentColorTheme, dark: true);
         SetBrush(r, "ErrorFgBrush", 0xF8, 0x71, 0x71);
 
-        SetBrush(r, "CanvasBgBrush", 0x1C, 0x1E, 0x22);
-        SetBrush(r, "NavBgBrush", 0x16, 0x18, 0x1C);
-        SetBrush(r, "CardBgBrush", 0x25, 0x28, 0x2E);
-        SetBrush(r, "CardSubtleBgBrush", 0x2D, 0x31, 0x38);
-        SetBrush(r, "BorderBrushLight", 0x36, 0x3B, 0x44);
-        SetBrush(r, "BorderStrongBrush", 0x4B, 0x52, 0x60);
+        SetBrush(r, "CanvasBgBrush", 0x14, 0x14, 0x16);
+        SetBrush(r, "NavBgBrush", 0x11, 0x11, 0x13);
+        SetBrush(r, "CardBgBrush", 0x1C, 0x1C, 0x1F);
+        SetBrush(r, "CardSubtleBgBrush", 0x22, 0x22, 0x26);
+        SetBrush(r, "BorderBrushLight", 0x2C, 0x2C, 0x32);
+        SetBrush(r, "BorderHairlineBrush", 0x27, 0x27, 0x2B);
+        SetBrush(r, "BorderStrongBrush", 0x3F, 0x3F, 0x46);
 
-        SetBrush(r, "TextPrimaryBrush", 0xF3, 0xF4, 0xF6);
-        SetBrush(r, "TextSecondaryBrush", 0x9C, 0xA3, 0xAF);
-        SetBrush(r, "TextMutedBrush", 0x6B, 0x72, 0x80);
+        SetBrush(r, "TextPrimaryBrush", 0xF4, 0xF4, 0xF5);
+        SetBrush(r, "TextSecondaryBrush", 0xA1, 0xA1, 0xAA);
+        SetBrush(r, "TextMutedBrush", 0x71, 0x71, 0x7A);
 
-        SetBrush(r, "SubtleBgBrush", 0x2E, 0x32, 0x3A);
-        SetBrush(r, "SubtleHoverBrush", 0x38, 0x3E, 0x48);
-        SetBrush(r, "InputBgBrush", 0x1E, 0x21, 0x26);
-        SetBrush(r, "InputDisabledBgBrush", 0x2A, 0x2D, 0x34);
+        SetBrush(r, "SubtleBgBrush", 0x23, 0x23, 0x27);
+        SetBrush(r, "SubtleHoverBrush", 0x2C, 0x2C, 0x32);
+        SetBrush(r, "InputBgBrush", 0x18, 0x18, 0x1B);
+        SetBrush(r, "InputDisabledBgBrush", 0x20, 0x20, 0x24);
 
         SetBrush(r, "SuccessBgBrush", 0x18, 0x33, 0x24);
         SetBrush(r, "SuccessHoverBrush", 0x1E, 0x42, 0x2E);
@@ -457,15 +462,40 @@ public static class ThemeService
         SetBrush(r, "SuccessFgBrush", 0x4A, 0xDE, 0x80);
         SetBrush(r, "StatusDotOkBrush", 0x4A, 0xDE, 0x80);
 
-        SetBrush(r, "ToggleTrackOffBrush", 0x47, 0x55, 0x69);
-        SetBrush(r, "ScrollThumbBrush", 0x4B, 0x55, 0x63);
-        SetBrush(r, "ScrollThumbHoverBrush", 0x6B, 0x72, 0x80);
+        SetBrush(r, "ToggleTrackOffBrush", 0x3F, 0x3F, 0x46);
+        SetBrush(r, "ScrollThumbBrush", 0x3F, 0x3F, 0x46);
+        SetBrush(r, "ScrollThumbHoverBrush", 0x71, 0x71, 0x7A);
     }
 
     private static void ApplyAccentPalette(ResourceDictionary r, AppColorTheme theme, bool dark)
     {
+        // Default primary button foreground is white; dark Monochrome inverts to dark charcoal text on light zinc bg.
+        SetBrush(r, "PrimaryButtonFgBrush", 0xFF, 0xFF, 0xFF);
+
         switch (theme)
         {
+            case AppColorTheme.Monochrome:
+                if (dark)
+                {
+                    SetBrush(r, "AccentBrush", 0xF4, 0xF4, 0xF5);
+                    SetBrush(r, "AccentHoverBrush", 0xE4, 0xE4, 0xE7);
+                    SetBrush(r, "AccentPressedBrush", 0xD4, 0xD4, 0xD8);
+                    SetBrush(r, "PrimaryButtonFgBrush", 0x18, 0x18, 0x1B);
+                    SetBrush(r, "AccentSoftBgBrush", 0x27, 0x27, 0x2A);
+                    SetBrush(r, "AccentSoftBorderBrush", 0x3F, 0x3F, 0x46);
+                    SetBrush(r, "AccentGuideTextBrush", 0xE4, 0xE4, 0xE7);
+                }
+                else
+                {
+                    SetBrush(r, "AccentBrush", 0x18, 0x18, 0x1B);
+                    SetBrush(r, "AccentHoverBrush", 0x27, 0x27, 0x2A);
+                    SetBrush(r, "AccentPressedBrush", 0x3F, 0x3F, 0x46);
+                    SetBrush(r, "AccentSoftBgBrush", 0xF4, 0xF4, 0xF5);
+                    SetBrush(r, "AccentSoftBorderBrush", 0xE4, 0xE4, 0xE7);
+                    SetBrush(r, "AccentGuideTextBrush", 0x3F, 0x3F, 0x46);
+                }
+                break;
+
             case AppColorTheme.Azure:
                 if (dark)
                 {

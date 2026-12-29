@@ -10,6 +10,9 @@
         WindowStartupLocation="CenterOwner"
         Background="{DynamicResource CanvasBgBrush}"
         FontFamily="{StaticResource AppFontFamily}"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        TextOptions.TextFormattingMode="Ideal"
         SourceInitialized="Window_SourceInitialized">
 
     <Grid>
@@ -698,6 +701,15 @@
                                            VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}"
                                            Margin="0,0,14,0" />
                                 <WrapPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                    <RadioButton x:Name="ColorMonochromeRadio" GroupName="AppColorTheme"
+                                                 Style="{StaticResource SegmentedRadioStyle}"
+                                                 Margin="0,2,4,2"
+                                                 Checked="ColorThemeRadio_Changed">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Ellipse Width="9" Height="9" Fill="#18181B" Stroke="#A1A1AA" StrokeThickness="0.8" Margin="0,0,5,0" VerticalAlignment="Center" />
+                                            <TextBlock x:Name="ColorMonochromeLabel" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </RadioButton>
                                     <RadioButton x:Name="ColorAmberRadio" GroupName="AppColorTheme"
                                                  Style="{StaticResource SegmentedRadioStyle}"
                                                  Margin="0,2,4,2"
