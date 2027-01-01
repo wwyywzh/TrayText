@@ -5372,7 +5372,7 @@ internal static class Program
 
             // 2. EncodeCroppedPng exact dimensions and pixel integrity
             byte[] croppedPng;
-            using (var srcBmp = new System.Drawing.Bitmap(120, 80, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            using (var srcBmp = new System.Drawing.Bitmap(120, 80, System.Drawing.Imaging.PixelFormat.Format32bppRgb))
             {
                 using (var g = System.Drawing.Graphics.FromImage(srcBmp))
                 {
@@ -5392,6 +5392,7 @@ internal static class Program
                 var centerPx = verifyBmp.GetPixel(30, 20);
                 AssertEqual(24, centerPx.R, "Cropped PNG center pixel R mismatch");
                 AssertEqual(27, centerPx.B, "Cropped PNG center pixel B mismatch");
+                AssertEqual(255, centerPx.A, "Screen capture PNG must remain fully opaque");
             }
 
             // 3. Settings defaults, Clone, Persistence & Hotkey conflict helper
@@ -5515,6 +5516,27 @@ internal static class Program
                         AssertEqual(true, autoCopyCheck.IsChecked, "SettingsWindow TextExtractorAutoCopyCheckBox should be checked");
                         AssertEqual(false, openWinCheck.IsChecked, "SettingsWindow TextExtractorOpenWindowCheckBox should be unchecked");
                         sw.Close();
+
+                        // D. Auto-copy disabled must not claim that the result was copied to the clipboard
+                        settings.TextExtractorAutoCopy = false;
+                        lastBalloon = null;
+                        win.ScreenCaptureProviderOverride = (_, _) => Task.FromResult(
+                            new ScreenCaptureResult(Cancelled: false, PngBytes: croppedPng, PixelWidth: 60, PixelHeight: 40, ForceOpenMainWindow: false));
+                        var noCopyTask = win.StartScreenTextExtractionAsync(initiatedFromMainWindow: false);
+                        while (!noCopyTask.IsCompleted)
+                        {
+                            PumpDispatcher();
+                            Thread.Sleep(15);
+                        }
+                        noCopyTask.GetAwaiter().GetResult();
+
+                        AssertEqual(2, Interlocked.CompareExchange(ref ocrRequests, 0, 0), "No-copy OCR must call the endpoint once more");
+                        AssertEqual(2, histSvc.Count, "No-copy OCR must still save history");
+                        AssertTrue(lastBalloon is { } noCopyBalloon &&
+                                   noCopyBalloon.Title == L.Get("Main.ScreenOcrBalloonNotCopiedTitle") &&
+                                   noCopyBalloon.Message.Contains("Extracted screen text 42", StringComparison.Ordinal) &&
+                                   !noCopyBalloon.Message.Contains("复制到剪贴板", StringComparison.Ordinal),
+                            $"Auto-copy disabled must use a non-copy balloon, got: {lastBalloon?.Title} / {lastBalloon?.Message}");
                     }
                     finally
                     {

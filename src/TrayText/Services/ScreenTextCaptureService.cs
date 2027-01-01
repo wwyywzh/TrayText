@@ -84,9 +84,11 @@ public static class ScreenCaptureGeometry
             throw new ArgumentOutOfRangeException(nameof(cropRect), "Crop rectangle is empty.");
         }
 
-        using var cropped = new Drawing.Bitmap(clamped.Width, clamped.Height, DrawingImaging.PixelFormat.Format32bppArgb);
+        // 屏幕 DC 不提供可靠的 alpha 通道；使用不透明格式，避免截图/PNG 出现透明或黑块
+        using var cropped = new Drawing.Bitmap(clamped.Width, clamped.Height, DrawingImaging.PixelFormat.Format32bppRgb);
         using (var g = Drawing.Graphics.FromImage(cropped))
         {
+            g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
             g.DrawImage(
                 source,
                 new Drawing.Rectangle(0, 0, clamped.Width, clamped.Height),
@@ -255,7 +257,7 @@ public static class ScreenTextCaptureService
         var bmp = new Drawing.Bitmap(
             physicalBounds.Width,
             physicalBounds.Height,
-            DrawingImaging.PixelFormat.Format32bppArgb);
+            DrawingImaging.PixelFormat.Format32bppRgb);
         try
         {
             using var g = Drawing.Graphics.FromImage(bmp);
@@ -317,6 +319,7 @@ public static class ScreenTextCaptureService
         private bool _isDragging;
         private Point _dragStart;
         private bool _completed;
+        private bool _isApplyingMonitorBounds;
 
         public ScreenOverlayWindow(
             CapturedMonitor monitor,
@@ -338,12 +341,13 @@ public static class ScreenTextCaptureService
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
 
-            // 先用逻辑尺寸兜底，随后在 SourceInitialized 中通过 Win32 SetWindowPos 精确贴齐物理显示器边界
+            // 先使用占位尺寸；SourceInitialized 中按当前显示器 DPI 将物理像素换算为 WPF DIP，
+            // 再通过 Win32 SetWindowPos 精确贴齐显示器边界，避免 PerMonitorV2 下重复缩放
             WindowStartupLocation = WindowStartupLocation.Manual;
-            Left = monitor.PhysicalBounds.Left;
-            Top = monitor.PhysicalBounds.Top;
-            Width = monitor.PhysicalBounds.Width;
-            Height = monitor.PhysicalBounds.Height;
+            Left = 0;
+            Top = 0;
+            Width = 1;
+            Height = 1;
 
             _rootGrid = new Grid
             {
@@ -485,6 +489,7 @@ public static class ScreenTextCaptureService
             Content = _rootGrid;
 
             SourceInitialized += OnSourceInitialized;
+            DpiChanged += OnOverlayDpiChanged;
             SizeChanged += OnOverlaySizeChanged;
             PreviewKeyDown += OnOverlayPreviewKeyDown;
             MouseLeftButtonDown += OnOverlayMouseLeftButtonDown;
@@ -509,14 +514,51 @@ public static class ScreenTextCaptureService
 
         private void OnSourceInitialized(object? sender, EventArgs e)
         {
-            var hwnd = new WindowInteropHelper(this).Handle;
-            if (hwnd != IntPtr.Zero)
+            ApplyMonitorBounds();
+        }
+
+        private void OnOverlayDpiChanged(object sender, DpiChangedEventArgs e)
+        {
+            // DPI 变化可能由 WPF 设置 Left/Top/Width/Height 触发；延后到当前布局完成后重新对齐，避免重入
+            Dispatcher.BeginInvoke(() => ApplyMonitorBounds());
+        }
+
+        private void ApplyMonitorBounds()
+        {
+            if (_completed || _isApplyingMonitorBounds)
             {
-                var b = _monitor.PhysicalBounds;
-                SetWindowPos(hwnd, HwndTopMost, b.X, b.Y, b.Width, b.Height, SwpNoActivate | SwpShowWindow);
+                return;
             }
 
-            UpdateFullMaskRect();
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+
+            _isApplyingMonitorBounds = true;
+            try
+            {
+                var b = _monitor.PhysicalBounds;
+
+                // 先移动到目标显示器，再读取该窗口当前 DPI；随后把 WPF DIP 状态与物理边界同步
+                SetWindowPos(hwnd, HwndTopMost, b.X, b.Y, b.Width, b.Height, SwpNoActivate | SwpShowWindow);
+                var dpi = VisualTreeHelper.GetDpi(this);
+                var scaleX = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
+                var scaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+                Left = b.X / scaleX;
+                Top = b.Y / scaleY;
+                Width = b.Width / scaleX;
+                Height = b.Height / scaleY;
+
+                // WPF 属性设置也可能调整 HWND，最后再强制一次精确的物理像素边界
+                SetWindowPos(hwnd, HwndTopMost, b.X, b.Y, b.Width, b.Height, SwpNoActivate | SwpShowWindow);
+                UpdateFullMaskRect();
+            }
+            finally
+            {
+                _isApplyingMonitorBounds = false;
+            }
         }
 
         private void OnOverlaySizeChanged(object sender, SizeChangedEventArgs e)

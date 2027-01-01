@@ -128,6 +128,7 @@ public partial class MainWindow : Window
     private DateTime _lastDiffRenderUtc = DateTime.MinValue;
     private bool _shownTrayTipThisSession;
     private bool _hotKeyAttached;
+    private bool _isTextExtractorHotKeyActive;
     private bool _initialSetupChecked;
     private bool _autoUpdateCheckScheduled;
     private bool _isHistoryDrawerOpen;
@@ -887,17 +888,33 @@ public partial class MainWindow : Window
             errors.Add(errMain);
         }
 
-        var (okOcr, errOcr) = _hotKeyManager.RegisterTextExtractor(
-            _settings.TextExtractorHotKeyEnabled,
-            _settings.TextExtractorHotKey);
-        if (!okOcr && !string.IsNullOrWhiteSpace(errOcr))
+        var hasHotKeyConflict = _settings.GlobalHotKeyEnabled &&
+                                _settings.TextExtractorHotKeyEnabled &&
+                                GlobalHotKeyManager.AreSameHotKey(_settings.GlobalHotKey, _settings.TextExtractorHotKey);
+        (bool Success, string? Error) ocrRegistration;
+        if (hasHotKeyConflict)
         {
-            errors.Add(errOcr);
+            _hotKeyManager.UnregisterTextExtractor();
+            ocrRegistration = (false, L.Get("Settings.HotKeyConflict"));
+        }
+        else
+        {
+            ocrRegistration = _hotKeyManager.RegisterTextExtractor(
+                _settings.TextExtractorHotKeyEnabled,
+                _settings.TextExtractorHotKey);
         }
 
+        if (!ocrRegistration.Success && !string.IsNullOrWhiteSpace(ocrRegistration.Error))
+        {
+            errors.Add(ocrRegistration.Error);
+        }
+
+        _isTextExtractorHotKeyActive = ocrRegistration.Success &&
+                                       _settings.TextExtractorHotKeyEnabled &&
+                                       !string.IsNullOrWhiteSpace(_settings.TextExtractorHotKey);
         TextExtractorHotKeyChanged?.Invoke(
             this,
-            _settings.TextExtractorHotKeyEnabled ? _settings.TextExtractorHotKey : null);
+            _isTextExtractorHotKeyActive ? _settings.TextExtractorHotKey : null);
         UpdateScreenOcrButtonLabelAndTooltip();
 
         if (errors.Count > 0)
@@ -1178,7 +1195,7 @@ public partial class MainWindow : Window
     {
         ScreenOcrLabel.Text = L.Get("Main.ScreenOcr");
         var ocrLabel = GetActiveOcrDisplayLabel();
-        ScreenOcrButton.ToolTip = _settings.TextExtractorHotKeyEnabled && !string.IsNullOrWhiteSpace(_settings.TextExtractorHotKey)
+        ScreenOcrButton.ToolTip = _isTextExtractorHotKeyActive
             ? L.Format("Main.ScreenOcrTip", _settings.TextExtractorHotKey, ocrLabel)
             : L.Format("Main.ScreenOcrTipNoHotKey", ocrLabel);
     }
@@ -1456,11 +1473,13 @@ public partial class MainWindow : Window
                 singleLinePreview = singleLinePreview[..72] + "…";
             }
 
-            TrayBalloonRequested?.Invoke(
-                this,
-                new TrayBalloonArgs(
-                    L.Get("Main.ScreenOcrBalloonTitle"),
-                    L.Format("Main.ScreenOcrBalloonBody", finalAnswer.Length, singleLinePreview)));
+            var balloonTitle = copied
+                ? L.Get("Main.ScreenOcrBalloonTitle")
+                : L.Get("Main.ScreenOcrBalloonNotCopiedTitle");
+            var balloonBody = copied
+                ? L.Format("Main.ScreenOcrBalloonBody", finalAnswer.Length, singleLinePreview)
+                : L.Format("Main.ScreenOcrBalloonNotCopiedBody", finalAnswer.Length, singleLinePreview);
+            TrayBalloonRequested?.Invoke(this, new TrayBalloonArgs(balloonTitle, balloonBody));
         }
         catch (OperationCanceledException)
         {
