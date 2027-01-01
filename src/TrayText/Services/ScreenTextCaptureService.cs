@@ -320,6 +320,9 @@ public static class ScreenTextCaptureService
         private Point _dragStart;
         private bool _completed;
         private bool _isApplyingMonitorBounds;
+        private int _dpiRealignCount;
+        private const int MaxDpiRealignCount = 4;
+        private DpiScale _lastAppliedDpi;
 
         public ScreenOverlayWindow(
             CapturedMonitor monitor,
@@ -519,6 +522,21 @@ public static class ScreenTextCaptureService
 
         private void OnOverlayDpiChanged(object sender, DpiChangedEventArgs e)
         {
+            if (_completed || _isApplyingMonitorBounds || _dpiRealignCount >= MaxDpiRealignCount)
+            {
+                return;
+            }
+
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero &&
+                IsAtMonitorBounds(hwnd, _monitor.PhysicalBounds) &&
+                Math.Abs(e.NewDpi.DpiScaleX - _lastAppliedDpi.DpiScaleX) < 0.001 &&
+                Math.Abs(e.NewDpi.DpiScaleY - _lastAppliedDpi.DpiScaleY) < 0.001)
+            {
+                return;
+            }
+
+            _dpiRealignCount++;
             // DPI 变化可能由 WPF 设置 Left/Top/Width/Height 触发；延后到当前布局完成后重新对齐，避免重入
             Dispatcher.BeginInvoke(() => ApplyMonitorBounds());
         }
@@ -536,16 +554,25 @@ public static class ScreenTextCaptureService
                 return;
             }
 
+            var b = _monitor.PhysicalBounds;
+            var currentDpi = VisualTreeHelper.GetDpi(this);
+            if (IsAtMonitorBounds(hwnd, b) &&
+                Math.Abs(currentDpi.DpiScaleX - _lastAppliedDpi.DpiScaleX) < 0.001 &&
+                Math.Abs(currentDpi.DpiScaleY - _lastAppliedDpi.DpiScaleY) < 0.001)
+            {
+                UpdateFullMaskRect();
+                return;
+            }
+
             _isApplyingMonitorBounds = true;
             try
             {
-                var b = _monitor.PhysicalBounds;
-
                 // 先移动到目标显示器，再读取该窗口当前 DPI；随后把 WPF DIP 状态与物理边界同步
                 SetWindowPos(hwnd, HwndTopMost, b.X, b.Y, b.Width, b.Height, SwpNoActivate | SwpShowWindow);
                 var dpi = VisualTreeHelper.GetDpi(this);
                 var scaleX = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
                 var scaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+                _lastAppliedDpi = dpi;
                 Left = b.X / scaleX;
                 Top = b.Y / scaleY;
                 Width = b.Width / scaleX;
@@ -559,6 +586,19 @@ public static class ScreenTextCaptureService
             {
                 _isApplyingMonitorBounds = false;
             }
+        }
+
+        private static bool IsAtMonitorBounds(IntPtr hwnd, Drawing.Rectangle expected)
+        {
+            if (!GetWindowRect(hwnd, out var rect))
+            {
+                return false;
+            }
+
+            return rect.Left == expected.Left &&
+                   rect.Top == expected.Top &&
+                   (rect.Right - rect.Left) == expected.Width &&
+                   (rect.Bottom - rect.Top) == expected.Height;
         }
 
         private void OnOverlaySizeChanged(object sender, SizeChangedEventArgs e)
@@ -769,4 +809,17 @@ public static class ScreenTextCaptureService
         int cx,
         int cy,
         uint uFlags);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RectNative
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowRect(IntPtr hWnd, out RectNative lpRect);
 }

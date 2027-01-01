@@ -139,7 +139,8 @@ public partial class App : Application
         _keepAwake = new KeepAwakeService();
 
         _trayIcon = new TrayIconService();
-        _trayIcon.SetTextExtractorHotKeyLabel(settings.TextExtractorHotKeyEnabled ? settings.TextExtractorHotKey : null);
+        // 初始置空，待 MainWindow.AttachAndRegisterHotKey() 完成实际注册与冲突校验后通过事件同步
+        _trayIcon.SetTextExtractorHotKeyLabel(null);
         _trayIcon.ToggleWindowRequested += (_, _) => _mainWindow.ToggleVisibilityFromTray();
         _trayIcon.ExtractScreenTextRequested += (_, _) => Dispatcher.BeginInvoke(() => _mainWindow.ExtractScreenTextFromTray());
         _trayIcon.ToggleRecordingRequested += (_, _) => _mainWindow.ToggleMeetingRecordingFromTray();
