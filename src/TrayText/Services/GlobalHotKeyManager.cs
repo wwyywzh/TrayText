@@ -9,6 +9,7 @@ public sealed class GlobalHotKeyManager : IDisposable
 {
     private const int WmHotKey = 0x0312;
     private const int HotKeyId = 0x5A11;
+    private const int TextExtractorHotKeyId = 0x5A12;
 
     private const uint ModAlt = 0x0001;
     private const uint ModControl = 0x0002;
@@ -19,8 +20,10 @@ public sealed class GlobalHotKeyManager : IDisposable
     private HwndSource? _source;
     private IntPtr _hwnd;
     private bool _isRegistered;
+    private bool _isTextExtractorRegistered;
 
     public event EventHandler? HotKeyPressed;
+    public event EventHandler? TextExtractorHotKeyPressed;
 
     public void Attach(Window window)
     {
@@ -33,7 +36,17 @@ public sealed class GlobalHotKeyManager : IDisposable
     public (bool Success, string? Error) Register(bool enabled, string? hotkeyText)
     {
         Unregister();
+        return RegisterById(HotKeyId, enabled, hotkeyText, ref _isRegistered);
+    }
 
+    public (bool Success, string? Error) RegisterTextExtractor(bool enabled, string? hotkeyText)
+    {
+        UnregisterTextExtractor();
+        return RegisterById(TextExtractorHotKeyId, enabled, hotkeyText, ref _isTextExtractorRegistered);
+    }
+
+    private (bool Success, string? Error) RegisterById(int id, bool enabled, string? hotkeyText, ref bool registeredFlag)
+    {
         if (!enabled || string.IsNullOrWhiteSpace(hotkeyText) || _hwnd == IntPtr.Zero)
         {
             return (true, null);
@@ -46,7 +59,7 @@ public sealed class GlobalHotKeyManager : IDisposable
                 : $"快捷键格式无效：{hotkeyText}");
         }
 
-        var ok = RegisterHotKey(_hwnd, HotKeyId, modifiers | ModNoRepeat, virtualKey);
+        var ok = RegisterHotKey(_hwnd, id, modifiers | ModNoRepeat, virtualKey);
         if (!ok)
         {
             return (false, L.IsEnglish
@@ -54,7 +67,7 @@ public sealed class GlobalHotKeyManager : IDisposable
                 : $"快捷键 {hotkeyText} 已被其他程序占用，请在设置中更换。");
         }
 
-        _isRegistered = true;
+        registeredFlag = true;
         return (true, null);
     }
 
@@ -65,6 +78,23 @@ public sealed class GlobalHotKeyManager : IDisposable
             UnregisterHotKey(_hwnd, HotKeyId);
             _isRegistered = false;
         }
+    }
+
+    public void UnregisterTextExtractor()
+    {
+        if (_isTextExtractorRegistered && _hwnd != IntPtr.Zero)
+        {
+            UnregisterHotKey(_hwnd, TextExtractorHotKeyId);
+            _isTextExtractorRegistered = false;
+        }
+    }
+
+    public static bool AreSameHotKey(string? first, string? second)
+    {
+        return TryParseHotKey(first, out var mod1, out var vk1) &&
+               TryParseHotKey(second, out var mod2, out var vk2) &&
+               mod1 == mod2 &&
+               vk1 == vk2;
     }
 
     public static bool TryParseHotKey(string? text, out uint modifiers, out uint virtualKey)
@@ -177,10 +207,19 @@ public sealed class GlobalHotKeyManager : IDisposable
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg == WmHotKey && wParam.ToInt32() == HotKeyId)
+        if (msg == WmHotKey)
         {
-            HotKeyPressed?.Invoke(this, EventArgs.Empty);
-            handled = true;
+            var id = wParam.ToInt32();
+            if (id == HotKeyId)
+            {
+                HotKeyPressed?.Invoke(this, EventArgs.Empty);
+                handled = true;
+            }
+            else if (id == TextExtractorHotKeyId)
+            {
+                TextExtractorHotKeyPressed?.Invoke(this, EventArgs.Empty);
+                handled = true;
+            }
         }
 
         return IntPtr.Zero;
@@ -189,6 +228,7 @@ public sealed class GlobalHotKeyManager : IDisposable
     public void Dispose()
     {
         Unregister();
+        UnregisterTextExtractor();
         _source?.RemoveHook(WndProc);
         _source = null;
     }

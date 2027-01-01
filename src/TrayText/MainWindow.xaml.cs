@@ -114,6 +114,8 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _activeCts;
     private CancellationTokenSource? _updateCheckCts;
     private CancellationTokenSource? _updateDownloadCts;
+    private CancellationTokenSource? _screenCaptureCts;
+    private bool _isCapturingScreen;
     private UpdateCheckResult? _availableUpdate;
     private bool _isUpdatingInPlace;
     private TextAction? _lastOutputAction;
@@ -136,6 +138,7 @@ public partial class MainWindow : Window
     private double? _historyAutoExpandedTargetWidth;
     private bool _suppressAutoExpandClearOnResize;
     internal Func<Rect>? WorkAreaProviderOverride { get; set; }
+    internal Func<string, CancellationToken, Task<ScreenCaptureResult>>? ScreenCaptureProviderOverride { get; set; }
     private int _activeHistoryTab;
     private bool _suppressHistorySelection;
     private bool _suppressRecordingSelection;
@@ -158,6 +161,7 @@ public partial class MainWindow : Window
 
     public event EventHandler<TrayBalloonArgs>? TrayBalloonRequested;
     public event EventHandler<RecordingState>? RecordingStateChanged;
+    public event EventHandler<string?>? TextExtractorHotKeyChanged;
 
     public void ReportUnhandledError(string message)
     {
@@ -238,6 +242,10 @@ public partial class MainWindow : Window
         _hotKeyManager.HotKeyPressed += (_, _) =>
         {
             Dispatcher.BeginInvoke(() => ShowAndActivate(readClipboard: _settings.AutoReadClipboardOnHotKey));
+        };
+        _hotKeyManager.TextExtractorHotKeyPressed += (_, _) =>
+        {
+            Dispatcher.BeginInvoke(() => _ = StartScreenTextExtractionAsync(initiatedFromMainWindow: false));
         };
 
         ThemeService.ThemeChanged += OnThemeChanged;
@@ -345,6 +353,7 @@ public partial class MainWindow : Window
         SafeDisposeCts(ref _activeCts);
         SafeDisposeCts(ref _updateCheckCts);
         SafeDisposeCts(ref _updateDownloadCts);
+        SafeDisposeCts(ref _screenCaptureCts);
         try { _renderTimer.Stop(); } catch { }
         try { _audioPlaybackTimer.Stop(); } catch { }
         _speechService.SpeakingChanged -= OnSpeechStateChanged;
@@ -406,6 +415,11 @@ public partial class MainWindow : Window
     {
         ShowAndActivate(readClipboard: false);
         OpenSettingsDialog();
+    }
+
+    public void ExtractScreenTextFromTray()
+    {
+        _ = StartScreenTextExtractionAsync(initiatedFromMainWindow: false, delayBeforeCaptureMs: 180);
     }
 
     public async void ToggleMeetingRecordingFromTray()
@@ -816,6 +830,7 @@ public partial class MainWindow : Window
     private void OpenInitialSetupDialog()
     {
         _hotKeyManager.Unregister();
+        _hotKeyManager.UnregisterTextExtractor();
 
         var setupDialog = new ApiSetupWindow(_settings, _aiClient)
         {
@@ -865,10 +880,29 @@ public partial class MainWindow : Window
             _hotKeyAttached = true;
         }
 
-        var (ok, err) = _hotKeyManager.Register(_settings.GlobalHotKeyEnabled, _settings.GlobalHotKey);
-        if (!ok && !string.IsNullOrWhiteSpace(err))
+        var errors = new List<string>(2);
+        var (okMain, errMain) = _hotKeyManager.Register(_settings.GlobalHotKeyEnabled, _settings.GlobalHotKey);
+        if (!okMain && !string.IsNullOrWhiteSpace(errMain))
         {
-            SetStatus(err, isError: true);
+            errors.Add(errMain);
+        }
+
+        var (okOcr, errOcr) = _hotKeyManager.RegisterTextExtractor(
+            _settings.TextExtractorHotKeyEnabled,
+            _settings.TextExtractorHotKey);
+        if (!okOcr && !string.IsNullOrWhiteSpace(errOcr))
+        {
+            errors.Add(errOcr);
+        }
+
+        TextExtractorHotKeyChanged?.Invoke(
+            this,
+            _settings.TextExtractorHotKeyEnabled ? _settings.TextExtractorHotKey : null);
+        UpdateScreenOcrButtonLabelAndTooltip();
+
+        if (errors.Count > 0)
+        {
+            SetStatus(string.Join(L.IsEnglish ? "; " : "；", errors), isError: true);
         }
     }
 
@@ -923,6 +957,7 @@ public partial class MainWindow : Window
         SettingsButton.ToolTip = L.Get("Main.SettingsTip");
         ConfigBadgeButton.ToolTip = L.Get("Main.BadgeTip");
         HistoryToggleButton.ToolTip = L.Get("Main.HistoryTip");
+        UpdateScreenOcrButtonLabelAndTooltip();
         UpdateRecordMeetingButtonState();
 
         InputTitleText.Text = L.Get("Main.InputTitle");
@@ -1139,14 +1174,339 @@ public partial class MainWindow : Window
         return string.IsNullOrWhiteSpace(model) ? providerName : $"{providerName} · {model}";
     }
 
-    private async Task RunActionAsync(TextAction action)
+    private void UpdateScreenOcrButtonLabelAndTooltip()
+    {
+        ScreenOcrLabel.Text = L.Get("Main.ScreenOcr");
+        var ocrLabel = GetActiveOcrDisplayLabel();
+        ScreenOcrButton.ToolTip = _settings.TextExtractorHotKeyEnabled && !string.IsNullOrWhiteSpace(_settings.TextExtractorHotKey)
+            ? L.Format("Main.ScreenOcrTip", _settings.TextExtractorHotKey, ocrLabel)
+            : L.Format("Main.ScreenOcrTipNoHotKey", ocrLabel);
+    }
+
+    private async void ScreenOcrButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await StartScreenTextExtractionAsync(initiatedFromMainWindow: true, delayBeforeCaptureMs: 180);
+        }
+        catch (Exception ex)
+        {
+            SetStatus(L.Format("Main.Failed", ex.Message), isError: true);
+        }
+    }
+
+    internal async Task StartScreenTextExtractionAsync(bool initiatedFromMainWindow, int delayBeforeCaptureMs = 0)
+    {
+        if (_isExiting || _isCapturingScreen)
+        {
+            return;
+        }
+
+        if (_isStreaming)
+        {
+            if (initiatedFromMainWindow || IsVisible)
+            {
+                SetStatus(L.Get("Main.ScreenOcrBusy"), isError: true);
+            }
+            else
+            {
+                TrayBalloonRequested?.Invoke(this, new TrayBalloonArgs("TrayText", L.Get("Main.ScreenOcrBusy")));
+            }
+            return;
+        }
+
+        // 先检查 OCR / 主模型配置是否就绪，避免用户框选完成后才发现未配置
+        var useDedicatedOcr = _settings.OcrProvider != OcrProvider.SameAsCurrent;
+        if (useDedicatedOcr && _settings.NeedsOcrSetup())
+        {
+            ShowAndActivate(readClipboard: false);
+            SetStatus(L.Get("Main.NeedOcrConfig"), isError: true);
+            OpenSettingsDialog(initialSectionIndex: SettingsWindow.SectionConnection);
+            return;
+        }
+
+        if (!useDedicatedOcr)
+        {
+            if (_settings.NeedsInitialSetup())
+            {
+                ShowAndActivate(readClipboard: false);
+                SetStatus(L.Get("Main.NeedConfig"), isError: true);
+                OpenInitialSetupDialog();
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(_settings.BaseUrl) || string.IsNullOrWhiteSpace(_settings.Model))
+            {
+                ShowAndActivate(readClipboard: false);
+                SetStatus(L.Get("Main.NeedConfig"), isError: true);
+                OpenSettingsDialog(initialSectionIndex: SettingsWindow.SectionConnection);
+                return;
+            }
+        }
+
+        _isCapturingScreen = true;
+        ScreenOcrButton.IsEnabled = false;
+        SafeDisposeCts(ref _screenCaptureCts);
+        var captureCts = new CancellationTokenSource();
+        _screenCaptureCts = captureCts;
+
+        var wasVisibleBeforeCapture = IsVisible && WindowState != WindowState.Minimized;
+        var hidWindowForCapture = false;
+
+        try
+        {
+            if (initiatedFromMainWindow && wasVisibleBeforeCapture)
+            {
+                Hide();
+                hidWindowForCapture = true;
+            }
+
+            if (delayBeforeCaptureMs > 0 && ScreenCaptureProviderOverride is null)
+            {
+                await Task.Delay(delayBeforeCaptureMs, captureCts.Token);
+            }
+
+            var ocrLabel = GetActiveOcrDisplayLabel();
+            var capture = ScreenCaptureProviderOverride is not null
+                ? await ScreenCaptureProviderOverride(ocrLabel, captureCts.Token)
+                : await ScreenTextCaptureService.CaptureRegionAsync(ocrLabel, captureCts.Token);
+
+            if (_isExiting || captureCts.IsCancellationRequested || capture.Cancelled || capture.PngBytes is null || capture.PngBytes.Length == 0)
+            {
+                if (hidWindowForCapture && !_isExiting)
+                {
+                    ShowAndActivate(readClipboard: false);
+                }
+                return;
+            }
+
+            var displayName = L.Get("Main.ScreenOcrCaptureName");
+            var loadResult = await Task.Run(
+                () => ImageAttachmentService.LoadFromBytes(capture.PngBytes, displayName, ".png", L.IsEnglish),
+                captureCts.Token);
+
+            if (!loadResult.Success || loadResult.Image is null)
+            {
+                var err = loadResult.ErrorMessage ?? L.Get("Main.ScreenOcrBalloonFailedTitle");
+                if (hidWindowForCapture || wasVisibleBeforeCapture)
+                {
+                    ShowAndActivate(readClipboard: false);
+                    SetStatus(err, isError: true);
+                }
+                else
+                {
+                    TrayBalloonRequested?.Invoke(this, new TrayBalloonArgs(L.Get("Main.ScreenOcrBalloonFailedTitle"), err));
+                }
+                return;
+            }
+
+            var shouldOpenMainWindow = initiatedFromMainWindow
+                || capture.ForceOpenMainWindow
+                || _settings.TextExtractorOpenWindow
+                || wasVisibleBeforeCapture;
+
+            if (shouldOpenMainWindow)
+            {
+                ShowAndActivate(readClipboard: false);
+                SetAttachedImage(loadResult.Image, loadResult.Thumbnail);
+                await RunActionCoreAsync(
+                    TextAction.CreateImageOcrAction(L.IsEnglish),
+                    autoCopyOnComplete: _settings.TextExtractorAutoCopy,
+                    inputTextOverride: string.Empty);
+            }
+            else
+            {
+                await RunBackgroundScreenOcrAsync(loadResult.Image);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (hidWindowForCapture && !_isExiting)
+            {
+                ShowAndActivate(readClipboard: false);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (hidWindowForCapture || wasVisibleBeforeCapture)
+            {
+                ShowAndActivate(readClipboard: false);
+                SetStatus(L.Format("Main.Failed", ex.Message), isError: true);
+            }
+            else
+            {
+                TrayBalloonRequested?.Invoke(this, new TrayBalloonArgs(L.Get("Main.ScreenOcrBalloonFailedTitle"), ex.Message));
+            }
+        }
+        finally
+        {
+            _isCapturingScreen = false;
+            if (!_isExiting)
+            {
+                ScreenOcrButton.IsEnabled = !_isStreaming;
+            }
+        }
+    }
+
+    private async Task RunBackgroundScreenOcrAsync(ImageInput image)
+    {
+        if (_isStreaming || _isExiting)
+        {
+            return;
+        }
+
+        SafeDisposeCts(ref _activeCts);
+        _activeCts = new CancellationTokenSource();
+        var ct = _activeCts.Token;
+
+        var action = TextAction.CreateImageOcrAction(L.IsEnglish);
+        var displayName = action.GetDisplayName(L.IsEnglish);
+        var ocrLabel = GetActiveOcrDisplayLabel();
+        var effectiveModel = _settings.OcrProvider == OcrProvider.SameAsCurrent
+            ? _settings.Model.Trim()
+            : _settings.ResolveEffectiveOcrModel();
+
+        lock (_answerBuilder)
+        {
+            _answerBuilder.Clear();
+            _reasoningBuilder.Clear();
+        }
+        _lastOutputAction = action;
+        _lastOutputActionNameOverride = null;
+        _lastDiffSourceText = string.Empty;
+        UpdateOutputTitleText();
+        SetStreamingState(true, L.Format("Main.ScreenOcrExtracting", ocrLabel));
+
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            await _aiClient.StreamImageOcrAsync(
+                _settings,
+                image,
+                optionalUserPrompt: string.Empty,
+                chunk =>
+                {
+                    lock (_answerBuilder)
+                    {
+                        if (!string.IsNullOrEmpty(chunk.ReasoningDelta))
+                        {
+                            _reasoningBuilder.Append(chunk.ReasoningDelta);
+                        }
+                        if (!string.IsNullOrEmpty(chunk.AnswerDelta))
+                        {
+                            _answerBuilder.Append(chunk.AnswerDelta);
+                        }
+                    }
+                },
+                ct);
+
+            sw.Stop();
+            string finalAnswer;
+            string finalReasoning;
+            lock (_answerBuilder)
+            {
+                finalAnswer = _answerBuilder.ToString().Trim();
+                finalReasoning = _reasoningBuilder.ToString();
+            }
+
+            FlushOutputToUi();
+
+            if (string.IsNullOrWhiteSpace(finalAnswer))
+            {
+                SetStreamingState(false, L.Get("Main.ScreenOcrBalloonNoTextBody"), isError: true);
+                TrayBalloonRequested?.Invoke(
+                    this,
+                    new TrayBalloonArgs(L.Get("Main.ScreenOcrBalloonNoTextTitle"), L.Get("Main.ScreenOcrBalloonNoTextBody")));
+                return;
+            }
+
+            if (_settings.HistoryRetentionDays > 0)
+            {
+                var historyInput = BuildHistoryInputSummary(string.Empty, image, null);
+                await _historyService.AddRecordAsync(
+                    new HistoryEntry
+                    {
+                        TimestampUtc = DateTimeOffset.UtcNow,
+                        ActionId = action.Id,
+                        ActionName = displayName,
+                        Model = effectiveModel,
+                        InputText = historyInput,
+                        OutputText = finalAnswer,
+                        ReasoningText = finalReasoning,
+                        ElapsedSeconds = sw.Elapsed.TotalSeconds
+                    },
+                    _settings.HistoryRetentionDays,
+                    _settings.PersistHistory);
+                RefreshHistoryList();
+            }
+
+            var copied = _settings.TextExtractorAutoCopy && TryCopyToClipboardWithRetry(finalAnswer);
+            SetStreamingState(
+                false,
+                copied
+                    ? L.Format("Main.ScreenOcrDoneCopied", sw.Elapsed.TotalSeconds)
+                    : L.Format("Main.DoneElapsed", sw.Elapsed.TotalSeconds));
+
+            var singleLinePreview = finalAnswer
+                .Replace("\r", " ", StringComparison.Ordinal)
+                .Replace("\n", " ", StringComparison.Ordinal)
+                .Trim();
+            if (singleLinePreview.Length > 72)
+            {
+                singleLinePreview = singleLinePreview[..72] + "…";
+            }
+
+            TrayBalloonRequested?.Invoke(
+                this,
+                new TrayBalloonArgs(
+                    L.Get("Main.ScreenOcrBalloonTitle"),
+                    L.Format("Main.ScreenOcrBalloonBody", finalAnswer.Length, singleLinePreview)));
+        }
+        catch (OperationCanceledException)
+        {
+            SetStreamingState(false, L.Get("Main.Stopped"));
+        }
+        catch (Exception ex)
+        {
+            SetStreamingState(false, L.Format("Main.Failed", ex.Message), isError: true);
+            TrayBalloonRequested?.Invoke(
+                this,
+                new TrayBalloonArgs(L.Get("Main.ScreenOcrBalloonFailedTitle"), ex.Message));
+        }
+    }
+
+    private static bool TryCopyToClipboardWithRetry(string text)
+    {
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            try
+            {
+                Clipboard.SetText(text);
+                return true;
+            }
+            catch
+            {
+                if (attempt < 3)
+                {
+                    Thread.Sleep(40);
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private Task RunActionAsync(TextAction action)
+        => RunActionCoreAsync(action, autoCopyOnComplete: false, inputTextOverride: null);
+
+    private async Task RunActionCoreAsync(TextAction action, bool autoCopyOnComplete, string? inputTextOverride)
     {
         if (_isStreaming)
         {
             return;
         }
 
-        var inputText = InputTextBox.Text;
+        var inputText = inputTextOverride ?? InputTextBox.Text;
         var attachedImage = _attachedImage;
         var attachedAudio = _attachedAudio;
         if (string.IsNullOrWhiteSpace(inputText) && attachedImage is null && attachedAudio is null)
@@ -1471,9 +1831,17 @@ public partial class MainWindow : Window
                 RefreshHistoryList();
             }
 
+            var autoCopied = autoCopyOnComplete &&
+                             !string.IsNullOrWhiteSpace(finalAnswer) &&
+                             TryCopyToClipboardWithRetry(finalAnswer.Trim());
+
             if (historySaveResult.Success)
             {
-                SetStreamingState(false, L.Format("Main.DoneElapsed", sw.Elapsed.TotalSeconds));
+                SetStreamingState(
+                    false,
+                    autoCopied
+                        ? L.Format("Main.ScreenOcrDoneCopied", sw.Elapsed.TotalSeconds)
+                        : L.Format("Main.DoneElapsed", sw.Elapsed.TotalSeconds));
             }
             else
             {
@@ -1695,6 +2063,7 @@ public partial class MainWindow : Window
         var wasStreaming = _isStreaming;
         _isStreaming = streaming;
         CancelButton.Visibility = streaming ? Visibility.Visible : Visibility.Collapsed;
+        ScreenOcrButton.IsEnabled = !streaming && !_isCapturingScreen;
         UploadFileButton.IsEnabled = !streaming;
         PasteInputButton.IsEnabled = !streaming;
         ClearInputButton.IsEnabled = !streaming;
@@ -4435,6 +4804,7 @@ public partial class MainWindow : Window
     private void OpenSettingsDialog(int initialSectionIndex = 0)
     {
         _hotKeyManager.Unregister();
+        _hotKeyManager.UnregisterTextExtractor();
 
         var dialog = new SettingsWindow(
             _settings,

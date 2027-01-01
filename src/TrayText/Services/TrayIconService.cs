@@ -24,6 +24,7 @@ public sealed class TrayIconService : IDisposable
     private bool _disposed;
 
     private readonly WinForms.ToolStripMenuItem _openItem;
+    private readonly WinForms.ToolStripMenuItem _screenOcrItem;
     private readonly WinForms.ToolStripMenuItem _recordItem;
     private readonly WinForms.ToolStripMenuItem _awakeMenuItem;
     private readonly WinForms.ToolStripMenuItem _awakeOffItem;
@@ -39,8 +40,10 @@ public sealed class TrayIconService : IDisposable
 
     private RecordingState _recordingState = RecordingState.Idle;
     private KeepAwakeState _keepAwakeState = new(KeepAwakeMode.Off, KeepScreenOn: true, ExpiresAtUtc: null, Duration: null);
+    private string? _textExtractorHotKeyDisplay;
 
     public event EventHandler? ToggleWindowRequested;
+    public event EventHandler? ExtractScreenTextRequested;
     public event EventHandler? ToggleRecordingRequested;
     public event EventHandler? MenuOpening;
     public event EventHandler? KeepAwakeOffRequested;
@@ -68,6 +71,9 @@ public sealed class TrayIconService : IDisposable
 
         _openItem = new WinForms.ToolStripMenuItem();
         _openItem.Click += (_, _) => ToggleWindowRequested?.Invoke(this, EventArgs.Empty);
+
+        _screenOcrItem = new WinForms.ToolStripMenuItem();
+        _screenOcrItem.Click += (_, _) => ExtractScreenTextRequested?.Invoke(this, EventArgs.Empty);
 
         _recordItem = new WinForms.ToolStripMenuItem();
         _recordItem.Click += (_, _) => ToggleRecordingRequested?.Invoke(this, EventArgs.Empty);
@@ -112,6 +118,7 @@ public sealed class TrayIconService : IDisposable
         _exitItem.Click += (_, _) => ExitRequested?.Invoke(this, EventArgs.Empty);
 
         _contextMenu.Items.Add(_openItem);
+        _contextMenu.Items.Add(_screenOcrItem);
         _contextMenu.Items.Add(_recordItem);
         _contextMenu.Items.Add(new WinForms.ToolStripSeparator());
         _contextMenu.Items.Add(_awakeMenuItem);
@@ -347,6 +354,15 @@ public sealed class TrayIconService : IDisposable
         return L.Format("Tray.AwakeDurationMinutes", mins);
     }
 
+    public void SetTextExtractorHotKeyLabel(string? hotkeyText)
+    {
+        MarshalToUi(() =>
+        {
+            _textExtractorHotKeyDisplay = string.IsNullOrWhiteSpace(hotkeyText) ? null : hotkeyText.Trim();
+            RefreshLocalization();
+        });
+    }
+
     public void RefreshLocalization()
     {
         if (_disposed)
@@ -357,6 +373,9 @@ public sealed class TrayIconService : IDisposable
         try
         {
             SetMenuItem(_openItem, L.Get("Tray.ShowWindow"));
+            SetMenuItem(_screenOcrItem, !string.IsNullOrWhiteSpace(_textExtractorHotKeyDisplay)
+                ? L.Format("Tray.ScreenOcrWithHotKey", _textExtractorHotKeyDisplay)
+                : L.Get("Tray.ScreenOcr"));
             SetMenuItem(_recordItem, _recordingState == RecordingState.Idle
                 ? L.Get("Tray.StartRecording")
                 : L.Get("Tray.StopRecording"));

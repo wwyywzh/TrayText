@@ -139,7 +139,9 @@ public partial class App : Application
         _keepAwake = new KeepAwakeService();
 
         _trayIcon = new TrayIconService();
+        _trayIcon.SetTextExtractorHotKeyLabel(settings.TextExtractorHotKeyEnabled ? settings.TextExtractorHotKey : null);
         _trayIcon.ToggleWindowRequested += (_, _) => _mainWindow.ToggleVisibilityFromTray();
+        _trayIcon.ExtractScreenTextRequested += (_, _) => Dispatcher.BeginInvoke(() => _mainWindow.ExtractScreenTextFromTray());
         _trayIcon.ToggleRecordingRequested += (_, _) => _mainWindow.ToggleMeetingRecordingFromTray();
         _trayIcon.MenuOpening += (_, _) => _keepAwake.CheckExpiration();
         _trayIcon.KeepAwakeOffRequested += (_, _) => _keepAwake.TurnOff();
@@ -153,6 +155,7 @@ public partial class App : Application
         _keepAwake.StateChanged += OnKeepAwakeStateChanged;
         _mainWindow.TrayBalloonRequested += OnTrayBalloonRequested;
         _mainWindow.RecordingStateChanged += OnRecordingStateChanged;
+        _mainWindow.TextExtractorHotKeyChanged += (_, label) => _trayIcon.SetTextExtractorHotKeyLabel(label);
 
         _singleInstance.StartListening(() =>
         {

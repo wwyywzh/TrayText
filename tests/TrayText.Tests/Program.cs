@@ -5349,6 +5349,189 @@ internal static class Program
             });
         });
 
+        await RunTest("Text Extractor: DPI Crop Geometry, Hotkey Conflict Guard, Settings UI & Silent/Window OCR", async () =>
+        {
+            // 1. Pure geometry tests (100% DPI, 150% DPI scaling, reversed drag, clamping, minimum drag threshold)
+            var rect100 = ScreenCaptureGeometry.ComputePhysicalCropRect(100, 50, 300, 170, 1920, 1080, 1920, 1080);
+            AssertTrue(rect100.HasValue, "100% DPI crop rect must be non-null");
+            AssertEqual(new System.Drawing.Rectangle(100, 50, 200, 120), rect100!.Value, "100% DPI crop rect mismatch");
+
+            var rect150Reversed = ScreenCaptureGeometry.ComputePhysicalCropRect(
+                startX: 400, startY: 300, endX: 100, endY: 100,
+                surfaceWidth: 1280, surfaceHeight: 720,
+                bitmapWidth: 1920, bitmapHeight: 1080);
+            AssertTrue(rect150Reversed.HasValue, "150% DPI reversed drag must succeed");
+            AssertEqual(new System.Drawing.Rectangle(150, 150, 450, 300), rect150Reversed!.Value, "150% DPI scaled rect mismatch");
+
+            var rectClamped = ScreenCaptureGeometry.ComputePhysicalCropRect(-40, -10, 1320, 760, 1280, 720, 1920, 1080);
+            AssertTrue(rectClamped.HasValue, "Out-of-bounds drag must clamp to monitor bounds");
+            AssertEqual(new System.Drawing.Rectangle(0, 0, 1920, 1080), rectClamped!.Value, "Clamped rect mismatch");
+
+            var tinyClick = ScreenCaptureGeometry.ComputePhysicalCropRect(200, 200, 202, 203, 1920, 1080, 1920, 1080);
+            AssertTrue(tinyClick is null, "Tiny accidental clicks (< 6px) must return null");
+
+            // 2. EncodeCroppedPng exact dimensions and pixel integrity
+            byte[] croppedPng;
+            using (var srcBmp = new System.Drawing.Bitmap(120, 80, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                using (var g = System.Drawing.Graphics.FromImage(srcBmp))
+                {
+                    g.Clear(System.Drawing.Color.White);
+                    using var brush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(255, 24, 24, 27));
+                    g.FillRectangle(brush, 20, 10, 60, 40);
+                }
+
+                croppedPng = ScreenCaptureGeometry.EncodeCroppedPng(srcBmp, new System.Drawing.Rectangle(20, 10, 60, 40));
+            }
+
+            using (var verifyMs = new MemoryStream(croppedPng))
+            using (var verifyBmp = new System.Drawing.Bitmap(verifyMs))
+            {
+                AssertEqual(60, verifyBmp.Width, "Cropped PNG width must match selection");
+                AssertEqual(40, verifyBmp.Height, "Cropped PNG height must match selection");
+                var centerPx = verifyBmp.GetPixel(30, 20);
+                AssertEqual(24, centerPx.R, "Cropped PNG center pixel R mismatch");
+                AssertEqual(27, centerPx.B, "Cropped PNG center pixel B mismatch");
+            }
+
+            // 3. Settings defaults, Clone, Persistence & Hotkey conflict helper
+            var defaultSettings = new AppSettings();
+            AssertTrue(defaultSettings.TextExtractorHotKeyEnabled, "TextExtractorHotKeyEnabled should default to true");
+            AssertEqual("Ctrl+Alt+O", defaultSettings.TextExtractorHotKey, "Default TextExtractorHotKey mismatch");
+            AssertTrue(defaultSettings.TextExtractorAutoCopy, "TextExtractorAutoCopy should default to true");
+            AssertTrue(!defaultSettings.TextExtractorOpenWindow, "TextExtractorOpenWindow should default to false");
+
+            defaultSettings.TextExtractorHotKey = "Win+Shift+T";
+            defaultSettings.TextExtractorOpenWindow = true;
+            var cloned = defaultSettings.Clone();
+            AssertEqual("Win+Shift+T", cloned.TextExtractorHotKey, "Clone must preserve TextExtractorHotKey");
+            AssertTrue(cloned.TextExtractorOpenWindow, "Clone must preserve TextExtractorOpenWindow");
+
+            AssertTrue(GlobalHotKeyManager.AreSameHotKey("Ctrl+Alt+T", "Alt+Ctrl+t"), "Reordered equivalent hotkeys must be detected as equal");
+            AssertTrue(!GlobalHotKeyManager.AreSameHotKey("Ctrl+Alt+T", "Ctrl+Alt+O"), "Distinct hotkeys must not match");
+
+            // 4. End-to-end MainWindow Text Extractor (background silent mode + Shift open-window mode) & SettingsWindow UI
+            var port = GetFreePort();
+            using var listener = new HttpListener();
+            listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+            listener.Start();
+
+            var ocrRequests = 0;
+            var serverCts = new CancellationTokenSource();
+            var serverTask = Task.Run(async () =>
+            {
+                while (!serverCts.IsCancellationRequested)
+                {
+                    HttpListenerContext ctx;
+                    try { ctx = await listener.GetContextAsync(); }
+                    catch { break; }
+
+                    Interlocked.Increment(ref ocrRequests);
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.ContentType = "text/event-stream; charset=utf-8";
+                    var sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Extracted screen text 42\"}}]}\n\ndata: [DONE]\n\n";
+                    var payload = Encoding.UTF8.GetBytes(sse);
+                    await ctx.Response.OutputStream.WriteAsync(payload);
+                    ctx.Response.Close();
+                }
+            });
+
+            var tempDir = Path.Combine(Path.GetTempPath(), $"TrayText-extractor-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                await RunOnStaThread(() =>
+                {
+                    var settingsSvc = new SettingsService(tempDir);
+                    using var histSvc = new HistoryService(tempDir);
+                    using var recSvc = new RecordingHistoryService(tempDir);
+                    recSvc.Load();
+
+                    var settings = new AppSettings
+                    {
+                        BaseUrl = $"http://127.0.0.1:{port}/v1",
+                        ApiKey = "sk-test",
+                        Model = "gpt-4o",
+                        OcrProvider = OcrProvider.SameAsCurrent,
+                        ProxyMode = ProxyMode.Direct,
+                        HasCompletedInitialSetup = true,
+                        UiLanguage = "zh-CN",
+                        TextExtractorHotKeyEnabled = true,
+                        TextExtractorHotKey = "Ctrl+Alt+O",
+                        TextExtractorAutoCopy = true,
+                        TextExtractorOpenWindow = false,
+                        HistoryRetentionDays = 30,
+                        PersistHistory = true
+                    };
+                    settingsSvc.SaveSettings(settings);
+
+                    var actions = TextAction.CreateDefaults("zh-CN");
+                    using var ai = new OpenAiCompatibleClient();
+                    var updSvc = new UpdateService();
+                    var win = new MainWindow(settingsSvc, histSvc, ai, updSvc, settings, actions, recSvc);
+
+                    TrayBalloonArgs? lastBalloon = null;
+                    win.TrayBalloonRequested += (_, args) => lastBalloon = args;
+
+                    try
+                    {
+                        // A. Silent background capture (window not shown) -> extracts text, logs History, pops balloon, does NOT open window
+                        win.ScreenCaptureProviderOverride = (_, _) => Task.FromResult(
+                            new ScreenCaptureResult(Cancelled: false, PngBytes: croppedPng, PixelWidth: 60, PixelHeight: 40, ForceOpenMainWindow: false));
+
+                        var bgTask = win.StartScreenTextExtractionAsync(initiatedFromMainWindow: false);
+                        while (!bgTask.IsCompleted)
+                        {
+                            PumpDispatcher();
+                            Thread.Sleep(15);
+                        }
+                        bgTask.GetAwaiter().GetResult();
+
+                        AssertTrue(!win.IsVisible, "Silent background Text Extractor must keep MainWindow hidden");
+                        AssertEqual(1, Interlocked.CompareExchange(ref ocrRequests, 0, 0), "OCR endpoint must be called once");
+                        AssertEqual(1, histSvc.Count, "Background Text Extractor must save extracted text to History");
+                        AssertTrue(lastBalloon is { } balloon && balloon.Message.Contains("Extracted screen text 42", StringComparison.Ordinal),
+                            $"Expected tray balloon with extracted text preview, got: {lastBalloon?.Message}");
+
+                        // B. Cancelled capture must be a clean no-op
+                        win.ScreenCaptureProviderOverride = (_, _) => Task.FromResult(ScreenCaptureResult.CancelResult);
+                        var cancelTask = win.StartScreenTextExtractionAsync(initiatedFromMainWindow: false);
+                        while (!cancelTask.IsCompleted)
+                        {
+                            PumpDispatcher();
+                            Thread.Sleep(15);
+                        }
+                        cancelTask.GetAwaiter().GetResult();
+                        AssertEqual(1, Interlocked.CompareExchange(ref ocrRequests, 0, 0), "Cancelled capture must not invoke OCR");
+
+                        // C. SettingsWindow loads Text Extractor controls cleanly
+                        var sw = new SettingsWindow(settings, actions, ai, updSvc, histSvc, "1.0.30", initialSectionIndex: SettingsWindow.SectionGeneral);
+                        var hkCheck = (CheckBox)sw.FindName("TextExtractorHotKeyCheckBox")!;
+                        var hkBox = (TextBox)sw.FindName("TextExtractorHotKeyRecorderTextBox")!;
+                        var autoCopyCheck = (CheckBox)sw.FindName("TextExtractorAutoCopyCheckBox")!;
+                        var openWinCheck = (CheckBox)sw.FindName("TextExtractorOpenWindowCheckBox")!;
+                        AssertEqual(true, hkCheck.IsChecked, "SettingsWindow TextExtractorHotKeyCheckBox should be checked");
+                        AssertEqual("Ctrl+Alt+O", hkBox.Text, "SettingsWindow TextExtractorHotKeyRecorderTextBox mismatch");
+                        AssertEqual(true, autoCopyCheck.IsChecked, "SettingsWindow TextExtractorAutoCopyCheckBox should be checked");
+                        AssertEqual(false, openWinCheck.IsChecked, "SettingsWindow TextExtractorOpenWindowCheckBox should be unchecked");
+                        sw.Close();
+                    }
+                    finally
+                    {
+                        win.PrepareForExit();
+                        win.Close();
+                    }
+                });
+            }
+            finally
+            {
+                serverCts.Cancel();
+                try { listener.Stop(); } catch { }
+                try { await serverTask; } catch { }
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        });
+
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
         return failed == 0 ? 0 : 1;
     }

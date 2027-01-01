@@ -234,6 +234,10 @@ public partial class SettingsWindow : Window
         GlobalHotKeyCheckBox.Content = L.Get("Settings.EnableHotKey");
         HotKeyHintText.Text = L.Get("Settings.HotKeyHint");
         AutoClipboardCheckBox.Content = L.Get("Settings.AutoClipboard");
+        TextExtractorHotKeyCheckBox.Content = L.Get("Settings.EnableTextExtractorHotKey");
+        TextExtractorHotKeyHintText.Text = L.Get("Settings.TextExtractorHotKeyHint");
+        TextExtractorAutoCopyCheckBox.Content = L.Get("Settings.TextExtractorAutoCopy");
+        TextExtractorOpenWindowCheckBox.Content = L.Get("Settings.TextExtractorOpenWindow");
         AutoStartCheckBox.Content = L.Get("Settings.AutoStart");
 
         AutoCheckUpdatesCheckBox.Content = L.Get("Settings.AutoCheckUpdates");
@@ -364,6 +368,10 @@ public partial class SettingsWindow : Window
         GlobalHotKeyCheckBox.IsChecked = s.GlobalHotKeyEnabled;
         HotKeyRecorderTextBox.Text = s.GlobalHotKey;
         AutoClipboardCheckBox.IsChecked = s.AutoReadClipboardOnHotKey;
+        TextExtractorHotKeyCheckBox.IsChecked = s.TextExtractorHotKeyEnabled;
+        TextExtractorHotKeyRecorderTextBox.Text = s.TextExtractorHotKey;
+        TextExtractorAutoCopyCheckBox.IsChecked = s.TextExtractorAutoCopy;
+        TextExtractorOpenWindowCheckBox.IsChecked = s.TextExtractorOpenWindow;
         AutoStartCheckBox.IsChecked = s.StartWithWindows;
         AutoCheckUpdatesCheckBox.IsChecked = s.AutoCheckUpdates;
 
@@ -677,6 +685,10 @@ public partial class SettingsWindow : Window
         s.GlobalHotKeyEnabled = GlobalHotKeyCheckBox.IsChecked == true;
         s.GlobalHotKey = HotKeyRecorderTextBox.Text.Trim();
         s.AutoReadClipboardOnHotKey = AutoClipboardCheckBox.IsChecked == true;
+        s.TextExtractorHotKeyEnabled = TextExtractorHotKeyCheckBox.IsChecked == true;
+        s.TextExtractorHotKey = TextExtractorHotKeyRecorderTextBox.Text.Trim();
+        s.TextExtractorAutoCopy = TextExtractorAutoCopyCheckBox.IsChecked == true;
+        s.TextExtractorOpenWindow = TextExtractorOpenWindowCheckBox.IsChecked == true;
         s.StartWithWindows = AutoStartCheckBox.IsChecked == true;
         s.AutoCheckUpdates = AutoCheckUpdatesCheckBox.IsChecked == true;
 
@@ -1898,19 +1910,29 @@ public partial class SettingsWindow : Window
 
     private void HotKeyRecorderTextBox_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        RecordHotKeyIntoTextBox(HotKeyRecorderTextBox, e);
+    }
+
+    private void TextExtractorHotKeyRecorderTextBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        RecordHotKeyIntoTextBox(TextExtractorHotKeyRecorderTextBox, e);
+    }
+
+    private static void RecordHotKeyIntoTextBox(TextBox target, KeyEventArgs e)
+    {
         e.Handled = true;
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
 
         if (key == Key.Back || key == Key.Delete)
         {
-            HotKeyRecorderTextBox.Text = string.Empty;
+            target.Text = string.Empty;
             return;
         }
 
         var formatted = GlobalHotKeyManager.FormatHotKey(Keyboard.Modifiers, key);
         if (!string.IsNullOrEmpty(formatted))
         {
-            HotKeyRecorderTextBox.Text = formatted;
+            target.Text = formatted;
         }
     }
 
@@ -2167,6 +2189,23 @@ public partial class SettingsWindow : Window
         {
             SelectSection(SectionGeneral);
             MessageBox.Show(this, L.Get("Settings.HotKeyInvalid"), L.Get("Settings.HotKeyValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        if (candidate.TextExtractorHotKeyEnabled &&
+            !GlobalHotKeyManager.TryParseHotKey(candidate.TextExtractorHotKey, out _, out _))
+        {
+            SelectSection(SectionGeneral);
+            MessageBox.Show(this, L.Get("Settings.TextExtractorHotKeyInvalid"), L.Get("Settings.HotKeyValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        if (candidate.GlobalHotKeyEnabled &&
+            candidate.TextExtractorHotKeyEnabled &&
+            GlobalHotKeyManager.AreSameHotKey(candidate.GlobalHotKey, candidate.TextExtractorHotKey))
+        {
+            SelectSection(SectionGeneral);
+            MessageBox.Show(this, L.Get("Settings.HotKeyConflict"), L.Get("Settings.HotKeyValidationTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 

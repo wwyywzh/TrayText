@@ -917,6 +917,33 @@
                                       Style="{StaticResource ToggleSwitchCheckBoxStyle}"
                                       Margin="0,0,0,12" />
 
+                            <Border Height="1" Background="{DynamicResource BorderHairlineBrush}" Margin="0,0,0,12" />
+
+                            <WrapPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,10">
+                                <CheckBox x:Name="TextExtractorHotKeyCheckBox"
+                                          Style="{StaticResource ToggleSwitchCheckBoxStyle}"
+                                          VerticalAlignment="Center" Margin="0,0,10,4" />
+                                <TextBox x:Name="TextExtractorHotKeyRecorderTextBox"
+                                         Style="{StaticResource ModernTextBoxStyle}"
+                                         Width="150"
+                                         Margin="0,0,10,4"
+                                         IsReadOnly="True"
+                                         PreviewKeyDown="TextExtractorHotKeyRecorderTextBox_PreviewKeyDown" />
+                                <TextBlock x:Name="TextExtractorHotKeyHintText"
+                                           FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}"
+                                           VerticalAlignment="Center" Margin="0,0,0,4" TextWrapping="Wrap" />
+                            </WrapPanel>
+
+                            <CheckBox x:Name="TextExtractorAutoCopyCheckBox"
+                                      Style="{StaticResource ToggleSwitchCheckBoxStyle}"
+                                      Margin="0,0,0,10" />
+
+                            <CheckBox x:Name="TextExtractorOpenWindowCheckBox"
+                                      Style="{StaticResource ToggleSwitchCheckBoxStyle}"
+                                      Margin="0,0,0,12" />
+
+                            <Border Height="1" Background="{DynamicResource BorderHairlineBrush}" Margin="0,0,0,12" />
+
                             <CheckBox x:Name="AutoStartCheckBox"
                                       Style="{StaticResource ToggleSwitchCheckBoxStyle}" />
                         </StackPanel>

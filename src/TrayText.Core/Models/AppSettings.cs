@@ -263,6 +263,26 @@ public sealed class AppSettings
 
     public bool AutoReadClipboardOnHotKey { get; set; } = true;
 
+    /// <summary>
+    /// 是否启用全局屏幕取字（Text Extractor）快捷键
+    /// </summary>
+    public bool TextExtractorHotKeyEnabled { get; set; } = true;
+
+    /// <summary>
+    /// 全局屏幕取字快捷键（默认 Ctrl+Alt+O，可在设置中自由更改，如 Win+Shift+T）
+    /// </summary>
+    public string TextExtractorHotKey { get; set; } = "Ctrl+Alt+O";
+
+    /// <summary>
+    /// 屏幕取字识别完成后自动将结果复制到剪贴板
+    /// </summary>
+    public bool TextExtractorAutoCopy { get; set; } = true;
+
+    /// <summary>
+    /// 后台通过全局快捷键或托盘触发屏幕取字完成后，是否自动弹出主窗口展示结果（默认静默复制并发送托盘通知）
+    /// </summary>
+    public bool TextExtractorOpenWindow { get; set; } = false;
+
     public bool StartWithWindows { get; set; } = false;
 
     public bool AlwaysOnTop { get; set; } = false;
@@ -905,6 +925,10 @@ public sealed class AppSettings
             GlobalHotKeyEnabled = GlobalHotKeyEnabled,
             GlobalHotKey = GlobalHotKey,
             AutoReadClipboardOnHotKey = AutoReadClipboardOnHotKey,
+            TextExtractorHotKeyEnabled = TextExtractorHotKeyEnabled,
+            TextExtractorHotKey = TextExtractorHotKey,
+            TextExtractorAutoCopy = TextExtractorAutoCopy,
+            TextExtractorOpenWindow = TextExtractorOpenWindow,
             StartWithWindows = StartWithWindows,
             AlwaysOnTop = AlwaysOnTop,
             RenderMarkdown = RenderMarkdown,

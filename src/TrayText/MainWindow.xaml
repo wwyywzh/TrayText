@@ -113,6 +113,22 @@
 
                 <!-- Right Vector Icon Toolbar -->
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="ScreenOcrButton"
+                            Style="{StaticResource GhostButtonStyle}"
+                            Padding="8,4"
+                            Margin="0,0,4,0"
+                            Click="ScreenOcrButton_Click">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Viewbox Width="13.5" Height="13.5" Margin="0,0,5,0">
+                                <Path Data="{StaticResource IconScanText}"
+                                      Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                      StrokeThickness="1.5"
+                                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                            </Viewbox>
+                            <TextBlock x:Name="ScreenOcrLabel" FontSize="12" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
                     <Button x:Name="RecordMeetingButton"
                             Style="{StaticResource GhostButtonStyle}"
                             Padding="8,4"
